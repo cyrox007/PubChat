@@ -31,7 +31,7 @@ def get_session(func, *, lazy=False):
                 detail="Internal server error"
             )
         finally:
-            await db_session.close()
+            await Database.close_session(db_session)
     return _wrapper
 
 
@@ -46,5 +46,7 @@ async def release_realtime_session(db_session):
     AsyncSession.close returns its connection to the pool and resets the session;
     the same session object can acquire a connection for the next frame.
     """
-    await db_session.commit()
-    await db_session.close()
+    try:
+        await db_session.commit()
+    finally:
+        await Database.close_session(db_session)
