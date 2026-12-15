@@ -553,12 +553,23 @@ async def handle_messenger_connection(
     db_session: AsyncSession = None,
 ):
     user_uid = UUID(user["user_uid"])
-    connected = False
 
     try:
-        await initialize_messenger_connection(websocket, user_uid, db_session)
-        connected = True
-        await handle_private_messages(websocket, user_uid, db_session)
+        try:
+            await initialize_messenger_connection(websocket, user_uid, db_session)
+            await handle_private_messages(websocket, user_uid, db_session)
+        finally:
+            # Registration can succeed before initialization finishes.
+            # A failed active-context cleanup must not skip socket cleanup.
+            try:
+                await _clear_active_dialog_context(websocket, user_uid)
+            except Exception:
+                logger.exception("Messenger active context cleanup failed")
+            finally:
+                try:
+                    await private_manager.disconnect(websocket)
+                except Exception:
+                    logger.exception("Messenger realtime cleanup failed")
     except WebSocketDisconnect:
         logger.info("Messenger realtime disconnected: user=%s", user_uid)
     except Exception:
@@ -567,7 +578,3 @@ async def handle_messenger_connection(
             await websocket.close(code=1011, reason="Realtime messenger error")
         except Exception:
             pass
-    finally:
-        if connected:
-            await _clear_active_dialog_context(websocket, user_uid)
-            await private_manager.disconnect(websocket)
