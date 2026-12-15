@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
@@ -553,10 +554,27 @@ async def handle_messenger_connection(
     db_session: AsyncSession = None,
 ):
     user_uid = UUID(user["user_uid"])
+    initialization_timed_out = False
 
     try:
         try:
-            await initialize_messenger_connection(websocket, user_uid, db_session)
+            try:
+                await asyncio.wait_for(
+                    initialize_messenger_connection(websocket, user_uid, db_session),
+                    timeout=config.REALTIME_INIT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                initialization_timed_out = True
+                logger.warning("Messenger realtime initialization timed out")
+                await Database.close_session(db_session)
+                try:
+                    await asyncio.wait_for(
+                        websocket.close(code=1013, reason="Realtime initialization timed out"),
+                        timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                    )
+                except Exception:
+                    pass
+                return
             await handle_private_messages(websocket, user_uid, db_session)
         finally:
             # Registration can succeed before initialization finishes.
@@ -567,7 +585,13 @@ async def handle_messenger_connection(
                 logger.exception("Messenger active context cleanup failed")
             finally:
                 try:
-                    await private_manager.disconnect(websocket)
+                    if initialization_timed_out:
+                        await asyncio.wait_for(
+                            private_manager.disconnect(websocket),
+                            timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                        )
+                    else:
+                        await private_manager.disconnect(websocket)
                 except Exception:
                     logger.exception("Messenger realtime cleanup failed")
     except WebSocketDisconnect:
