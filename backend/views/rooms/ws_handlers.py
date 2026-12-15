@@ -25,6 +25,7 @@ from utils.file_handler import (
     save_message_voice,
 )
 from utils.logger import setup_logger
+from utils.realtime_trace import phase
 
 logger = setup_logger(__name__)
 
@@ -35,6 +36,7 @@ async def initialize_websocket(
     room_uid: UUID,
     user_uid: UUID,
 ) -> bool:
+    phase("room_access")
     if await RoomBan.is_user_banned(db_session, room_uid, user_uid):
         ban_info = await RoomBan.get_active_ban_info(db_session, room_uid, user_uid)
         reason = "Доступ к пространству ограничен"
@@ -49,7 +51,9 @@ async def initialize_websocket(
         await websocket.close(code=1008, reason="Space not found")
         return False
 
+    phase("room_presence")
     await manager.connect_to_room(websocket, room_uid, user_uid)
+    phase("room_activity")
     await manager.update_user_activity(db_session, user_uid)
 
     active_mute = await Penalty.get_active_mute(db_session, user_uid)
@@ -74,15 +78,19 @@ async def send_initial_data(
     db_session: AsyncSession,
     room_uid: UUID,
 ) -> None:
+    phase("room_query")
     room_info = await Room.get_room_with_details(db_session, room_uid)
     if not room_info:
         return
 
+    phase("room_send")
     await websocket.send_json({"type": "room_info", "room": room_info})
 
     # Re-send a recent window after reconnect. The SPA de-duplicates by the
     # canonical server uid and the client event id (`frontId`).
+    phase("history_query")
     last_messages = await Message.get_last_messages(db_session, room_uid, limit=20)
+    phase("history_send")
     await websocket.send_json(
         {
             "type": "initial_data",
@@ -707,6 +715,7 @@ async def handle_websocket_connection(
         )
         if not connected:
             return
+        phase("serving")
         await process_incoming_messages(
             websocket,
             normalized_room_uid,
@@ -732,4 +741,5 @@ async def handle_websocket_connection(
             pass
     finally:
         # Registration can succeed before initialization finishes.
+        phase("cleanup")
         await manager.disconnect(websocket, normalized_room_uid)

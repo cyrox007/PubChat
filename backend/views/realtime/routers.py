@@ -11,6 +11,7 @@ from components.realtime.schemas import RealtimeTicketRequest
 from components.room.model import Room, RoomBan
 from components.space.model import SpaceMembership
 from database import Database
+from utils.realtime_trace import phase
 
 
 def install(app: FastAPI) -> None:
@@ -22,6 +23,7 @@ def install(app: FastAPI) -> None:
         current_user: dict = Depends(auth_middle),
         db: AsyncSession = Depends(Database.session_generator),
     ):
+        phase("ticket_access")
         account_uid = current_user["user_uid"]
         resource_uid = None
 
@@ -65,6 +67,7 @@ def install(app: FastAPI) -> None:
             resource_uid = payload.room_uid
 
         try:
+            phase("ticket_redis")
             ticket, expires_in = await realtime_service.issue_ticket(
                 account_uid=account_uid,
                 target=payload.target,
