@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 from components.realtime.redis_client import RedisClientHandle, create_redis_client
 from settings import config
 from utils.logger import setup_logger
+from utils.realtime_trace import count_bus_event, link_ticket, trace_id
 
 logger = setup_logger(__name__)
 
@@ -193,6 +194,7 @@ class RealtimeService:
                     try:
                         event = json.loads(message["data"])
                         await self._dispatch(event)
+                        count_bus_event()
                     except Exception:
                         logger.exception("Ошибка обработки Redis realtime event")
 
@@ -285,6 +287,8 @@ class RealtimeService:
             "device_uid": str(device_uid) if device_uid else None,
             "expires_at": time.time() + ttl,
         }
+        if request_id := trace_id():
+            payload["_trace"] = request_id
         key = self._ticket_key(raw_ticket)
 
         if self._redis:
@@ -324,6 +328,7 @@ class RealtimeService:
         expected_resource = str(resource_uid) if resource_uid else None
         if payload.get("resource_uid") != expected_resource:
             return None
+        link_ticket(payload.pop("_trace", None))
         return payload
 
     def _purge_fallback_tickets(self) -> None:

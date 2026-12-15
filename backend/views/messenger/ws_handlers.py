@@ -26,6 +26,7 @@ from settings import config
 from socket_manager import private_manager
 from utils.file_handler import remove_saved_file, save_message_files, save_message_voice
 from utils.logger import setup_logger
+from utils.realtime_trace import phase
 
 logger = setup_logger(__name__)
 
@@ -65,7 +66,9 @@ async def initialize_messenger_connection(
     user_uid: UUID,
     db_session: AsyncSession,
 ) -> None:
+    phase("messenger_presence")
     await private_manager.connect_to_messenger(websocket, user_uid)
+    phase("messenger_activity")
     await User.update_last_online(db_session, user_uid)
 
 
@@ -558,6 +561,7 @@ async def handle_messenger_connection(
     try:
         await initialize_messenger_connection(websocket, user_uid, db_session)
         connected = True
+        phase("serving")
         await handle_private_messages(websocket, user_uid, db_session)
     except WebSocketDisconnect:
         logger.info("Messenger realtime disconnected: user=%s", user_uid)
@@ -569,5 +573,6 @@ async def handle_messenger_connection(
             pass
     finally:
         if connected:
+            phase("cleanup")
             await _clear_active_dialog_context(websocket, user_uid)
             await private_manager.disconnect(websocket)

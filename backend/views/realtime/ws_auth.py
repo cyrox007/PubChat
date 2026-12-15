@@ -13,6 +13,7 @@ from components.realtime.schemas import RealtimeAuthFrame
 from database import Database
 from settings import config
 from utils.logger import setup_logger
+from utils.realtime_trace import phase
 
 logger = setup_logger(__name__)
 
@@ -29,6 +30,7 @@ async def authenticate_websocket(
     one-time and scoped to the requested realtime target/resource and, for modern
     Identity v2 clients, the exact auth session/device that requested it.
     """
+    phase("accept")
     await websocket.accept()
 
     try:
@@ -55,6 +57,7 @@ async def authenticate_websocket(
     # Safari will retry while the previous authentication is still running.
     # Bound Redis ticket consumption AND all identity database checks.
     async def verify_ticket_and_identity() -> Optional[dict]:
+        phase("consume_redis")
         ticket_payload = await realtime_service.consume_ticket(
             raw_ticket=frame.ticket,
             target=target,
@@ -64,8 +67,10 @@ async def authenticate_websocket(
             await websocket.close(code=4401, reason="Invalid or expired realtime ticket")
             return None
 
+        phase("db_checkout")
         session = await Database.get_session()
         try:
+            phase("identity")
             restriction = await active_account_access_restriction(
                 session,
                 ticket_payload["account_uid"],
@@ -139,6 +144,7 @@ async def authenticate_websocket(
     websocket.state.device_uid = ticket_payload.get("device_uid")
 
     try:
+        phase("send_ready")
         await asyncio.wait_for(
             websocket.send_json(
                 {
@@ -167,4 +173,5 @@ async def authenticate_websocket(
     except Exception:
         logger.exception("Realtime ready frame failed: target=%s", target)
         return None
+    phase("ready_sent")
     return user_data
