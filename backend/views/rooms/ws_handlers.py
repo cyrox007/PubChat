@@ -703,15 +703,26 @@ async def handle_websocket_connection(
 ):
     normalized_room_uid = UUID(str(room_uid))
     user_uid = UUID(user["user_uid"])
-    connected = False
+    initialization_timed_out = False
 
     try:
-        connected = await initialize_websocket(
-            websocket,
-            db_session,
-            normalized_room_uid,
-            user_uid,
-        )
+        try:
+            connected = await asyncio.wait_for(
+                initialize_websocket(websocket, db_session, normalized_room_uid, user_uid),
+                timeout=config.REALTIME_INIT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            initialization_timed_out = True
+            logger.warning("Space realtime initialization timed out")
+            await Database.close_session(db_session)
+            try:
+                await asyncio.wait_for(
+                    websocket.close(code=1013, reason="Realtime initialization timed out"),
+                    timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                )
+            except Exception:
+                pass
+            return
         if not connected:
             return
         await process_incoming_messages(
@@ -739,4 +750,13 @@ async def handle_websocket_connection(
             pass
     finally:
         # Registration can succeed before initialization finishes.
-        await manager.disconnect(websocket, normalized_room_uid)
+        if initialization_timed_out:
+            try:
+                await asyncio.wait_for(
+                    manager.disconnect(websocket, normalized_room_uid),
+                    timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                )
+            except Exception:
+                logger.warning("Space initialization timeout cleanup failed", exc_info=True)
+        else:
+            await manager.disconnect(websocket, normalized_room_uid)
