@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 from uuid import UUID, uuid4
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from components.realtime import realtime_service
 from components.user.model import User
@@ -82,10 +82,17 @@ class ConnectionManager:
             await existing.stop()
 
         async def on_failure(reason: str) -> None:
-            await self._evict_failed_consumer(websocket, room_uid, reason)
+            await self._evict_failed_consumer(websocket, room_uid, reason, pump)
 
+        # Proxies route application writes back to this manager. Only the pump
+        # may write to their underlying transport, avoiding recursive enqueue.
+        transport = (
+            websocket.outbound_transport
+            if getattr(type(websocket), "outbound_transport", None) is not None
+            else websocket
+        )
         pump = OutboundPump(
-            websocket,
+            transport,
             queue_size=config.REALTIME_OUTBOUND_QUEUE_SIZE,
             send_timeout=config.REALTIME_SEND_TIMEOUT_SECONDS,
             on_failure=on_failure,
@@ -105,13 +112,22 @@ class ConnectionManager:
             return False
         return pump.enqueue(message)
 
+    async def send_confirmed(self, websocket: WebSocket, message: dict) -> None:
+        """Application response: no direct fallback after registration."""
+        pump = self.outbound_pumps.get(websocket)
+        if pump is None or not await pump.send_confirmed(message):
+            raise WebSocketDisconnect(code=1013)
+
     async def _evict_failed_consumer(
         self,
         websocket: WebSocket,
         room_uid: Optional[UUID],
         reason: str,
+        failed_pump: Optional[OutboundPump] = None,
     ) -> None:
-        if websocket not in self.outbound_pumps:
+        current = self.outbound_pumps.get(websocket)
+        pump = failed_pump or current
+        if pump is None or (current is not None and current is not pump):
             return
 
         is_backpressure = reason in {"queue_full", "send_timeout"}
@@ -121,9 +137,15 @@ class ConnectionManager:
             "Evicting realtime consumer: reason=%s room=%s pending=%s",
             reason,
             room_uid,
-            self.outbound_pumps[websocket].pending,
+            pump.pending,
         )
 
+        # A confirmed waiter can exit and remove the pump before eviction runs.
+        # Still close its transport, but never evict a replacement pump.
+        await pump.stop()
+        current = self.outbound_pumps.get(websocket)
+        if current is not None and current is not pump:
+            return
         try:
             await asyncio.wait_for(
                 websocket.close(code=close_code, reason=close_reason),
@@ -132,7 +154,8 @@ class ConnectionManager:
         except Exception:
             pass
         finally:
-            await self.disconnect(websocket, room_uid)
+            if self.outbound_pumps.get(websocket) is pump:
+                await self.disconnect(websocket, room_uid)
 
     async def connect_to_room(self, websocket: WebSocket, room_uid: UUID, user_uid: UUID):
         self.room_connections.setdefault(room_uid, []).append((websocket, user_uid))
@@ -355,6 +378,11 @@ class ConnectionManager:
                 logger.warning("Realtime frame rejected by device outbound queue")
             return
 
+        # Managed proxies must never fall back to direct transport writes,
+        # including after concurrent eviction/disconnect.
+        if getattr(type(websocket), "outbound_transport", None) is not None:
+            logger.warning("Realtime frame rejected after managed socket disconnect")
+            return
         try:
             await self._send_json(websocket, message)
         except Exception:
