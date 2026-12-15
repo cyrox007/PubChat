@@ -11,6 +11,7 @@ from database import Database
 from socket_manager.manager import ConnectionManager
 from views.messenger import ws_handlers
 from views.realtime import ws_auth
+from views.rooms import ws_handlers as room_ws
 
 
 def _socket():
@@ -245,3 +246,119 @@ class DatabaseCancellationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(Database, "sessionmaker", return_value=lambda: session):
             self.assertIs(await Database.get_session(), session)
         session.close.assert_not_awaited()
+
+class RealtimeInitializationDeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_initialization_releases_resources(self):
+        for surface, stage in (
+            ("space", "redis"), ("space", "db"), ("space", "send"),
+            ("messenger", "redis"), ("messenger", "db"),
+        ):
+            with self.subTest(surface=surface, stage=stage):
+                with patch.object(ws_handlers.realtime_service, "register_callback"):
+                    manager = ConnectionManager()
+                websocket = MagicMock(close=AsyncMock(), send_json=AsyncMock())
+                user_uid, room_uid = uuid4(), uuid4()
+                user = {"user_uid": str(user_uid)}
+                db = AsyncMock()
+                pumps, presence = [], {}
+                cancelled = asyncio.Event()
+
+                async def stall(*args, **kwargs):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cancelled.set()
+
+                async def register(**record):
+                    presence[record["connection_id"]] = record
+                    pumps.append(manager.outbound_pumps[websocket]._task)
+                    if stage == "redis":
+                        await stall()
+
+                async def unregister(connection_id):
+                    return presence.pop(connection_id, None)
+
+                async def update(*args):
+                    if stage == "db":
+                        await stall()
+
+                if stage == "send":
+                    websocket.send_json.side_effect = stall
+
+                with (
+                    patch.object(ws_handlers.config, "REALTIME_INIT_TIMEOUT_SECONDS", 0.02),
+                    patch.object(ws_handlers.config, "REALTIME_SEND_TIMEOUT_SECONDS", 0.1),
+                    patch.object(ws_handlers, "private_manager", manager),
+                    patch.object(room_ws, "manager", manager),
+                    patch.object(ws_handlers.realtime_service, "register_connection", side_effect=register),
+                    patch.object(ws_handlers.realtime_service, "unregister_connection", side_effect=unregister),
+                    patch.object(ws_handlers.realtime_service, "is_online", return_value=False),
+                    patch.object(ws_handlers.realtime_service, "publish_status", new_callable=AsyncMock),
+                    patch.object(manager, "broadcast_user_list", new_callable=AsyncMock),
+                    patch.object(ws_handlers.User, "update_last_online", side_effect=update),
+                    patch.object(room_ws.RoomBan, "is_user_banned", return_value=False),
+                    patch.object(room_ws.Room, "get_room_by_uid", return_value=SimpleNamespace(is_active=True)),
+                    patch.object(room_ws.Penalty, "get_active_mute", return_value=None),
+                    patch.object(room_ws.Room, "get_room_with_details", return_value={"name": "room"}),
+                    patch.object(room_ws.Message, "get_last_messages", return_value=[]),
+                    patch.object(room_ws, "process_incoming_messages", new_callable=AsyncMock) as space_loop,
+                    patch.object(ws_handlers, "handle_private_messages", new_callable=AsyncMock) as dm_loop,
+                ):
+                    if surface == "space":
+                        handler = room_ws.handle_websocket_connection.__wrapped__(
+                            websocket, room_uid, user, db
+                        )
+                    else:
+                        handler = ws_handlers.handle_messenger_connection.__wrapped__(
+                            websocket, user, db
+                        )
+                    await asyncio.wait_for(handler, 1)
+                    space_loop.assert_not_awaited()
+                    dm_loop.assert_not_awaited()
+
+                self.assertTrue(cancelled.is_set())
+                websocket.close.assert_awaited_once_with(
+                    code=1013, reason="Realtime initialization timed out"
+                )
+                db.close.assert_awaited()
+                self.assertEqual(manager.room_connections, {})
+                self.assertEqual(manager.user_connections, {})
+                self.assertEqual(manager.connection_ids, {})
+                self.assertEqual(manager.outbound_pumps, {})
+                self.assertEqual(presence, {})
+                self.assertEqual(len(pumps), 1)
+                self.assertTrue(pumps[0].done())
+
+    async def test_healthy_message_loop_outlives_initialization_budget(self):
+        for surface in ("space", "messenger"):
+            with self.subTest(surface=surface):
+                websocket, db = MagicMock(close=AsyncMock()), AsyncMock()
+                user = {"user_uid": str(uuid4())}
+                manager = MagicMock(disconnect=AsyncMock())
+
+                async def receive(*args):
+                    await asyncio.sleep(0.06)
+                    raise WebSocketDisconnect(1000)
+
+                with (
+                    patch.object(ws_handlers.config, "REALTIME_INIT_TIMEOUT_SECONDS", 0.02),
+                    patch.object(ws_handlers, "private_manager", manager),
+                    patch.object(room_ws, "manager", manager),
+                    patch.object(room_ws, "initialize_websocket", return_value=True),
+                    patch.object(ws_handlers, "initialize_messenger_connection", return_value=None),
+                    patch.object(room_ws, "process_incoming_messages", side_effect=receive),
+                    patch.object(ws_handlers, "handle_private_messages", side_effect=receive),
+                    patch.object(ws_handlers, "_clear_active_dialog_context", new_callable=AsyncMock),
+                ):
+                    if surface == "space":
+                        handler = room_ws.handle_websocket_connection.__wrapped__(
+                            websocket, uuid4(), user, db
+                        )
+                    else:
+                        handler = ws_handlers.handle_messenger_connection.__wrapped__(
+                            websocket, user, db
+                        )
+                    await asyncio.wait_for(handler, 1)
+
+                websocket.close.assert_not_awaited()
+                manager.disconnect.assert_awaited_once()
