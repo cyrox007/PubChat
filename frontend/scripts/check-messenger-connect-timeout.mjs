@@ -48,7 +48,7 @@ try {
   module.actions.reconnectIfNeeded(ctx);
   assert.equal(ticketRequests, 1, 'Only one pending ticket is allowed on reconnect and foreground');
   const pendingTimer = [...scheduled.entries()].find(([, value]) => value.ms === 15000);
-  assert.ok(pendingTimer, 'Messenger must bound its ticket+socket+auth handshake');
+  assert.ok(pendingTimer, 'Messenger must bound ticket and socket upgrade');
   const [watchdogId, watchdog] = pendingTimer;
   // A real setTimeout automatically consumes its scheduled slot before firing.
   scheduled.delete(watchdogId);
@@ -75,13 +75,30 @@ try {
   assert.equal(closes, 0, 'Duplicate bootstrap must preserve a healthy socket');
   socket.onopen();
   assert.equal(sends, 1, 'An auth frame should be sent exactly once');
+  assert.equal(state.connectionState, 'authenticating');
+  assert.ok([...scheduled.values()].some(t=>t.ms===25000), 'post-upgrade readiness budget');
+  assert.ok(![...scheduled.values()].some(t=>t.ms===15000), 'upgrade watchdog must be replaced');
+  assert.equal(events.filter(([key])=>key==='restoreStatusSubscriptions').length, 0, 'no subscriptions before ready');
   socket.onmessage({ data: JSON.stringify({ type: 'realtime_ready' }) });
   assert.equal(state.connectionState, 'connected');
   assert.equal(state.realtimeNotice, null, 'successful messenger handshake clears previous stall reason');
-  assert.equal(scheduled.size, 0, 'Successful handshake must clear the 15s watchdog');
+  assert.equal(scheduled.size, 0, 'Successful handshake must clear the readiness watchdog');
   socket.onclose({ code: 1000, reason: 'remote server rolling reload' });
   assert.equal(events.at(-1)[0], 'scheduleReconnect',
     'Unexpected remote 1000 must reconnect even if it is a normal WebSocket closure');
+
+  socket = { readyState: WebSocket.OPEN, send() {}, close() { closes++; } };
+  globalThis.__messengerApi.prepareSocket = async () => ({ socket, ticket: 'stalled' });
+  await module.actions.connectMessenger(ctx);
+  socket.onopen();
+  const authWatchdog = [...scheduled.entries()].find(([,t])=>t.ms===25000);
+  assert.ok(authWatchdog);
+  scheduled.delete(authWatchdog[0]); authWatchdog[1].fn();
+  assert.equal(state.socket, null);
+  assert.equal(state.realtimeNotice.phase, 'auth');
+  assert.equal(events.at(-1)[0], 'scheduleReconnect');
+  socket.onmessage({data: JSON.stringify({type:'realtime_ready'})});
+  assert.notEqual(state.connectionState, 'connected', 'late ready must be ignored');
 
   socket = { readyState: WebSocket.OPEN, send() {}, close() {} };
   globalThis.__messengerApi.prepareSocket = async () => ({ socket, ticket: 'new' });
@@ -91,7 +108,7 @@ try {
   const previous = events.length;
   socket.onclose({ code: 1000, reason: 'Client disconnect' });
   assert.equal(events.length, previous, 'An explicit local disconnect must not restart a socket');
-  assert.equal([...scheduled.values()].some((timer) => timer.ms === 15000), false);
+  assert.equal([...scheduled.values()].some((timer) => [15000,25000].includes(timer.ms)), false);
   console.log('Messenger reconnect, Safari handshake watchdog, duplicate tickets and remote 1000: OK');
 } finally {
   Object.assign(globalThis, realTimers);
