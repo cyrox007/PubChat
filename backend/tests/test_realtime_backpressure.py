@@ -112,5 +112,135 @@ class OutboundPumpTests(unittest.TestCase):
         asyncio.run(run_case())
 
 
+class ConfirmedOutboundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_write_waits_for_transport_and_preserves_order(self):
+        ws = FakeWebSocket(block=True)
+        async def fail(reason):
+            self.fail(reason)
+        pump = OutboundPump(ws, queue_size=4, send_timeout=1, on_failure=fail)
+        pump.start()
+        try:
+            self.assertTrue(pump.enqueue({"type": "fanout"}))
+            ready = asyncio.create_task(pump.send_confirmed({"type": "realtime_ready"}))
+            await asyncio.sleep(0)
+            self.assertFalse(ready.done())
+            ws.release.set()
+            self.assertTrue(await ready)
+            self.assertEqual(ws.sent, [{"type": "fanout"}, {"type": "realtime_ready"}])
+        finally:
+            await pump.stop()
+
+    async def test_stop_resolves_inflight_and_queued_receipts(self):
+        ws = FakeWebSocket(block=True)
+        async def fail(reason):
+            self.fail(reason)
+        pump = OutboundPump(ws, queue_size=4, send_timeout=1, on_failure=fail)
+        pump.start()
+        first = asyncio.create_task(pump.send_confirmed({"n": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(pump.send_confirmed({"n": 2}))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await pump.stop()
+        self.assertEqual(await asyncio.gather(first, second), [False, False])
+        await asyncio.wait_for(pump.queue.join(), 0.2)
+        self.assertEqual(ws.sent, [])
+
+    async def test_confirmed_timeout_isolates_other_socket(self):
+        failure = asyncio.Event()
+        async def fail(reason):
+            failure.set()
+        slow = OutboundPump(FakeWebSocket(block=True), queue_size=2, send_timeout=0.05, on_failure=fail)
+        fast_ws = FakeWebSocket()
+        fast = OutboundPump(fast_ws, queue_size=2, send_timeout=0.2, on_failure=fail)
+        slow.start()
+        fast.start()
+        try:
+            stalled = asyncio.create_task(slow.send_confirmed({"type": "realtime_ready"}))
+            self.assertTrue(await fast.send_confirmed({"type": "message"}))
+            self.assertFalse(await stalled)
+            await asyncio.wait_for(failure.wait(), 0.2)
+            self.assertEqual(fast_ws.sent, [{"type": "message"}])
+        finally:
+            await slow.stop()
+            await fast.stop()
+
+    async def test_cancelled_queued_receipt_is_not_sent(self):
+        ws = FakeWebSocket(block=True)
+        async def fail(reason):
+            self.fail(reason)
+        pump = OutboundPump(ws, queue_size=4, send_timeout=1, on_failure=fail)
+        pump.start()
+        try:
+            self.assertTrue(pump.enqueue({"n": 1}))
+            await asyncio.sleep(0)
+            queued = asyncio.create_task(pump.send_confirmed({"n": 2}))
+            await asyncio.sleep(0)
+            queued.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await queued
+            ws.release.set()
+            await asyncio.wait_for(pump.queue.join(), 0.2)
+            self.assertEqual(ws.sent, [{"n": 1}])
+        finally:
+            await pump.stop()
+
+    async def test_full_queue_rejects_confirmed_write(self):
+        ws = FakeWebSocket(block=True)
+        reasons = []
+        async def fail(reason):
+            reasons.append(reason)
+        pump = OutboundPump(ws, queue_size=1, send_timeout=1, on_failure=fail)
+        pump.start()
+        try:
+            self.assertTrue(pump.enqueue({"n": 1}))
+            self.assertFalse(await pump.send_confirmed({"n": 2}))
+            await asyncio.sleep(0)
+            self.assertEqual(reasons, ["queue_full"])
+        finally:
+            await pump.stop()
+
+
+class ManagedProxyOutboundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_space_and_messenger_proxies_share_pump_with_fanout(self):
+        from unittest.mock import patch
+        from uuid import uuid4
+        from fastapi import WebSocketDisconnect
+        from socket_manager.manager import ConnectionManager
+        from views.rooms import ws_typing
+        from views.messenger import ws_routers
+
+        for surface in ("space", "messenger"):
+            with self.subTest(surface=surface):
+                with patch("socket_manager.manager.realtime_service.register_callback"):
+                    manager = ConnectionManager()
+                raw = FakeWebSocket(block=True)
+                if surface == "space":
+                    proxy = ws_typing.TypingAwareWebSocket(raw, uuid4(), uuid4(), None)
+                    module, attr = ws_typing, "room_manager"
+                else:
+                    proxy = ws_routers.EncryptionPolicyWebSocket(raw, uuid4())
+                    module, attr = ws_routers, "private_manager"
+
+                with patch.object(module, attr, manager):
+                    await manager._start_outbound(proxy)
+                    try:
+                        self.assertTrue(manager._enqueue_json(proxy, {"type": "fanout"}))
+                        pending = asyncio.create_task(proxy.send_json({"type": "realtime_ready"}))
+                        await asyncio.sleep(0)
+                        self.assertFalse(pending.done())
+                        raw.release.set()
+                        await asyncio.wait_for(pending, 1)
+                        self.assertEqual(raw.sent, [{"type": "fanout"}, {"type": "realtime_ready"}])
+                    finally:
+                        raw.release.set()
+                        await manager._stop_outbound(proxy)
+
+                    with self.assertRaises(WebSocketDisconnect):
+                        await proxy.send_json({"type": "late"})
+                    await manager.send_to_specific_user(proxy, {"type": "late_fallback"})
+                    self.assertEqual(len(raw.sent), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
