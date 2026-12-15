@@ -26,8 +26,9 @@ WebSocket URL не содержит access token, refresh token, session id ил
 4. в Redis хранится только SHA-256 ключ ticket с TTL;
 5. клиент открывает чистый WebSocket URL;
 6. первым WebSocket frame отправляется `{ "type": "auth", "ticket": "..." }`;
-7. сервер атомарно consume-ит ticket;
-8. сервер отвечает `realtime_ready` и только после этого соединение считается готовым.
+7. сервер атомарно consume-ит ticket и проверяет Identity/ограничения;
+8. Space/Messenger выполняют серверную инициализацию (регистрация присутствия, обновление активности; Space также отправляет начальные данные);
+9. после успешного завершения инициализации сервер отправляет `realtime_ready`, затем начинает цикл обработки входящих сообщений. До ready клиент остаётся в состоянии подключения, даже если получил `room_info`, `initial_data` или другие события. Формат ready не меняется. Маршрут звонков сохраняет прежний контракт.
 
 Routes:
 
@@ -84,9 +85,9 @@ Authoritative fan-out идёт через Redis channel. Поэтому:
 
 ## Диагностика зависшего WebSocket-handshake (Safari)
 
-- Браузерный watchdog ограничивает всю попытку подключения до `realtime_ready` 15 секундами и повторяет её с новым one-time ticket.
-- Ошибка `handshake_timeout` содержит **безопасный** этап `ticket` (HTTP запрос), `upgrade` (WSS handshake) либо `auth` (серверная проверка session/ticket). Эти этапы помогают сузить причину, но не доказывают её без access/error logs на сервере и reverse proxy.
-- Backend ограничивает Redis ticket consumption, DB identity verification и отправку ready frame; при временной деградации закрывает handshake кодом `1013`, чтобы браузер мог восстановиться с новым ticket.
+- Браузерный watchdog ограничивает ticket/upgrade 15 секундами, затем после открытия WebSocket даёт 25 секунд на проверку авторизации (8 с), инициализацию (8 с по умолчанию) и отправку ready (5 с); при превышении повторяет попытку с новым one-time ticket.
+- Ошибка `handshake_timeout` содержит **безопасный** этап `ticket` (HTTP запрос), `upgrade` (WSS handshake) либо `auth` (проверка session/ticket, инициализация и ожидание ready). Эти этапы помогают сузить причину, но не доказывают её без access/error logs на сервере и reverse proxy.
+- Backend ограничивает Redis ticket consumption, DB identity verification, инициализацию (`REALTIME_INIT_TIMEOUT_SECONDS`) и отправку ready frame; при временной деградации закрывает handshake кодом `1013`, чтобы браузер мог восстановиться с новым ticket.
 - Не логировать сам ticket, токены, содержимое сообщений. Для QA проверять `POST /realtime/v2/tickets` (статус/длительность), WSS upgrade (`101`), первый auth frame и `realtime_ready`; сверять `/health/ready` и реальный deployed commit каждого worker.
 - Реальное поведение iPhone Safari, конфигурацию TLS/reverse proxy и массовые обрывы нельзя считать проверенными только на основании CI.
 
