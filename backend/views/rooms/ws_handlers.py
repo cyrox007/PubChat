@@ -26,6 +26,8 @@ from utils.file_handler import (
 )
 from utils.logger import setup_logger
 
+from views.realtime.ws_auth import send_realtime_ready
+
 logger = setup_logger(__name__)
 
 
@@ -70,7 +72,9 @@ async def initialize_websocket(
             }
         )
 
-    await send_initial_data(websocket, db_session, room_uid)
+    if not await send_initial_data(websocket, db_session, room_uid):
+        await websocket.close(code=1008, reason="Space not found")
+        return False
     return True
 
 
@@ -78,11 +82,11 @@ async def send_initial_data(
     websocket: WebSocket,
     db_session: AsyncSession,
     room_uid: UUID,
-) -> None:
+) -> bool:
     room_info = await Room.get_room_with_details(db_session, room_uid)
     if not room_info:
         await release_realtime_session(db_session)
-        return
+        return False
 
     # Re-send a recent window after reconnect. The SPA de-duplicates by the
     # canonical server uid and the client event id (`frontId`). Both payloads
@@ -97,6 +101,7 @@ async def send_initial_data(
             "resume": True,
         }
     )
+    return True
 
 
 async def _rate_limit_message(websocket: WebSocket, user_uid: UUID, db_session: AsyncSession, room_uid: UUID) -> bool:
@@ -724,6 +729,8 @@ async def handle_websocket_connection(
                 pass
             return
         if not connected:
+            return
+        if not await send_realtime_ready(websocket, "room", normalized_room_uid):
             return
         await process_incoming_messages(
             websocket,
