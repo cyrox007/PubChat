@@ -40,19 +40,24 @@ async def initialize_websocket(
         reason = "Доступ к пространству ограничен"
         if ban_info and ban_info.get("reason"):
             reason = f"{reason}: {ban_info['reason']}"
+        await release_realtime_session(db_session)
         await websocket.close(code=4001, reason=reason[:120])
         return False
 
     room = await Room.get_room_by_uid(db_session, room_uid)
     if not room or not room.is_active:
         logger.warning("Пространство не найдено: %s", room_uid)
+        await release_realtime_session(db_session)
         await websocket.close(code=1008, reason="Space not found")
         return False
 
+    # Redis registration and fan-out must not hold the admission transaction.
+    await release_realtime_session(db_session)
     await manager.connect_to_room(websocket, room_uid, user_uid)
     await manager.update_user_activity(db_session, user_uid)
 
     active_mute = await Penalty.get_active_mute(db_session, user_uid)
+    await release_realtime_session(db_session)
     if active_mute:
         await websocket.send_json(
             {
@@ -76,13 +81,15 @@ async def send_initial_data(
 ) -> None:
     room_info = await Room.get_room_with_details(db_session, room_uid)
     if not room_info:
+        await release_realtime_session(db_session)
         return
 
-    await websocket.send_json({"type": "room_info", "room": room_info})
-
     # Re-send a recent window after reconnect. The SPA de-duplicates by the
-    # canonical server uid and the client event id (`frontId`).
+    # canonical server uid and the client event id (`frontId`). Both payloads
+    # are materialized by the ORM helpers before the session is released.
     last_messages = await Message.get_last_messages(db_session, room_uid, limit=20)
+    await release_realtime_session(db_session)
+    await websocket.send_json({"type": "room_info", "room": room_info})
     await websocket.send_json(
         {
             "type": "initial_data",
