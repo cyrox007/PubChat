@@ -52,6 +52,7 @@ def install(app: FastAPI):
         user = await authenticate_websocket(
             websocket=websocket,
             target="messenger",
+            defer_ready=True,
         )
         if not user:
             return
