@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect
 
+from components.decorators.db import get_realtime_session, release_realtime_session
+from database import Database
 from socket_manager.manager import ConnectionManager
 from views.messenger import ws_handlers
 from views.realtime import ws_auth
@@ -164,3 +166,82 @@ class MessengerLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 removed.assert_awaited_once()
                 if failure != "unregister":
                     self.assertEqual(presence, {})
+
+class DatabaseCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_checkout_closes_session(self):
+        entered = asyncio.Event()
+
+        async def execute(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        session = AsyncMock()
+        session.execute.side_effect = execute
+        with patch.object(Database, "sessionmaker", return_value=lambda: session):
+            task = asyncio.create_task(Database.get_session())
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        session.close.assert_awaited_once()
+
+    async def test_unexpected_checkout_failure_closes_session(self):
+        session = AsyncMock()
+        session.execute.side_effect = RuntimeError("checkout failed")
+        with patch.object(Database, "sessionmaker", return_value=lambda: session):
+            with self.assertRaisesRegex(RuntimeError, "checkout failed"):
+                await Database.get_session()
+        session.close.assert_awaited_once()
+
+    async def test_repeated_cancel_waits_for_cleanup(self):
+        entered, closing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        session = AsyncMock()
+
+        async def close():
+            closing.set()
+            await finish.wait()
+
+        session.close.side_effect = close
+
+        @get_realtime_session
+        async def handler(db_session):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(Database, "sessionmaker", return_value=lambda: session):
+            task = asyncio.create_task(handler())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+                await asyncio.wait_for(closing.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+        session.close.assert_awaited_once()
+        session.commit.assert_not_awaited()
+
+    async def test_cancelled_frame_commit_closes_session(self):
+        entered = asyncio.Event()
+        session = AsyncMock()
+
+        async def commit():
+            entered.set()
+            await asyncio.Event().wait()
+
+        session.commit.side_effect = commit
+        task = asyncio.create_task(release_realtime_session(session))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        session.close.assert_awaited_once()
+
+    async def test_successful_checkout_transfers_ownership(self):
+        session = AsyncMock()
+        with patch.object(Database, "sessionmaker", return_value=lambda: session):
+            self.assertIs(await Database.get_session(), session)
+        session.close.assert_not_awaited()
