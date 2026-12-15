@@ -28,6 +28,8 @@ from socket_manager import private_manager
 from utils.file_handler import remove_saved_file, save_message_files, save_message_voice
 from utils.logger import setup_logger
 
+from views.realtime.ws_auth import send_realtime_ready
+
 logger = setup_logger(__name__)
 
 
@@ -68,6 +70,7 @@ async def initialize_messenger_connection(
 ) -> None:
     await private_manager.connect_to_messenger(websocket, user_uid)
     await User.update_last_online(db_session, user_uid)
+    await release_realtime_session(db_session)
 
 
 async def _dm_allowed(
@@ -574,6 +577,8 @@ async def handle_messenger_connection(
                     )
                 except Exception:
                     pass
+                return
+            if not await send_realtime_ready(websocket, "messenger"):
                 return
             await handle_private_messages(websocket, user_uid, db_session)
         finally:
