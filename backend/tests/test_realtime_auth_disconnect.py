@@ -1,11 +1,13 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect
 
+from socket_manager.manager import ConnectionManager
+from views.messenger import ws_handlers
 from views.realtime import ws_auth
 
 
@@ -93,3 +95,72 @@ class RealtimeAuthDisconnectTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await ws_auth.authenticate_websocket(websocket, "messenger"))
         self.assertEqual(websocket.close.await_args.kwargs["code"], 1013)
         session.close.assert_awaited_once()
+
+class MessengerLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_registration_cleanup(self):
+        for failure in ("redis", "db", "cancel", "disconnect", "context", "unregister"):
+            with self.subTest(failure=failure):
+                with patch.object(ws_handlers.realtime_service, "register_callback"):
+                    manager = ConnectionManager()
+                websocket = MagicMock(close=AsyncMock(), send_json=AsyncMock())
+                user_uid = uuid4()
+                presence = {}
+                pumps = []
+
+                async def register(**record):
+                    presence[record["connection_id"]] = record
+                    pumps.append(manager.outbound_pumps[websocket]._task)
+                    if failure == "redis":
+                        raise ConnectionError("redis registration failed")
+
+                async def unregister(connection_id):
+                    if failure == "unregister":
+                        raise ConnectionError("redis unavailable")
+                    return presence.pop(connection_id, None)
+
+                async def update(*args):
+                    if failure == "db":
+                        raise RuntimeError("database unavailable")
+                    if failure == "cancel":
+                        asyncio.current_task().cancel()
+                        await asyncio.sleep(0)
+
+                async def receive(*args):
+                    if failure == "context":
+                        manager.active_dialogs[websocket] = uuid4()
+                    raise WebSocketDisconnect(1000)
+
+                with (
+                    patch.object(ws_handlers, "private_manager", manager),
+                    patch.object(ws_handlers.realtime_service, "register_connection", side_effect=register),
+                    patch.object(ws_handlers.realtime_service, "unregister_connection", side_effect=unregister) as removed,
+                    patch.object(ws_handlers.realtime_service, "is_online", return_value=False),
+                    patch.object(ws_handlers.realtime_service, "publish_status", new_callable=AsyncMock),
+                    patch.object(ws_handlers.User, "update_last_online", side_effect=update),
+                    patch.object(ws_handlers, "handle_private_messages", side_effect=receive),
+                    patch.object(
+                        ws_handlers.active_context_service, "clear_messenger",
+                        new_callable=AsyncMock,
+                        side_effect=ConnectionError("context cleanup failed") if failure == "context" else None,
+                    ),
+                ):
+                    task = asyncio.create_task(
+                        ws_handlers.handle_messenger_connection.__wrapped__(
+                            websocket, {"user_uid": str(user_uid)}, MagicMock()
+                        )
+                    )
+                    if failure == "cancel":
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await task
+
+                self.assertEqual(manager.user_connections, {})
+                self.assertEqual(manager.connection_ids, {})
+                self.assertEqual(manager.active_dialogs, {})
+                self.assertEqual(manager.outbound_pumps, {})
+                self.assertEqual(len(pumps), 1)
+                self.assertTrue(pumps[0].done())
+                removed.assert_awaited_once()
+                if failure != "unregister":
+                    self.assertEqual(presence, {})
