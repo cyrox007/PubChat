@@ -39,8 +39,11 @@ class EncryptionPolicyWebSocket:
             except (TypeError, ValueError):
                 return data
             try:
-                async with Database.sessionmaker() as db:
+                db = Database.sessionmaker()()
+                try:
                     await assert_plaintext_allowed(db, self._account_uid, receiver_uid)
+                finally:
+                    await Database.close_session(db)
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {"error_type": "conversation_requires_e2ee"}
                 await self.send_json({
