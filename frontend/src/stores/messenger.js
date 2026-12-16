@@ -189,7 +189,7 @@ export default {
             commit('SET_CONNECTION_STATE', state.reconnectAttempt ? 'reconnecting' : 'connecting');
 
             // Safari can stall a TLS/upgrade handshake without firing onerror.
-            messengerConnectTimer = setTimeout(() => {
+            const onHandshakeTimeout = () => {
                 if (generation !== messengerConnectionGeneration) return;
                 messengerConnectionGeneration += 1;
                 messengerConnectTimer = null;
@@ -205,7 +205,8 @@ export default {
                 });
                 try { stalled?.close(4000, 'Connection timeout'); } catch { /* noop */ }
                 dispatch('scheduleReconnect');
-            }, 15000);
+            };
+            messengerConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
             try {
                 const prepared = await RealtimeService.prepareSocket('messenger');
@@ -221,6 +222,9 @@ export default {
 				socket.onopen = () => {
 					if (generation !== messengerConnectionGeneration) return;
 					handshakeStage = 'auth';
+                    clearConnectTimer();
+                    // Verification (8s), initialization (8s), ready send (5s) + margin.
+                    messengerConnectTimer = setTimeout(onHandshakeTimeout, 25000);
 					commit('SET_CONNECTION_STATE', 'authenticating');
 					socket.send(JSON.stringify({
 						type: 'auth',

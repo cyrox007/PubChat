@@ -1,3 +1,4 @@
+import asyncio
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -40,6 +41,27 @@ class Database:
             )
         return cls._async_session_maker
 
+    @staticmethod
+    async def close_session(session: AsyncSession) -> None:
+        """Finish closing even if the caller is cancelled during cleanup."""
+        close_task = asyncio.create_task(session.close())
+        cancellation = None
+        while True:
+            try:
+                await asyncio.shield(close_task)
+                break
+            except asyncio.CancelledError as exc:
+                if close_task.cancelled():
+                    raise
+                cancellation = exc
+            except Exception:
+                if cancellation is None:
+                    raise
+                logger.exception("Database session cleanup failed during cancellation")
+                break
+        if cancellation is not None:
+            raise cancellation
+
     @classmethod
     async def get_session(cls) -> AsyncSession:
         """Return a connected async session for legacy decorators and services."""
@@ -47,9 +69,13 @@ class Database:
         try:
             await session.execute(text("SELECT 1"))
             return session
-        except (InterfaceError, OperationalError) as exc:
-            await session.close()
-            logger.error("Database connection error: %s", exc)
+        except BaseException as exc:
+            try:
+                await cls.close_session(session)
+            except Exception:
+                logger.exception("Database session cleanup failed after acquisition error")
+            if isinstance(exc, (InterfaceError, OperationalError)):
+                logger.error("Database connection error: %s", exc)
             raise
 
     @classmethod
@@ -59,7 +85,7 @@ class Database:
         try:
             yield session
         finally:
-            await session.close()
+            await cls.close_session(session)
 
     @classmethod
     async def health_check(cls) -> bool:
@@ -73,7 +99,7 @@ class Database:
             return False
         finally:
             if session is not None:
-                await session.close()
+                await cls.close_session(session)
 
     @classmethod
     async def dispose(cls):

@@ -21,6 +21,8 @@ async def authenticate_websocket(
     websocket: WebSocket,
     target: str,
     resource_uid: Optional[UUID] = None,
+    *,
+    defer_ready: bool = False,
 ) -> Optional[dict]:
     """
     Accept a WebSocket and authenticate it through the first protocol frame.
@@ -50,7 +52,7 @@ async def authenticate_websocket(
         await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="Realtime handshake failed")
         return None
 
-    # The browser times out its ticket/upgrade/auth attempt after 15s. A
+    # A
     # saturated PostgreSQL pool can otherwise wait 30s for a connection, and
     # Safari will retry while the previous authentication is still running.
     # Bound Redis ticket consumption AND all identity database checks.
@@ -89,7 +91,7 @@ async def authenticate_websocket(
                     await websocket.close(code=4401, reason="Session device mismatch")
                     return None
         finally:
-            await session.close()
+            await Database.close_session(session)
         return ticket_payload
 
     try:
@@ -138,6 +140,17 @@ async def authenticate_websocket(
     websocket.state.session_uid = ticket_payload.get("session_uid")
     websocket.state.device_uid = ticket_payload.get("device_uid")
 
+    if not defer_ready and not await send_realtime_ready(websocket, target, resource_uid):
+        return None
+    return user_data
+
+
+async def send_realtime_ready(
+    websocket: WebSocket,
+    target: str,
+    resource_uid: Optional[UUID] = None,
+) -> bool:
+    """Confirm a fully initialized Space/Messenger connection."""
     try:
         await asyncio.wait_for(
             websocket.send_json(
@@ -160,11 +173,11 @@ async def authenticate_websocket(
             )
         except Exception:
             pass
-        return None
+        return False
     except WebSocketDisconnect:
         # A replaced or closed client may disappear after ticket validation.
-        return None
+        return False
     except Exception:
         logger.exception("Realtime ready frame failed: target=%s", target)
-        return None
-    return user_data
+        return False
+    return True
