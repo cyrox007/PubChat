@@ -242,5 +242,56 @@ class ManagedProxyOutboundTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(raw.sent), 2)
 
 
+class RevokedSocketIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_preparation_blocks_only_matching_socket(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from uuid import uuid4
+        from fastapi import WebSocketDisconnect
+        from socket_manager.manager import ConnectionManager
+
+        for kind, code in (("room_control", 4001), ("session_control", 4401), ("account_control", 4003)):
+            with self.subTest(kind=kind):
+                with patch("socket_manager.manager.realtime_service.register_callback"):
+                    manager = ConnectionManager()
+                user, other, room, session = uuid4(), uuid4(), uuid4(), uuid4()
+                blocked, healthy = FakeWebSocket(block=True), FakeWebSocket()
+                blocked.close = AsyncMock()
+                healthy.close = AsyncMock()
+                blocked.state = SimpleNamespace(account_uid=user, session_uid=session)
+                healthy.state = SimpleNamespace(account_uid=other, session_uid=uuid4())
+                if kind == "room_control":
+                    manager.room_connections[room] = [(blocked, user), (healthy, other)]
+                    event = {"kind": kind, "action": "disconnect_user", "room_uid": str(room), "user_uid": str(user)}
+                elif kind == "session_control":
+                    manager.user_connections = {user: [blocked], other: [healthy]}
+                    event = {"kind": kind, "action": "disconnect", "account_uid": str(user), "session_uid": str(session)}
+                else:
+                    manager.user_connections = {user: [blocked], other: [healthy]}
+                    event = {"kind": kind, "action": "disconnect_account", "user_uid": str(user)}
+
+                await manager._start_outbound(blocked)
+                await manager._start_outbound(healthy)
+                try:
+                    pending = asyncio.create_task(manager.outbound_pumps[blocked].send_confirmed({"type": "pending"}))
+                    await asyncio.sleep(0)
+                    manager._prepare_bus_event(event)
+                    self.assertFalse(manager._enqueue_json(blocked, {"type": "late"}))
+                    self.assertFalse(await asyncio.wait_for(pending, 1))
+                    with self.assertRaises(WebSocketDisconnect) as error:
+                        await manager.touch_connection(blocked)
+                    self.assertEqual(error.exception.code, code)
+                    self.assertEqual(blocked.close.await_args.kwargs["code"], code)
+                    with self.assertRaises(WebSocketDisconnect):
+                        await manager.send_confirmed(blocked, {"type": "late"})
+                    await manager.send_confirmed(healthy, {"type": "message"})
+                    self.assertEqual(healthy.sent, [{"type": "message"}])
+                    self.assertEqual(blocked.sent, [])
+                    healthy.close.assert_not_awaited()
+                finally:
+                    await manager._stop_outbound(blocked)
+                    await manager._stop_outbound(healthy)
+
+
 if __name__ == "__main__":
     unittest.main()
