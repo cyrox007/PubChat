@@ -122,7 +122,7 @@ class RealtimeService:
                 if lane >= self.DISPATCH_SHARDS:
                     # Control callbacks bound individual socket operations. Do
                     # not drop remaining revocations with a whole-event timeout.
-                    await callback(event)
+                    await asyncio.create_task(callback(event))
                 else:
                     await asyncio.wait_for(callback(event), timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS))
             except asyncio.CancelledError:
