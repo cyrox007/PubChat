@@ -423,12 +423,18 @@ async def handle_send_private_message(
 
             if policy.get("web_push_eligible"):
                 try:
-                    async with Database.sessionmaker() as push_db:
+                    # Do not hold the frame transaction while acquiring a second
+                    # connection for best-effort push delivery.
+                    await release_realtime_session(db_session)
+                    push_db = Database.sessionmaker()()
+                    try:
                         await queue_messenger_web_push(
                             push_db,
                             receiver_legacy_uid=receiver_uid,
                             sender_legacy_uid=sender_uid,
                         )
+                    finally:
+                        await Database.close_session(push_db)
                 except Exception:
                     # External delivery is best-effort and must never turn a
                     # successfully persisted direct message into a send failure.
