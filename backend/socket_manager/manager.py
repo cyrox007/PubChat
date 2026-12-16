@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple
 from uuid import UUID, uuid4
+from weakref import WeakKeyDictionary
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -35,7 +36,8 @@ class ConnectionManager:
         self.status_subscriptions: Dict[UUID, Set[UUID]] = defaultdict(set)
         self.connection_ids: Dict[WebSocket, str] = {}
         self.outbound_pumps: Dict[WebSocket, OutboundPump] = {}
-        realtime_service.register_callback(self._handle_bus_event)
+        self._blocked_sockets = WeakKeyDictionary()
+        realtime_service.register_callback(self._handle_bus_event, prepare=self._prepare_bus_event)
 
     @property
     def active_connections(self) -> Dict[UUID, List[WebSocket]]:
@@ -69,6 +71,72 @@ class ConnectionManager:
         if target_device:
             return socket_device == target_device
         return True
+
+    def _quiesce_socket(self, websocket: WebSocket, code: int, reason: str) -> None:
+        self._blocked_sockets[websocket] = (code, reason)
+        pump = self.outbound_pumps.get(websocket)
+        if pump:
+            pump.abort()
+
+    def _prepare_bus_event(self, event: dict) -> None:
+        """Gate matching local sockets before asynchronous control dispatch."""
+        kind, action = event.get("kind"), event.get("action")
+        if (kind, action) == ("session_control", "disconnect"):
+            reason = str(event.get("reason") or "Session revoked")[:120]
+            sockets = [ws for connections in self.room_connections.values() for ws, _ in connections]
+            sockets.extend(ws for connections in self.user_connections.values() for ws in connections)
+            for websocket in sockets:
+                if self._session_control_matches(websocket, event):
+                    self._quiesce_socket(websocket, 4401, reason)
+        elif (kind, action) == ("room_control", "disconnect_user"):
+            try:
+                room_uid, user_uid = UUID(str(event["room_uid"])), UUID(str(event["user_uid"]))
+            except (KeyError, ValueError, TypeError):
+                return
+            reason = str(event.get("reason") or "Access to this space was restricted")[:120]
+            for websocket, uid in self.room_connections.get(room_uid, []):
+                if uid == user_uid:
+                    self._quiesce_socket(websocket, 4001, reason)
+        elif (kind, action) == ("account_control", "disconnect_account"):
+            try:
+                user_uid = UUID(str(event["user_uid"]))
+            except (KeyError, ValueError, TypeError):
+                return
+            reason = str(event.get("reason") or "Account access restricted")[:120]
+            for websocket in self.user_connections.get(user_uid, []):
+                self._quiesce_socket(websocket, 4003, reason)
+            for connections in self.room_connections.values():
+                for websocket, uid in connections:
+                    if uid == user_uid:
+                        self._quiesce_socket(websocket, 4003, reason)
+
+    async def _raise_if_revoked(self, websocket: WebSocket) -> None:
+        restriction = self._blocked_sockets.get(websocket)
+        if restriction is None:
+            return
+        code, reason = restriction
+        try:
+            await asyncio.wait_for(
+                websocket.close(code=code, reason=reason),
+                timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+            )
+        except Exception:
+            pass
+        raise WebSocketDisconnect(code=code)
+
+    async def _disconnect_control_socket(self, websocket, code, reason, room_uid=None):
+        self._quiesce_socket(websocket, code, reason)
+        try:
+            await self._raise_if_revoked(websocket)
+        except WebSocketDisconnect:
+            pass
+        try:
+            await asyncio.wait_for(
+                self.disconnect(websocket, room_uid),
+                timeout=max(0.1, config.REDIS_SOCKET_TIMEOUT_SECONDS + config.REALTIME_SEND_TIMEOUT_SECONDS),
+            )
+        except Exception:
+            logger.exception("Realtime control socket cleanup failed")
 
     async def _send_json(self, websocket: WebSocket, message: dict) -> None:
         await asyncio.wait_for(
@@ -106,6 +174,8 @@ class ConnectionManager:
             await pump.stop()
 
     def _enqueue_json(self, websocket: WebSocket, message: dict) -> bool:
+        if websocket in self._blocked_sockets:
+            return False
         pump = self.outbound_pumps.get(websocket)
         if not pump:
             logger.warning("Realtime outbound pump missing for local socket")
@@ -114,8 +184,10 @@ class ConnectionManager:
 
     async def send_confirmed(self, websocket: WebSocket, message: dict) -> None:
         """Application response: no direct fallback after registration."""
+        await self._raise_if_revoked(websocket)
         pump = self.outbound_pumps.get(websocket)
         if pump is None or not await pump.send_confirmed(message):
+            await self._raise_if_revoked(websocket)
             raise WebSocketDisconnect(code=1013)
 
     async def _evict_failed_consumer(
@@ -125,6 +197,8 @@ class ConnectionManager:
         reason: str,
         failed_pump: Optional[OutboundPump] = None,
     ) -> None:
+        if websocket in self._blocked_sockets:
+            return
         current = self.outbound_pumps.get(websocket)
         pump = failed_pump or current
         if pump is None or (current is not None and current is not pump):
@@ -231,6 +305,7 @@ class ConnectionManager:
             await realtime_service.publish_status(affected_user_uid, False)
 
     async def touch_connection(self, websocket: WebSocket) -> None:
+        await self._raise_if_revoked(websocket)
         connection_id = self.connection_ids.get(websocket)
         if connection_id:
             await realtime_service.touch_connection(connection_id)
@@ -279,30 +354,14 @@ class ConnectionManager:
                 if websocket in matched or not self._session_control_matches(websocket, event):
                     continue
                 matched.add(websocket)
-                try:
-                    await asyncio.wait_for(
-                        websocket.close(code=4401, reason=reason),
-                        timeout=config.REALTIME_SEND_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    pass
-                finally:
-                    await self.disconnect(websocket, room_uid)
+                await self._disconnect_control_socket(websocket, 4401, reason, room_uid)
 
         for _, connections in list(self.user_connections.items()):
             for websocket in list(connections):
                 if websocket in matched or not self._session_control_matches(websocket, event):
                     continue
                 matched.add(websocket)
-                try:
-                    await asyncio.wait_for(
-                        websocket.close(code=4401, reason=reason),
-                        timeout=config.REALTIME_SEND_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    pass
-                finally:
-                    await self.disconnect(websocket)
+                await self._disconnect_control_socket(websocket, 4401, reason)
 
     async def _handle_bus_event(self, event: dict) -> None:
         kind = event.get("kind")
@@ -355,15 +414,7 @@ class ConnectionManager:
             for websocket, connection_user_uid in list(self.room_connections.get(room_uid, [])):
                 if connection_user_uid != user_uid:
                     continue
-                try:
-                    await asyncio.wait_for(
-                        websocket.close(code=4001, reason=reason),
-                        timeout=config.REALTIME_SEND_TIMEOUT_SECONDS,
-                    )
-                except Exception:
-                    pass
-                finally:
-                    await self.disconnect(websocket, room_uid)
+                await self._disconnect_control_socket(websocket, 4001, reason, room_uid)
 
     def set_active_dialog(self, websocket: WebSocket, dialog_with_uid: UUID):
         self.active_dialogs[websocket] = dialog_with_uid
@@ -372,6 +423,8 @@ class ConnectionManager:
         return self.active_dialogs.get(websocket)
 
     async def send_to_specific_user(self, websocket: WebSocket, message: dict):
+        if websocket in self._blocked_sockets:
+            return
         pump = self.outbound_pumps.get(websocket)
         if pump:
             if not pump.enqueue(message):
