@@ -86,6 +86,12 @@ class OutboundPump:
             self._resolve(receipt, False)
             self.queue.task_done()
 
+    def abort(self) -> None:
+        """Stop accepting queued writes immediately on access revocation."""
+        if self.running:
+            self._task.cancel()
+        self._discard_pending()
+
     async def stop(self) -> None:
         task = self._task
         self._task = None
