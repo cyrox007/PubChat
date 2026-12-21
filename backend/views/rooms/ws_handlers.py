@@ -26,6 +26,8 @@ from utils.file_handler import (
 )
 from utils.logger import setup_logger
 
+from views.realtime.ws_auth import send_realtime_ready
+
 logger = setup_logger(__name__)
 
 
@@ -40,19 +42,24 @@ async def initialize_websocket(
         reason = "Доступ к пространству ограничен"
         if ban_info and ban_info.get("reason"):
             reason = f"{reason}: {ban_info['reason']}"
+        await release_realtime_session(db_session)
         await websocket.close(code=4001, reason=reason[:120])
         return False
 
     room = await Room.get_room_by_uid(db_session, room_uid)
     if not room or not room.is_active:
         logger.warning("Пространство не найдено: %s", room_uid)
+        await release_realtime_session(db_session)
         await websocket.close(code=1008, reason="Space not found")
         return False
 
+    # Redis registration and fan-out must not hold the admission transaction.
+    await release_realtime_session(db_session)
     await manager.connect_to_room(websocket, room_uid, user_uid)
     await manager.update_user_activity(db_session, user_uid)
 
     active_mute = await Penalty.get_active_mute(db_session, user_uid)
+    await release_realtime_session(db_session)
     if active_mute:
         await websocket.send_json(
             {
@@ -65,7 +72,9 @@ async def initialize_websocket(
             }
         )
 
-    await send_initial_data(websocket, db_session, room_uid)
+    if not await send_initial_data(websocket, db_session, room_uid):
+        await websocket.close(code=1008, reason="Space not found")
+        return False
     return True
 
 
@@ -73,16 +82,18 @@ async def send_initial_data(
     websocket: WebSocket,
     db_session: AsyncSession,
     room_uid: UUID,
-) -> None:
+) -> bool:
     room_info = await Room.get_room_with_details(db_session, room_uid)
     if not room_info:
-        return
-
-    await websocket.send_json({"type": "room_info", "room": room_info})
+        await release_realtime_session(db_session)
+        return False
 
     # Re-send a recent window after reconnect. The SPA de-duplicates by the
-    # canonical server uid and the client event id (`frontId`).
+    # canonical server uid and the client event id (`frontId`). Both payloads
+    # are materialized by the ORM helpers before the session is released.
     last_messages = await Message.get_last_messages(db_session, room_uid, limit=20)
+    await release_realtime_session(db_session)
+    await websocket.send_json({"type": "room_info", "room": room_info})
     await websocket.send_json(
         {
             "type": "initial_data",
@@ -90,6 +101,7 @@ async def send_initial_data(
             "resume": True,
         }
     )
+    return True
 
 
 async def _rate_limit_message(websocket: WebSocket, user_uid: UUID, db_session: AsyncSession, room_uid: UUID) -> bool:
@@ -696,16 +708,29 @@ async def handle_websocket_connection(
 ):
     normalized_room_uid = UUID(str(room_uid))
     user_uid = UUID(user["user_uid"])
-    connected = False
+    initialization_timed_out = False
 
     try:
-        connected = await initialize_websocket(
-            websocket,
-            db_session,
-            normalized_room_uid,
-            user_uid,
-        )
+        try:
+            connected = await asyncio.wait_for(
+                initialize_websocket(websocket, db_session, normalized_room_uid, user_uid),
+                timeout=config.REALTIME_INIT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            initialization_timed_out = True
+            logger.warning("Space realtime initialization timed out")
+            await Database.close_session(db_session)
+            try:
+                await asyncio.wait_for(
+                    websocket.close(code=1013, reason="Realtime initialization timed out"),
+                    timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                )
+            except Exception:
+                pass
+            return
         if not connected:
+            return
+        if not await send_realtime_ready(websocket, "room", normalized_room_uid):
             return
         await process_incoming_messages(
             websocket,
@@ -732,4 +757,13 @@ async def handle_websocket_connection(
             pass
     finally:
         # Registration can succeed before initialization finishes.
-        await manager.disconnect(websocket, normalized_room_uid)
+        if initialization_timed_out:
+            try:
+                await asyncio.wait_for(
+                    manager.disconnect(websocket, normalized_room_uid),
+                    timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                )
+            except Exception:
+                logger.warning("Space initialization timeout cleanup failed", exc_info=True)
+        else:
+            await manager.disconnect(websocket, normalized_room_uid)

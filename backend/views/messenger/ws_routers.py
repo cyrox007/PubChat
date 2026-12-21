@@ -4,6 +4,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, status
 
 from components.message.encryption_policy import assert_plaintext_allowed
 from database import Database
+from socket_manager import private_manager
 from utils.logger import setup_logger
 from views.messenger.ws_handlers import handle_messenger_connection
 from views.realtime.ws_auth import authenticate_websocket
@@ -21,6 +22,13 @@ class EncryptionPolicyWebSocket:
     def __getattr__(self, name):
         return getattr(self._websocket, name)
 
+    @property
+    def outbound_transport(self) -> WebSocket:
+        return self._websocket
+
+    async def send_json(self, message: dict) -> None:
+        await private_manager.send_confirmed(self, message)
+
     async def receive_json(self, *args, **kwargs):
         while True:
             data = await self._websocket.receive_json(*args, **kwargs)
@@ -31,11 +39,14 @@ class EncryptionPolicyWebSocket:
             except (TypeError, ValueError):
                 return data
             try:
-                async with Database.sessionmaker() as db:
+                db = Database.sessionmaker()()
+                try:
                     await assert_plaintext_allowed(db, self._account_uid, receiver_uid)
+                finally:
+                    await Database.close_session(db)
             except HTTPException as exc:
                 detail = exc.detail if isinstance(exc.detail, dict) else {"error_type": "conversation_requires_e2ee"}
-                await self._websocket.send_json({
+                await self.send_json({
                     "type": "error",
                     "frontId": data.get("frontId"),
                     **detail,
@@ -52,6 +63,7 @@ def install(app: FastAPI):
         user = await authenticate_websocket(
             websocket=websocket,
             target="messenger",
+            defer_ready=True,
         )
         if not user:
             return

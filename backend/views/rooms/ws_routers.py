@@ -18,6 +18,7 @@ def install(app: FastAPI):
             websocket=websocket,
             target="room",
             resource_uid=room_uid,
+            defer_ready=True,
         )
         if not user:
             return

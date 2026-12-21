@@ -185,7 +185,7 @@ export default {
 
             // Cover ticket retrieval, TCP/TLS establishment and the auth frame.
             // Invalidate this attempt before closing so a late result cannot win.
-            roomConnectTimer = setTimeout(() => {
+            const onHandshakeTimeout = () => {
                 if (generation !== roomConnectionGeneration) return;
                 roomConnectionGeneration += 1;
                 roomConnectTimer = null;
@@ -201,7 +201,8 @@ export default {
                 });
                 try { stalledSocket?.close(4000, 'Connection timeout'); } catch { /* noop */ }
                 dispatch('scheduleReconnect', roomId);
-            }, 15000);
+            };
+            roomConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
 			try {
 				const prepared = await RealtimeService.prepareSocket('room', roomId);
@@ -217,6 +218,9 @@ export default {
 				socket.onopen = () => {
 					if (generation !== roomConnectionGeneration) return;
 					handshakeStage = 'auth';
+                    clearConnectTimer();
+                    // Verification (8s), initialization (8s), ready send (5s) + margin.
+                    roomConnectTimer = setTimeout(onHandshakeTimeout, 25000);
 					commit('setConnectionState', 'authenticating');
 					const lastMessage = state.messages[state.messages.length - 1];
 					socket.send(JSON.stringify({

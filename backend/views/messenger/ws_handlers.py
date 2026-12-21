@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
@@ -26,6 +27,8 @@ from settings import config
 from socket_manager import private_manager
 from utils.file_handler import remove_saved_file, save_message_files, save_message_voice
 from utils.logger import setup_logger
+
+from views.realtime.ws_auth import send_realtime_ready
 
 logger = setup_logger(__name__)
 
@@ -67,6 +70,7 @@ async def initialize_messenger_connection(
 ) -> None:
     await private_manager.connect_to_messenger(websocket, user_uid)
     await User.update_last_online(db_session, user_uid)
+    await release_realtime_session(db_session)
 
 
 async def _dm_allowed(
@@ -419,12 +423,18 @@ async def handle_send_private_message(
 
             if policy.get("web_push_eligible"):
                 try:
-                    async with Database.sessionmaker() as push_db:
+                    # Do not hold the frame transaction while acquiring a second
+                    # connection for best-effort push delivery.
+                    await release_realtime_session(db_session)
+                    push_db = Database.sessionmaker()()
+                    try:
                         await queue_messenger_web_push(
                             push_db,
                             receiver_legacy_uid=receiver_uid,
                             sender_legacy_uid=sender_uid,
                         )
+                    finally:
+                        await Database.close_session(push_db)
                 except Exception:
                     # External delivery is best-effort and must never turn a
                     # successfully persisted direct message into a send failure.
@@ -553,12 +563,48 @@ async def handle_messenger_connection(
     db_session: AsyncSession = None,
 ):
     user_uid = UUID(user["user_uid"])
-    connected = False
+    initialization_timed_out = False
 
     try:
-        await initialize_messenger_connection(websocket, user_uid, db_session)
-        connected = True
-        await handle_private_messages(websocket, user_uid, db_session)
+        try:
+            try:
+                await asyncio.wait_for(
+                    initialize_messenger_connection(websocket, user_uid, db_session),
+                    timeout=config.REALTIME_INIT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                initialization_timed_out = True
+                logger.warning("Messenger realtime initialization timed out")
+                await Database.close_session(db_session)
+                try:
+                    await asyncio.wait_for(
+                        websocket.close(code=1013, reason="Realtime initialization timed out"),
+                        timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                    )
+                except Exception:
+                    pass
+                return
+            if not await send_realtime_ready(websocket, "messenger"):
+                return
+            await handle_private_messages(websocket, user_uid, db_session)
+        finally:
+            # Registration can succeed before initialization finishes.
+            # A failed active-context cleanup must not skip socket cleanup.
+            try:
+                await _clear_active_dialog_context(websocket, user_uid)
+            except Exception:
+                logger.exception("Messenger active context cleanup failed")
+            finally:
+                try:
+                    if initialization_timed_out:
+                        await asyncio.wait_for(
+                            private_manager.disconnect(websocket),
+                            timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
+                        )
+                    else:
+                        await private_manager.disconnect(websocket)
+                except Exception:
+                    logger.exception("Messenger realtime cleanup failed")
     except WebSocketDisconnect:
         logger.info("Messenger realtime disconnected: user=%s", user_uid)
     except Exception:
@@ -567,7 +613,3 @@ async def handle_messenger_connection(
             await websocket.close(code=1011, reason="Realtime messenger error")
         except Exception:
             pass
-    finally:
-        if connected:
-            await _clear_active_dialog_context(websocket, user_uid)
-            await private_manager.disconnect(websocket)

@@ -78,6 +78,13 @@ class TypingAwareWebSocket:
     def __getattr__(self, name):
         return getattr(self._websocket, name)
 
+    @property
+    def outbound_transport(self) -> WebSocket:
+        return self._websocket
+
+    async def send_json(self, message: dict) -> None:
+        await room_manager.send_confirmed(self, message)
+
     async def receive_json(self, *args, **kwargs):
         while True:
             await release_realtime_session(self._db_session)
