@@ -1,0 +1,163 @@
+"""Same-runner registration resource profile; run with CI PostgreSQL/Redis only."""
+import asyncio
+import json
+import os
+import socket
+import time
+from uuid import UUID, uuid4
+
+import httpx
+import uvicorn
+import websockets
+
+from app import app
+from components.realtime import realtime_service
+from components.room.model import Room
+from components.space.model import SpaceMembership
+from database import Database
+from settings import config
+from utils import password as passwords
+from components.identity import service as identity
+
+
+def stats(values):
+    ordered = sorted(values)
+    def percentile(p):
+        return round(ordered[min(len(ordered)-1, int((len(ordered)-1)*p))]*1000, 2) if ordered else None
+    return {"n":len(ordered),"p50_ms":percentile(.5),"p95_ms":percentile(.95),"p99_ms":percentile(.99),"max_ms":percentile(1)}
+
+
+async def main():
+    if not os.environ.get("PUBCHAT_REGISTRATION_PROFILE") == "1" or config.DB_NAME != "chat_ci":
+        raise RuntimeError("Run only on isolated CI database")
+    sock = socket.socket()
+    sock.bind(("127.0.0.1",0))
+    sock.listen()
+    port=sock.getsockname()[1]
+    server=uvicorn.Server(uvicorn.Config(app,log_level="warning",access_log=False,lifespan="on"))
+    server_task=asyncio.create_task(server.serve(sockets=[sock]))
+    while not server.started:
+        if server_task.done(): await server_task
+        await asyncio.sleep(.01)
+    suffix=uuid4().hex[:8]
+    password="synthetic-profile-password"
+    pool=Database.get_engine().pool
+    hash_samples=[]
+    hash_pool=[]
+    def measured(fn):
+        def wrap(*args):
+            started=time.perf_counter()
+            hash_pool.append(pool.checkedout())
+            try: return fn(*args)
+            finally: hash_samples.append(time.perf_counter()-started)
+        return wrap
+    if hasattr(identity,"hash_password"):
+        identity.hash_password=measured(identity.hash_password)
+    else:
+        passwords.hash_password=measured(passwords.hash_password)
+
+    async def api_for(peer):
+        client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,12345)),base_url="http://test",timeout=60)
+        csrf=(await client.get("/csrf/get")).json()["csrf_token"]
+        return client,{"X-CSRF-Token":csrf}
+
+    client,headers=await api_for("192.0.2.2")
+    sockets=[]
+    try:
+        seed_handle="seed"+suffix
+        response=await client.post("/identity/v2/register",json={"handle":seed_handle,"password":password},headers=headers)
+        assert response.status_code==201,response.text
+        account_uid=UUID(response.json()["account"]["uid"])
+        room_uid=uuid4()
+        async with Database.sessionmaker()() as db:
+            db.add(Room(uid=room_uid,name="registration profile",owner_uid=account_uid,is_active=True))
+            await db.flush()
+            db.add(SpaceMembership(room_uid=room_uid,account_uid=account_uid))
+            await db.commit()
+        for target in ("room","messenger"):
+            ticket,_=await realtime_service.issue_ticket(account_uid,target,room_uid if target=="room" else None)
+            path=f"rooms/{room_uid}" if target=="room" else "messenger"
+            ws=await websockets.connect(f"ws://127.0.0.1:{port}/ws/v2/{path}",ping_interval=None)
+            sockets.append(ws)
+            await ws.send(json.dumps({"type":"auth","ticket":ticket}))
+            while True:
+                ready=json.loads(await asyncio.wait_for(ws.recv(),10))
+                if ready.get("type")=="realtime_ready": break
+
+        for n in (1,5,10,25,50):
+            stop=asyncio.Event()
+            latency={"ready":[],"http":[],"auth":[],"space_ws":[],"messenger_ws":[],"event_loop":[],"registration":[]}
+            errors={}
+            pool_peak=active_peak=waiting_peak=0
+            status_counts={}
+            hash_samples.clear()
+            hash_pool.clear()
+            def record(name,status):
+                if status:
+                    errors[name]=errors.get(name,0)+1
+            async def monitor():
+                nonlocal pool_peak,active_peak,waiting_peak
+                while not stop.is_set():
+                    started=time.perf_counter()
+                    await asyncio.sleep(.01)
+                    latency["event_loop"].append(max(0,time.perf_counter()-started-.01))
+                    pool_peak=max(pool_peak,pool.checkedout())
+                    state=passwords.password_workload() if hasattr(passwords,"password_workload") else {"active":0,"waiting":0}
+                    active_peak=max(active_peak,state["active"])
+                    waiting_peak=max(waiting_peak,state["waiting"])
+            async def http_probe(name,path):
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}",timeout=60) as probe:
+                    while not stop.is_set():
+                        started=time.perf_counter()
+                        try:
+                            result=await probe.get(path)
+                            record(name,result.status_code!=200)
+                        except Exception: record(name,True)
+                        latency[name].append(time.perf_counter()-started)
+                        await asyncio.sleep(.03)
+            async def ws_probe(name,ws):
+                while not stop.is_set():
+                    started=time.perf_counter()
+                    try:
+                        pong=await ws.ping()
+                        await asyncio.wait_for(pong,30)
+                    except Exception: record(name,True)
+                    latency[name].append(time.perf_counter()-started)
+                    await asyncio.sleep(.03)
+            async def login_probe():
+                started=time.perf_counter()
+                response=await client.post("/identity/v2/login",json={"identifier":seed_handle,"password":password},headers=headers)
+                record("auth_"+str(response.status_code),response.status_code!=200)
+                latency["auth"].append(time.perf_counter()-started)
+            async def registration(i):
+                peer=f"198.18.{n}.{i+1}"
+                cli,head=await api_for(peer)
+                try:
+                    started=time.perf_counter()
+                    response=await cli.post("/identity/v2/register",json={"handle":f"load{suffix}{n}_{i}","password":password},headers=head)
+                    latency["registration"].append(time.perf_counter()-started)
+                    status_counts[str(response.status_code)]=status_counts.get(str(response.status_code),0)+1
+                finally: await cli.aclose()
+            probes=[asyncio.create_task(monitor()),asyncio.create_task(http_probe("ready","/health/ready")),asyncio.create_task(http_probe("http","/service/version")),asyncio.create_task(ws_probe("space_ws",sockets[0])),asyncio.create_task(ws_probe("messenger_ws",sockets[1]))]
+            try:
+                await asyncio.sleep(.05)
+                await asyncio.gather(login_probe(), *(registration(i) for i in range(n)))
+            finally:
+                stop.set()
+                await asyncio.gather(*probes)
+            report={"mode":os.environ.get("PROFILE_MODE"),"n":n,"status":status_counts,"errors":errors,"latency":{k:stats(v) for k,v in latency.items()},"pool_peak":max([pool_peak,*hash_pool]),"pool_at_hash_peak":max(hash_pool,default=0),"hash":stats(hash_samples),"active_peak":active_peak if hasattr(passwords,"password_workload") else int(bool(hash_samples)),"waiting_peak":waiting_peak if hasattr(passwords,"password_workload") else None}
+            print("REGISTRATION_PROFILE "+json.dumps(report),flush=True)
+            assert all(code in {"201","503"} for code in status_counts),report
+            if os.environ.get("PROFILE_MODE")=="after":
+                assert not any(v for k,v in errors.items() if not k.startswith("auth_")),report
+                assert active_peak<=2 and waiting_peak<=8,report
+                assert len(latency["event_loop"])>0,report
+    finally:
+        for ws in sockets: await ws.close()
+        await client.aclose()
+        server.should_exit=True
+        await server_task
+        await Database.dispose()
+
+if __name__=="__main__":
+    asyncio.run(main())

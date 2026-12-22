@@ -150,8 +150,8 @@ class User(Database.Base):
 
         # Формируем условия запроса
         conditions = [
-            cls.email.ilike(normalized),
-            cls.username.ilike(normalized)
+            func.lower(cls.email) == normalized.casefold(),
+            func.lower(cls.username) == normalized.casefold()
         ]
         
         # Добавляем условие для телефона, только если есть варианты
@@ -165,7 +165,7 @@ class User(Database.Base):
         user = result.scalars().first()
         
         if user:
-            logger.info(f"Пользователь найден: {normalized}")
+            logger.info("Пользователь найден")
         return user
 
     @classmethod

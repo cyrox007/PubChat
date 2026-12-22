@@ -371,6 +371,10 @@ const register = async () => {
 			handleError.value = 'Такой адрес уже занят. Попробуйте другой.';
 		} else if (error.response?.status === 409) {
 			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные и попробуйте снова.';
+		} else if (errorType === 'password_policy_temporarily_unavailable') {
+			errorMessage.value = 'Во время обновления сервера длинные пароли временно недоступны. Попробуйте позже.';
+		} else if (error.response?.status === 429 || error.response?.status === 503) {
+			errorMessage.value = 'Регистрация временно недоступна. Попробуйте немного позже.';
 		} else if (error.response?.status === 422) {
 			errorMessage.value = 'Проверьте введённые данные.';
 		} else {

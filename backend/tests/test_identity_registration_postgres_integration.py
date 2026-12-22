@@ -10,7 +10,7 @@ from components.realtime.redis_client import create_redis_client
 
 from fastapi import HTTPException, FastAPI, Depends, Request as APIRequest
 from sqlalchemy.ext.asyncio import AsyncSession
-from views.identity.routers import check_handle_budget
+from views.identity.routers import check_handle_budget, check_registration_budget
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from sqlalchemy import func, select, text, update
 from passlib.context import CryptContext
@@ -24,6 +24,7 @@ from components.identity.schemas import RegisterRequest
 from components.identity.service import register_account
 from components.user.model import User
 from database import Database
+from settings import config
 
 
 @unittest.skipUnless(os.getenv("PUBCHAT_POSTGRES_INTEGRATION") == "1", "PostgreSQL integration environment is not enabled")
@@ -45,7 +46,7 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                                              password="synthetic-password", email=email)
                     barrier = asyncio.Barrier(2)
                     async def register(payload):
-                        session = await Database.get_session()
+                        session = Database.sessionmaker()()
                         real_execute = session.execute
                         count = 0
                         async def execute(*args, **kwargs):
@@ -190,7 +191,8 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                         self.assertEqual(await db.scalar(select(Credential.secret_hash).where(Credential.account_uid==uid,Credential.kind=="password")),legacy_hash)
             finally:
                 await Database.dispose()
-        asyncio.run(case())
+        with patch.object(config,'PASSWORD_HASH_WRITE_SCHEME','bcrypt_sha256'):
+            asyncio.run(case())
 
     def test_real_redis_shared_nat_budget_and_trusted_proxy(self):
         async def case():
@@ -216,4 +218,40 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                 await clear(peer)
                 await redis.aclose()
                 await Database.dispose()
+        asyncio.run(case())
+
+    def test_registration_hash_wait_and_shared_signup_budget(self):
+        async def case():
+            peer="192.0.2.211"
+            suffix=uuid4().hex[:8]
+            request=Request({"type":"http","method":"POST","path":"/identity/v2/register","headers":[],"client":(peer,34567),"server":("local",80),"scheme":"http"})
+            entered, release=asyncio.Event(),asyncio.Event()
+            from utils.password import hash_password_async
+            async def delay(value):
+                entered.set()
+                await release.wait()
+                return await hash_password_async(value)
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,34567)),base_url="http://test") as client:
+                    csrf=(await client.get("/csrf/get")).json()["csrf_token"]
+                    headers={"X-CSRF-Token":csrf}
+                    with patch("components.identity.service.hash_password_async",side_effect=delay):
+                        task=asyncio.create_task(client.post("/identity/v2/register",json={"handle":"res"+suffix,"password":"password-123"},headers=headers))
+                        try:
+                            await asyncio.wait_for(entered.wait(),1)
+                            self.assertEqual(Database.get_engine().pool.checkedout(),0)
+                            self.assertTrue(await Database.health_check())
+                        finally:
+                            release.set()
+                            reply=await task
+                        self.assertEqual(reply.status_code,201,reply.text)
+                    # Fill the same shared key up to the exact 30/min ceiling.
+                    for _ in range(29): await check_registration_budget(request)
+                    with patch("components.identity.service.hash_password_async",side_effect=AssertionError("unexpected hashing")):
+                        for path,payload in (("/identity/v2/register",{"handle":"next"+suffix,"password":"password-123"}),
+                            ("/users/registration",{"username":"old"+suffix,"password":"password-123","email":suffix+"@example.com","phone":"+79111111111"})):
+                            rejected=await client.post(path,json=payload,headers=headers)
+                            self.assertEqual(rejected.status_code,429,rejected.text)
+                            self.assertEqual(Database.get_engine().pool.checkedout(),0)
+            finally: await Database.dispose()
         asyncio.run(case())

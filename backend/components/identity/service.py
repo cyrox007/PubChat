@@ -25,7 +25,7 @@ from components.user.model import User
 from services.auth_service import generate_tokens
 from settings import config
 from utils.jwt import validate_refresh_token
-from utils.password import hash_password, verify_password
+from utils.password import hash_password_async, verify_password_async
 from utils.user_agents import parse_user_agent
 
 DEVICE_ID_HEADER = "X-PubChat-Device-ID"
@@ -337,6 +337,8 @@ async def _issue_session(db: AsyncSession, account: Account, request: Request) -
 
 
 async def register_account(db: AsyncSession, payload: RegisterRequest, request: Request, *, legacy_profile: dict | None = None, issue_session: bool = True) -> tuple[Account, dict]:
+    # Callers use a lazy session: CPU work precedes the first SQL statement.
+    password_hash = await hash_password_async(payload.password)
     handle = payload.handle.strip()
     normalized_handle = handle.casefold()
     existing_handle = await db.execute(
@@ -348,7 +350,6 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error_type": "handle_taken", "field": "handle"})
 
     email = str(payload.email).strip().casefold() if payload.email else None
-    password_hash = hash_password(payload.password)
     if email:
         existing_email = await db.execute(
             select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).union_all(
@@ -446,18 +447,36 @@ async def authenticate_account(db: AsyncSession, identifier: str, password: str,
         account_uid = identifier_credential.account_uid if identifier_credential else None
 
     if account_uid is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"error_type": "invalid_credentials"})
+        await db.rollback()
+        await verify_password_async(password, None)
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
 
     account = await db.get(Account, account_uid)
-    if not account or account.status != "active" or account.deleted_at is not None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error_type": "account_unavailable"})
+    if not account:
+        await db.rollback()
+        await verify_password_async(password, None)
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
 
     password_result = await db.execute(
         select(Credential).where(Credential.account_uid == account.uid, Credential.kind == "password").limit(1)
     )
     password_credential = password_result.scalar_one_or_none()
-    if not password_credential or not password_credential.secret_hash or not verify_password(password, password_credential.secret_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail={"error_type": "invalid_credentials"})
+    if not password_credential or not password_credential.secret_hash:
+        await db.rollback()
+        await verify_password_async(password, None)
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
+    credential_uid, secret_hash = password_credential.uid, password_credential.secret_hash
+    # Release the read transaction while the worker computes. Only immutable
+    # scalar values survive rollback. Recheck account/credential before issuing.
+    await db.rollback()
+    if not await verify_password_async(password, secret_hash):
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
+    account = await db.get(Account, account_uid, populate_existing=True, with_for_update=True)
+    credential = await db.get(Credential, credential_uid, populate_existing=True, with_for_update=True)
+    if not account or account.status != "active" or account.deleted_at is not None:
+        raise HTTPException(status_code=403, detail={"error_type": "account_unavailable"})
+    if not credential or credential.account_uid != account_uid or credential.kind != "password" or credential.secret_hash != secret_hash:
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
 
     tokens = await _issue_session(db, account, request)
     await db.commit()

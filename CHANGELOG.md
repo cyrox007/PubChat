@@ -1,5 +1,9 @@
 # PubChat — история версий
 
+## Unreleased — Identity registration resource isolation
+
+- Redis registration/login budgets before IO-heavy work; bounded off-loop password hashing, shortened DB lifetimes and revalidation on login. Verifier-first rolling update/rollback gate with explicit new hash activation. Legacy privacy contracts preserved without enumeration preflight; remaining verification-first tracked in #187.
+
 ## Unreleased — регистрация #169
 
 - Web: живые подсказки имени, формата email и пароля; атомарная регистрация, Redis до PostgreSQL, bounded budget и защита case-insensitive handle. Публичные проверки email/phone ограничены форматом, регистрация возвращает нейтральный конфликт. Новые пароли bcrypt_sha256, прежние bcrypt продолжают проверяться. Физическая и native интеграционная QA ожидают; VERSION не меняется.

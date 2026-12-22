@@ -72,3 +72,12 @@ Rolling application workers can overlap briefly across code versions. Schema mig
 ## Operational invariant
 
 A routine PubChat deploy must not deliberately take the HTTP listener down. The listener belongs to systemd, application workers are replaced with rolling reload, and a full supervisor restart is protected by socket activation. Direct manual teardown of both `pubchat-backend.service` and `pubchat-backend.socket` is reserved for incident recovery or deliberate infrastructure maintenance.
+
+### Identity password rolling update / rollback gate
+
+Before updating, inspect historical case collisions (`SELECT lower(handle), count(*) FROM personas GROUP BY lower(handle) HAVING count(*) > 1`); test populated restore copy and index build/write-lock duration, stop for conflicts, never rename identities automatically. Back up DB and retain tested restore.
+
+1. Deploy dual-verifier build with PASSWORD_HASH_WRITE_SCHEME=bcrypt. This phase deliberately rejects new passwords beyond bcrypt's byte limit, rather than truncating. Confirm every process is updated and both existing bcrypt and any previously created bcrypt_sha256 users can log in.
+2. Stage and verify rollback candidate also has the dual verifier. Only then activate PASSWORD_HASH_WRITE_SCHEME=bcrypt_sha256 in all workers and verify synthetic new/old accounts, both projections.
+3. After activation do not revert to bcrypt-only binary; keep dual verifier when reverting app logic. Do not force rehash or reset stored credentials. If rollback cannot retain verifier stop release and use the previously staged dual-verifier build.
+4. Production proxy/NAT and capacity checks require a separate release decision; no actual production change is part of this PR.

@@ -37,6 +37,11 @@ class Config:
             return f"{protocol}{address}"
         return f"{protocol}{address}:{port}"
 
+    # Stage verifier-first rolling deployment before enabling new writes.
+    PASSWORD_HASH_WRITE_SCHEME = os.getenv('PASSWORD_HASH_WRITE_SCHEME', 'bcrypt').strip().lower()
+    if PASSWORD_HASH_WRITE_SCHEME not in {'bcrypt', 'bcrypt_sha256'}:
+        raise ValueError('Unsupported PASSWORD_HASH_WRITE_SCHEME')
+
     # Database
     DB_HOST = os.getenv("DB_HOST", "localhost")
     DB_PORT = os.getenv("DB_PORT", "5432")

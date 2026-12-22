@@ -101,6 +101,20 @@ jobs:
           python -m unittest tests.test_postgres_integration
           python -m unittest tests.test_space_reply_postgres_integration
           python -m unittest tests.test_message_frontid_postgres_integration
+      - name: Compare registration resource profile on the same runner
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
+        env:
+          PUBCHAT_REGISTRATION_PROFILE: "1"
+          PASSWORD_HASH_WRITE_SCHEME: bcrypt_sha256
+        run: |
+          root="$(git rev-parse --show-toplevel)"
+          profile="$root/backend/tests/registration_resource_profile.py"
+          old="$RUNNER_TEMP/registration-profile-baseline"
+          git fetch --depth=1 origin d24163776ce05fef2536c05557e88a7e366ab89e
+          git worktree add --detach "$old" d24163776ce05fef2536c05557e88a7e366ab89e
+          trap 'git -C "$root" worktree remove --force "$old"' EXIT
+          (cd "$old/backend"; PYTHONPATH="$old/backend" PROFILE_MODE=before python "$profile")
+          (cd "$root/backend"; PYTHONPATH="$root/backend" PROFILE_MODE=after python "$profile")
       - name: Test moderation lexicon revisions and rollback against PostgreSQL
         env:
           PUBCHAT_POSTGRES_INTEGRATION: "1"
@@ -368,6 +382,11 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: backend/requirements.txt
+      - name: Inspect full frontend dependency advisories
+        working-directory: frontend
+        run: |
+          npm audit --json > "$RUNNER_TEMP/npm-full-audit.json" || true
+          cat "$RUNNER_TEMP/npm-full-audit.json"
       - name: Audit production frontend dependencies
         id: npm_audit
         continue-on-error: true
