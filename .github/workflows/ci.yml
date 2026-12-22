@@ -101,6 +101,19 @@ jobs:
           python -m unittest tests.test_postgres_integration
           python -m unittest tests.test_space_reply_postgres_integration
           python -m unittest tests.test_message_frontid_postgres_integration
+      - name: Reproduce R15 on the previously reviewed HTTP implementation
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
+        env:
+          PUBCHAT_POSTGRES_INTEGRATION: "1"
+          PUBCHAT_R15_EXPECT_OLD: "1"
+        run: |
+          root="$(git rev-parse --show-toplevel)"
+          old="$RUNNER_TEMP/r15-accepted-baseline"
+          git fetch --depth=1 origin 00b1a125dae9942064772fb41e37846172dc6435
+          git worktree add --detach "$old" 00b1a125dae9942064772fb41e37846172dc6435
+          trap 'git -C "$root" worktree remove --force "$old"' EXIT
+          cp "$root/backend/tests/test_identity_registration_postgres_integration.py" "$old/backend/tests/"
+          (cd "$old/backend"; python -m unittest tests.test_identity_registration_postgres_integration.RegistrationPostgresIntegrationTests.test_r15_identifier_binding_changed_during_actual_password_work)
       - name: Compare registration resource profile on the same runner
         if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
         env:

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import time
+import threading
 import unittest
 from uuid import UUID, uuid4
 from unittest.mock import patch
@@ -13,14 +14,15 @@ from fastapi import HTTPException, FastAPI, Depends, Request as APIRequest
 from sqlalchemy.ext.asyncio import AsyncSession
 from views.identity.routers import check_handle_budget, check_registration_budget
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text, update, delete
 from passlib.context import CryptContext
 from sqlalchemy.exc import IntegrityError, DBAPIError
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from starlette.requests import Request
 
-from components.identity.model import Account, Credential, Persona
+from components.identity.model import Account, Credential, Persona, IdentitySession
+from components.device.model import UserDevice
 from components.identity.schemas import RegisterRequest
 from components.identity.service import register_account
 from components.user.model import User
@@ -331,4 +333,80 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                             reply=await pending
                         self.assertEqual(reply.status_code,401,reply.text)
                 finally: await Database.dispose()
+        asyncio.run(case())
+
+    def test_r15_identifier_binding_changed_during_actual_password_work(self):
+        async def case():
+            from utils import password as password_module
+            old = os.getenv("PUBCHAT_R15_EXPECT_OLD") == "1"
+            suffix=uuid4().hex[:8]
+            first_secret="actual-r15-password"
+            for index,(legacy,kind) in enumerate((legacy,kind) for legacy in (False,True) for kind in ("handle","email","phone")):
+                peer=f"192.0.2.{220+index}"
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,34567)),base_url="http://test") as client:
+                    csrf=(await client.get("/csrf/get")).json()["csrf_token"]
+                    headers={"X-CSRF-Token":csrf}
+                    profiles=[]
+                    for owner in ("a","b"):
+                        handle=f"r15{suffix}{index}{owner}"
+                        email=handle+"@example.com"
+                        phone="+79"+str((int(suffix,16)+index*2+int(owner=="b"))%10**9).zfill(9)
+                        seed=await client.post("/users/registration",json={"username":handle,"email":email,"phone":phone,"password":first_secret if owner=="a" else "different-r15-password"},headers=headers)
+                        self.assertEqual(seed.status_code,201,seed.text)
+                        profiles.append((UUID(seed.json()["user_id"]),handle,email,phone))
+                    (uid,handle,email,phone),(other_uid,other_handle,other_email,other_phone)=profiles
+                    identifier={"handle":handle,"email":email,"phone":phone.lstrip("+")}[kind]
+                    entered=asyncio.Event()
+                    release=threading.Event()
+                    loop=asyncio.get_running_loop()
+                    real_verify=password_module.verify_password
+                    def delayed_verify(*args):
+                        loop.call_soon_threadsafe(entered.set)
+                        if not release.wait(5):
+                            raise RuntimeError("R15 barrier timeout")
+                        return real_verify(*args)
+                    async with Database.sessionmaker()() as db:
+                        before=await db.scalar(select(func.count(UserDevice.uid)).where(UserDevice.user_uid==uid))
+                    path="/users/login" if legacy else "/identity/v2/login"
+                    with patch("utils.password.verify_password",side_effect=delayed_verify):
+                        pending=asyncio.create_task(client.post(path,json={"identifier":identifier,"password":first_secret},headers=headers))
+                        try:
+                            await asyncio.wait_for(entered.wait(),2)
+                            self.assertEqual(Database.get_engine().pool.checkedout(),0)
+                            # Independent transaction commits while the real
+                            # bcrypt worker is occupied; never alter password.
+                            async with Database.sessionmaker()() as mutation:
+                                if kind=="handle":
+                                    await mutation.execute(update(Persona).where(Persona.account_uid==uid).values(handle=handle+"x"))
+                                    await mutation.execute(update(User).where(User.uid==uid).values(username=handle+"x"))
+                                    await mutation.execute(update(Persona).where(Persona.account_uid==other_uid).values(handle=handle))
+                                    await mutation.execute(update(User).where(User.uid==other_uid).values(username=handle))
+                                elif kind=="email":
+                                    await mutation.execute(delete(Credential).where(Credential.account_uid==uid,Credential.kind=="email"))
+                                    await mutation.execute(update(User).where(User.uid==uid).values(email=None))
+                                else:
+                                    replacement="+78"+phone[3:]
+                                    await mutation.execute(update(Credential).where(Credential.account_uid==uid,Credential.kind=="phone").values(value_normalized=replacement))
+                                    await mutation.execute(update(User).where(User.uid==uid).values(phone=replacement))
+                                    await mutation.execute(update(Credential).where(Credential.account_uid==other_uid,Credential.kind=="phone").values(value_normalized=phone))
+                                    await mutation.execute(update(User).where(User.uid==other_uid).values(phone=phone))
+                                await mutation.commit()
+                        finally:
+                            release.set()
+                            reply=await pending
+                    expected=200 if old else (403 if legacy else 401)
+                    self.assertEqual(reply.status_code,expected,reply.text)
+                    async with Database.sessionmaker()() as db:
+                        after=await db.scalar(select(func.count(UserDevice.uid)).where(UserDevice.user_uid==uid))
+                        identities=await db.scalar(select(func.count(IdentitySession.uid)).where(IdentitySession.account_uid==uid))
+                    if old:
+                        self.assertEqual(reply.json()["user"]["uid"],str(uid))
+                        self.assertEqual(after,before+1)
+                    else:
+                        self.assertNotIn("access_token",reply.json())
+                        self.assertNotIn("refresh_token",reply.headers.get("set-cookie",""))
+                        self.assertEqual(after,before)
+                        self.assertEqual(identities,0)
+                    print(f"R15_HTTP_PG mode={'baseline' if old else 'fixed'} path={path} kind={kind} status={reply.status_code} session_delta={after-before}",flush=True)
+            await Database.dispose()
         asyncio.run(case())

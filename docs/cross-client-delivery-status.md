@@ -15,7 +15,7 @@
 
 | Пользовательский сценарий | Web / сервер | Android | iOS | Что ещё блокирует приёмку |
 | --- | --- | --- | --- | --- |
-| Registration UX #169 | Web/backend [#186](https://github.com/cyrox007/PubChat/pull/186) слит; follow-up R11–R14 в отдельном PR | Слиты #89/#90/#91; R09 A→B→A ожидает | Слиты #25/#26/#27 | Новый API 429/503/neutral conflict, физические устройства, privacy migration |
+| Registration UX #169 | Web/backend [#186](https://github.com/cyrox007/PubChat/pull/186) слит; follow-up R11–R18 #188; native policy/cooldown PRs pending separate review | Слиты #89/#90/#91; R09 A→B→A ожидает | Слиты #25/#26/#27 | Новый API 429/503/neutral conflict, физические устройства, privacy migration |
 | Регистрация, вход, refresh/logout | Есть Identity v2 | Код | Код | Сценарии отказов/сессий на реальных устройствах |
 | Private Multi-Persona: создать, выбрать | Сервер/Web [#108](https://github.com/cyrox007/PubChat/pull/108) | Слито [#35](https://github.com/cyrox007/PubChat-Android/pull/35) | Слито [#3](https://github.com/cyrox007/PubChat-iOS/pull/3) | Публичная адресация, attribution, cross-Persona privacy и device QA **не готовы** |
 | Подписки, друзья, блокировки | API + Web | Код, friendship hub [#36](https://github.com/cyrox007/PubChat-Android/pull/36) | Код, friendship hub [#4](https://github.com/cyrox007/PubChat-iOS/pull/4) | 401/403/409, block/revocation, реальное взаимодействие устройств |

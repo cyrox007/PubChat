@@ -43,8 +43,9 @@
 					<button class="password-toggle" type="button" :aria-pressed="showPassword" :aria-label="showPassword ? 'Скрыть ввод' : 'Показать ввод'" @click="showPassword = !showPassword">{{ showPassword ? 'Скрыть' : 'Показать' }}</button>
 				</label>
 
-				<button class="ui-button ui-button--primary ui-button--block" type="submit" :disabled="isSubmitting" :aria-busy="isSubmitting ? 'true' : 'false'">
+				<button class="ui-button ui-button--primary ui-button--block" type="submit" :disabled="isSubmitting || retrySeconds > 0" :aria-busy="isSubmitting ? 'true' : 'false'">
 					<span v-if="isSubmitting" class="button-pending"><span class="ui-spinner" aria-hidden="true"></span>Входим…</span>
+					<span v-else-if="retrySeconds > 0">Повторить через {{ retrySeconds }} с</span>
 					<span v-else>Войти</span>
 				</button>
 			</form>
@@ -67,6 +68,7 @@ import { useStore } from 'vuex';
 
 import AuthService from '@/API/AuthService';
 import CSRFService from '@/API/CSRFService';
+import { useAuthRetryCooldown } from '@/utils/authRetryCooldown';
 
 const router = useRouter();
 const store = useStore();
@@ -76,8 +78,10 @@ const password = ref('');
 const showPassword = ref(false);
 const errorMessage = ref('');
 const isSubmitting = ref(false);
+const { retrySeconds, startRetryCooldown } = useAuthRetryCooldown();
 
 const handleLogin = async () => {
+    if (isSubmitting.value || retrySeconds.value > 0) return;
 	errorMessage.value = '';
 	isSubmitting.value = true;
 	try {
@@ -93,6 +97,9 @@ const handleLogin = async () => {
 			errorMessage.value = 'Не удалось войти. Проверьте логин и пароль.';
 		} else if (errorType === 'account_unavailable' || error.response?.status === 403) {
 			errorMessage.value = 'Аккаунт сейчас недоступен. Подробности можно узнать в центре поддержки.';
+		} else if (error.response?.status === 429 || error.response?.status === 503) {
+            startRetryCooldown(error.response?.headers?.['retry-after']);
+            errorMessage.value = 'Вход временно недоступен. Попробуйте немного позже.';
 		} else {
 			errorMessage.value = 'Сервер недоступен. Попробуйте ещё раз.';
 		}

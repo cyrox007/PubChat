@@ -137,7 +137,7 @@ class User(Database.Base):
             raise
 
     @classmethod
-    async def get_user_by_credentials(cls, db_session: AsyncSession, identifier: str):
+    async def get_user_by_credentials(cls, db_session: AsyncSession, identifier: str, *, lock_uid=None):
         normalized = identifier.strip()
         
         # Подготовка условий для телефона
@@ -160,9 +160,11 @@ class User(Database.Base):
         
         # Единый запрос
         query = select(cls).where(or_(*conditions))
-        
-        result = await db_session.execute(query)
-        user = result.scalars().first()
+        if lock_uid is not None:
+            query = query.where(cls.uid == lock_uid).with_for_update()
+        result = await db_session.execute(query.limit(2))
+        users = result.scalars().all()
+        user = users[0] if len(users) == 1 else None
         
         if user:
             logger.info("Пользователь найден")

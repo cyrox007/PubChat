@@ -428,23 +428,45 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
     return account, tokens
 
 
+async def _resolve_login_binding(db: AsyncSession, candidates: list[str]):
+    """Return immutable (source, row uid, account uid) for a unique match."""
+    rows = (await db.execute(
+        select(Persona.uid, Persona.account_uid).where(func.lower(Persona.handle) == candidates[0]).limit(2)
+    )).all()
+    if rows:
+        return ("persona", rows[0].uid, rows[0].account_uid) if len(rows) == 1 else None
+    rows = (await db.execute(
+        select(Credential.kind, Credential.uid, Credential.account_uid).where(
+            Credential.kind.in_(["email", "phone"]), Credential.value_normalized.in_(candidates),
+        ).limit(2)
+    )).all()
+    return tuple(rows[0]) if len(rows) == 1 else None
+
+
+async def _lock_login_binding(db: AsyncSession, candidates: list[str], binding) -> bool:
+    source, row_uid, account_uid = binding
+    # Lock ONLY the original row, not another account's newly reassigned
+    # identifier. PostgreSQL re-evaluates this predicate after a lock wait.
+    if source == "persona":
+        query = select(Persona.uid).where(
+            Persona.uid == row_uid, Persona.account_uid == account_uid,
+            func.lower(Persona.handle) == candidates[0],
+        )
+    else:
+        query = select(Credential.uid).where(
+            Credential.uid == row_uid, Credential.kind == source,
+            Credential.account_uid == account_uid, Credential.value_normalized.in_(candidates),
+        )
+    if await db.scalar(query.with_for_update()) is None:
+        return False
+    # Re-resolve precedence/ambiguity while the original row remains locked.
+    return await _resolve_login_binding(db, candidates) == binding
+
+
 async def authenticate_account(db: AsyncSession, identifier: str, password: str, request: Request) -> tuple[Account, dict]:
     candidates = _normalize_identifier(identifier)
-    persona_result = await db.execute(
-        select(Persona).where(func.lower(Persona.handle) == candidates[0]).limit(1)
-    )
-    persona = persona_result.scalar_one_or_none()
-    account_uid = persona.account_uid if persona else None
-
-    if account_uid is None:
-        credential_result = await db.execute(
-            select(Credential).where(
-                Credential.kind.in_(["email", "phone"]),
-                Credential.value_normalized.in_(candidates),
-            ).limit(1)
-        )
-        identifier_credential = credential_result.scalar_one_or_none()
-        account_uid = identifier_credential.account_uid if identifier_credential else None
+    binding = await _resolve_login_binding(db, candidates)
+    account_uid = binding[2] if binding else None
 
     if account_uid is None:
         await db.rollback()
@@ -476,6 +498,9 @@ async def authenticate_account(db: AsyncSession, identifier: str, password: str,
     if not account or account.status != "active" or account.deleted_at is not None:
         raise HTTPException(status_code=403, detail={"error_type": "account_unavailable"})
     if not credential or credential.account_uid != account_uid or credential.kind != "password" or credential.secret_hash != secret_hash:
+        raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
+
+    if not await _lock_login_binding(db, candidates, binding):
         raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
 
     tokens = await _issue_session(db, account, request)

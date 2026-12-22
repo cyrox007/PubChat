@@ -81,3 +81,6 @@ Before updating, inspect historical case collisions (`SELECT lower(handle), coun
 2. Stage and verify rollback candidate also has the dual verifier. Only then activate PASSWORD_HASH_WRITE_SCHEME=bcrypt_sha256 in all workers and verify synthetic new/old accounts, both projections.
 3. After activation do not revert to bcrypt-only binary; keep dual verifier when reverting app logic. Do not force rehash or reset stored credentials. If rollback cannot retain verifier stop release and use the previously staged dual-verifier build.
 4. Production proxy/NAT and capacity checks require a separate release decision; no actual production change is part of this PR.
+
+
+R18 capacity: with repository default 2 Uvicorn workers the auth executor bound is 4 active computations total / 16 waiting; for W workers 2W/8W. A conservative one-worker overlap is 2(W+1)/8(W+1). Graceful shutdown default 30s/min 5s. No production config inspected: before rollout verify actual worker count/CPU quota, observe rejected signup vs reserved login, worker retirement and readiness, keep rollback dual verifier. Do not increase workers or admission queue to mask saturation.

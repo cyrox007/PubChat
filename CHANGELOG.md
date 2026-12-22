@@ -1,5 +1,9 @@
 # PubChat — история версий
 
+## Unreleased — R15–R18 registration/identity
+
+- Recheck normalized identifier binding at auth commit after async password verification; stale or reassigned identifier never issues a session. Public service/version exposes temporary password policy. Web auth retains entered data and honors Retry-After manual cooldown; staged native updates follow server rollout. Multiworker rolling-restart resource rehearsal added.
+
 ## Unreleased — Identity registration resource isolation
 
 - Redis registration/login budgets before IO-heavy work; bounded off-loop password hashing, shortened DB lifetimes and revalidation on login. Verifier-first rolling update/rollback gate with explicit new hash activation. Legacy privacy contracts preserved without enumeration preflight; remaining verification-first tracked in #187.

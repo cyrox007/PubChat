@@ -22,3 +22,25 @@ export const parseHandleAvailability = (data) => {
     if (data?.available === false) return 'taken';
     return 'unverified';
 };
+
+
+export const parseRegistrationPolicy = (data) => {
+    const policy = data?.registration_policy;
+    if (policy?.max_characters !== 128) return null;
+    if (policy.max_utf8_bytes !== 72 && policy.max_utf8_bytes !== null) return null;
+    return { maxBytes: policy.max_utf8_bytes };
+};
+export const registrationPasswordLength = value => Array.from(value).length;
+export const registrationPasswordBytes = value => new TextEncoder().encode(value).length;
+export const violatesRegistrationPolicy = (value, policy) => policy?.maxBytes === 72 &&
+    (registrationPasswordBytes(value) > 72 || value.includes('\x00'));
+
+export const retryAfterMilliseconds = (header, now = Date.now()) => {
+    const raw = typeof header === 'string' || typeof header === 'number' ? String(header).trim() : '';
+    if (/^\d+$/.test(raw)) {
+        const seconds = Number(raw);
+        if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    }
+    const until = Date.parse(raw);
+    return Number.isFinite(until) ? Math.max(0, until - now) : 2000;
+};

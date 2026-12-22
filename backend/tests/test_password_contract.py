@@ -76,3 +76,15 @@ class PasswordContractTests(unittest.TestCase):
                     await asyncio.sleep(.01)
             self.assertEqual(password_workload(),{"active":0,"waiting":0})
         asyncio.run(case())
+
+    def test_public_registration_policy_tracks_writer_without_io(self):
+        from fastapi.testclient import TestClient
+        from app import app
+        client=TestClient(app)
+        with patch("database.Database.get_session",side_effect=AssertionError("unexpected DB")),patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt"):
+            result=client.get("/service/version")
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(result.headers["cache-control"],"no-store")
+            self.assertEqual(result.json()["registration_policy"],{"max_characters":128,"max_utf8_bytes":72})
+        with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt_sha256"):
+            self.assertEqual(client.get("/service/version").json()["registration_policy"],{"max_characters":128,"max_utf8_bytes":None})

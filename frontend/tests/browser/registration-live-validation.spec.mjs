@@ -153,4 +153,84 @@ test('stale handle responses cannot override the latest value and submit remains
   await expect(page.getByRole('button', { name: 'Продолжить' })).toBeDisabled();
 });
 
+test('registration policy is byte-aware and temporary refusal permits only manual retry', async ({page,context},testInfo) => {
+  await context.addInitScript(() => {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Controlled test transport'));
+  });
+  let maxBytes=72;
+  let submissions=0;
+  await context.route(url=>url.pathname.endsWith('/service/version'), route=>route.fulfill({json:{status:'ok',registration_policy:{max_characters:128,max_utf8_bytes:maxBytes}}}));
+  await context.route(url=>url.pathname.endsWith('/identity/v2/handle-availability'), route=>route.fulfill({json:{available:true}}));
+  await context.route(url=>url.pathname.endsWith('/identity/v2/register'), async route=>{
+    submissions++;
+    const data=route.request().postDataJSON();
+    expect(data.password).toBe('😀'.repeat(128));
+    if(submissions===1) await route.fulfill({status:422,json:{detail:{error_type:'password_policy_temporarily_unavailable'}}});
+    else if(submissions===2) await route.fulfill({status:503,headers:{'Retry-After':'2'},json:{detail:{error_type:'identity_busy'}}});
+    else await route.fulfill({status:409,json:{detail:{error_type:'registration_conflict'}}});
+  });
+  await page.goto('/registration');
+  await page.getByLabel('Как вас называть?').fill('Проверка лимита');
+  await page.getByLabel('Уникальный адрес').fill('policy'+testInfo.project.name.replace(/[^a-z]/g,'').slice(0,8));
+  await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
+  await page.getByRole('button',{name:'Продолжить'}).click();
+  const pass=page.getByLabel('Пароль',{exact:true}), confirmation=page.getByLabel('Повторите пароль');
+  const submit=page.getByRole('button',{name:'Войти в PubChat'});
+  await pass.fill('я'.repeat(37));
+  await confirmation.fill('я'.repeat(37));
+  await expect(page.getByText(/Сейчас 74 байт/)).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await pass.fill('😀'.repeat(19));
+  await confirmation.fill('😀'.repeat(19));
+  await expect(page.getByText(/Сейчас 76 байт/)).toBeVisible();
+  await expect(submit).toBeDisabled();
+  expect(submissions).toBe(0);
+  maxBytes=null;
+  await page.getByRole('button',{name:'Обновить требования сервера'}).click();
+  await pass.fill('😀'.repeat(128));
+  await confirmation.fill('😀'.repeat(128));
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('72 байтами UTF-8');
+  await expect(pass).toHaveValue('😀'.repeat(128));
+  await expect(confirmation).toHaveValue('😀'.repeat(128));
+  await expect(submit).toBeDisabled();
+  await page.getByRole('button',{name:'Обновить требования сервера'}).click();
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(page.getByRole('button',{name:/Повторить через/})).toBeDisabled();
+  await expect(pass).toHaveValue('😀'.repeat(128));
+  await expect(confirmation).toHaveValue('😀'.repeat(128));
+  await expect(submit).toBeEnabled({timeout:5000});
+  expect(submissions).toBe(2);
+  await submit.click();
+  await expect(page.getByRole('alert')).toContainText('Не удалось создать аккаунт');
+  expect(submissions).toBe(3);
+});
+
+test('login Retry-After retains credentials and never retries automatically', async ({page,context}) => {
+  await context.addInitScript(() => {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Controlled test transport'));
+  });
+  let calls=0;
+  await context.route(url=>url.pathname.endsWith('/identity/v2/login'), async route=>{
+    calls++;
+    expect(route.request().postDataJSON()).toEqual({identifier:'user',password:'manual-password'});
+    await route.fulfill({status:calls===1?503:401,headers:{'Retry-After':'2'},json:{detail:{error_type:calls===1?'identity_busy':'invalid_credentials'}}});
+  });
+  await page.goto('/login');
+  await page.getByLabel('Логин или email').fill('user');
+  const password=page.locator('input[autocomplete="current-password"]');
+  await password.fill('manual-password');
+  await page.getByRole('button',{name:'Войти',exact:true}).click();
+  await expect(page.getByRole('button',{name:/Повторить через/})).toBeDisabled();
+  await expect(password).toHaveValue('manual-password');
+  await expect(page.getByLabel('Логин или email')).toHaveValue('user');
+  await expect(page.getByRole('button',{name:'Войти',exact:true})).toBeEnabled({timeout:5000});
+  expect(calls).toBe(1);
+  await page.getByRole('button',{name:'Войти',exact:true}).click();
+  await expect(page.getByRole('alert')).toContainText('Проверьте логин и пароль');
+  expect(calls).toBe(2);
+});
+
 });

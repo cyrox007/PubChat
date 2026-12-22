@@ -207,9 +207,13 @@ async def login(request: Request, response: Response, db_session=None):
         verified = await verify_password_async(data["password"], secret_hash)
         user = None
         if verified:
-            from sqlalchemy import select
-            result = await db_session.execute(select(User).where(User.uid == uid).with_for_update())
-            user = result.scalar_one_or_none()
+            # Lock only the original legacy User with its original identifier
+            # predicate, then re-resolve ambiguity before issuing a session.
+            user = await User.get_user_by_credentials(db_session, data["identifier"], lock_uid=uid)
+            if user:
+                resolved = await User.get_user_by_credentials(db_session, data["identifier"])
+                if not resolved or resolved.uid != uid:
+                    user = None
         if not user or user.hashed_password != secret_hash:
             response.status_code = 403
             return {'status': 'error', 'message': 'Неверные учетные данные'}
