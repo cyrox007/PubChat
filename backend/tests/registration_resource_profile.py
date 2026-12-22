@@ -59,6 +59,14 @@ async def main():
         passwords.hash_password=measured(passwords.hash_password)
 
     async def api_for(peer):
+        # Both reviewed SHAs now have real Redis budgets. Disjoint synthetic
+        # IPs give each measured run an equivalent fresh budget without
+        # deleting counters or disabling admission on the shared CI Redis.
+        if os.environ.get("PROFILE_MODE") == "after":
+            if peer.startswith("192.0.2."):
+                peer = "192.0.2." + str(int(peer.rsplit(".", 1)[1]) + 10)
+            elif peer.startswith("198.18."):
+                peer = peer.replace("198.18.", "198.19.", 1)
         client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,12345)),base_url="http://test",timeout=60)
         csrf=(await client.get("/csrf/get")).json()["csrf_token"]
         return client,{"X-CSRF-Token":csrf}
