@@ -58,6 +58,8 @@ def _normalize_identifier(value: str) -> list[str]:
     phone = re.sub(r"[^0-9+]", "", value.strip())
     if phone and phone != normalized:
         candidates.append(phone)
+    if re.fullmatch(r'[+\d\s()-]+', value.strip()) and re.fullmatch(r'\+?(375\d{9}|7\d{10})', phone):
+        candidates.extend([phone.lstrip('+'), '+' + phone.lstrip('+')])
     return list(dict.fromkeys(candidates))
 
 
@@ -334,67 +336,93 @@ async def _issue_session(db: AsyncSession, account: Account, request: Request) -
     return tokens
 
 
-async def register_account(db: AsyncSession, payload: RegisterRequest, request: Request) -> tuple[Account, dict]:
+async def register_account(db: AsyncSession, payload: RegisterRequest, request: Request, *, legacy_profile: dict | None = None, issue_session: bool = True) -> tuple[Account, dict]:
     handle = payload.handle.strip()
     normalized_handle = handle.casefold()
     existing_handle = await db.execute(
-        select(Persona.uid).where(func.lower(Persona.handle) == normalized_handle).limit(1)
+        select(Persona.uid).where(func.lower(Persona.handle) == normalized_handle).union_all(
+            select(User.uid).where(func.lower(User.username) == normalized_handle)
+        ).limit(1)
     )
     if existing_handle.scalar_one_or_none():
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error_type": "handle_taken", "field": "handle"})
 
     email = str(payload.email).strip().casefold() if payload.email else None
+    password_hash = hash_password(payload.password)
     if email:
         existing_email = await db.execute(
-            select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).limit(1)
+            select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).union_all(
+                select(User.uid).where(func.lower(User.email) == email)
+            ).limit(1)
         )
         if existing_email.scalar_one_or_none():
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error_type": "email_taken", "field": "email"})
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error_type": "registration_conflict"})
 
     account_uid = uuid4()
-    password_hash = hash_password(payload.password)
     display_name = payload.display_name or handle
 
-    legacy_user = User(
-        uid=account_uid,
-        username=handle,
-        email=email,
-        phone=None,
-        hashed_password=password_hash,
-        avatar="/static/default_male.webp",
-        global_role="user",
-        rating=0,
-        is_active=True,
-        is_verified=False,
-        bio=payload.bio,
-    )
-    db.add(legacy_user)
-    await db.flush()
+    profile = legacy_profile or {}
+    phone = '+' + profile['phone'].lstrip('+') if profile.get('phone') else None
+    phone_variants = [phone, phone.lstrip('+')] if phone else []
+    if phone and await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized.in_(phone_variants)).union_all(select(User.uid).where(User.phone.in_(phone_variants))).limit(1)):
+        raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"})
+    try:
+        legacy_user = User(
+            uid=account_uid,
+            username=handle,
+            email=email,
+            phone=phone,
+            hashed_password=password_hash,
+            avatar=profile.get("avatar") or "/static/default_male.webp",
+            gender=profile.get("gender"), first_name=profile.get("first_name"),
+            last_name=profile.get("last_name"), date_of_birth=profile.get("date_of_birth"),
+            global_role="user",
+            rating=0,
+            is_active=True,
+            is_verified=False,
+            bio=payload.bio,
+        )
+        db.add(legacy_user)
+        await db.flush()
 
-    account = Account(uid=account_uid, legacy_user_uid=account_uid, status="active", trust_level="new")
-    db.add(account)
-    await db.flush()
+        account = Account(uid=account_uid, legacy_user_uid=account_uid, status="active", trust_level="new")
+        db.add(account)
+        await db.flush()
 
-    persona = Persona(
-        account_uid=account_uid,
-        handle=handle,
-        display_name=display_name,
-        avatar=legacy_user.avatar,
-        bio=payload.bio,
-        social_intent=payload.social_intent,
-        is_primary=True,
-    )
-    db.add(persona)
-    await db.flush()
+        persona = Persona(
+            account_uid=account_uid,
+            handle=handle,
+            display_name=display_name,
+            avatar=legacy_user.avatar,
+            bio=payload.bio,
+            gender=profile.get('gender'), date_of_birth=profile.get('date_of_birth'),
+            social_intent=payload.social_intent,
+            is_primary=True,
+        )
+        db.add(persona)
+        await db.flush()
 
-    db.add(Credential(account_uid=account_uid, kind="password", secret_hash=password_hash, is_primary=True))
-    if email:
-        db.add(Credential(account_uid=account_uid, kind="email", value_normalized=email, is_primary=True))
-    db.add(PrivacySettings(persona_uid=persona.uid))
-    db.add(AccountRole(account_uid=account_uid, role_id=1))
+        db.add(Credential(account_uid=account_uid, kind="password", secret_hash=password_hash, is_primary=True))
+        if email:
+            db.add(Credential(account_uid=account_uid, kind="email", value_normalized=email, is_primary=True))
+        if phone:
+            db.add(Credential(account_uid=account_uid, kind='phone', value_normalized=phone, is_primary=True))
+        db.add(PrivacySettings(persona_uid=persona.uid))
+        db.add(AccountRole(account_uid=account_uid, role_id=1))
 
-    tokens = await _issue_session(db, account, request)
-    await db.commit()
+        tokens = await _issue_session(db, account, request) if issue_session else {}
+        await db.commit()
+    except IntegrityError:
+        # A conflicting insert may win after the advisory preflight. Roll back
+        # every partial Identity/legacy row before resolving the conflict.
+        await db.rollback()
+        if await db.scalar(select(Persona.uid).where(func.lower(Persona.handle) == normalized_handle).limit(1)) or await db.scalar(select(User.uid).where(User.username == handle).limit(1)):
+            raise HTTPException(status_code=409, detail={"error_type": "handle_taken", "field": "handle"}) from None
+        if email and (await db.scalar(select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).limit(1)) or await db.scalar(select(User.uid).where(User.email == email).limit(1))):
+            raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"}) from None
+        if phone and (await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized.in_(phone_variants)).limit(1)) or await db.scalar(select(User.uid).where(User.phone.in_(phone_variants)).limit(1))):
+            raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"}) from None
+        raise
     await db.refresh(account)
     return account, tokens
 

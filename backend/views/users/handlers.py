@@ -7,6 +7,10 @@ from uuid import UUID
 # Внешние зависимости
 from fastapi import Depends, Request, HTTPException, Response, UploadFile, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError, EmailStr, TypeAdapter
+from components.identity.schemas import RegisterRequest
+from components.identity.service import register_account
+from views.identity.routers import lookup_handle_availability
 
 # Локальные модули
 from components.user.exceptions import UserValidationError
@@ -84,11 +88,13 @@ async def register(request: Request, response: Response, db_session=None):
             response.status_code = 400
             return {"status": "error", "message": "Неверный формат телефона"}
 
-        # Проверка уникальности
-        for field in ['username', 'email', 'phone']:
-            if await User.get_user_by_credentials(db_session, data[field]):
-                response.status_code = 409
-                return {"status": "error", "message": f"Пользователь с таким {field} уже существует"}
+        # Reuse the canonical validation and atomic identity registration.
+        try:
+            payload = RegisterRequest(handle=data['username'], email=data['email'],
+                                      password=data['password'], bio=data.get('bio'))
+        except ValidationError:
+            response.status_code = 400
+            return {"status": "error", "message": "Проверьте данные регистрации"}
 
         # Обработка даты рождения
         dob = None
@@ -123,27 +129,17 @@ async def register(request: Request, response: Response, db_session=None):
                 response.status_code = 400
                 return {"status": "error", "message": "Не удалось загрузить аватар"}
 
-        # Создание пользователя
-        user = await User.create_user(
-            db_session=db_session,
-            username=data['username'],
-            email=data['email'],
-            phone=data['phone'],
-            password=hash_password(data['password']),
-            gender=data.get('gender', 'male'),
-            first_name=data.get('first_name'),
-            last_name=data.get('last_name'),
-            bio=data.get('bio'),
-            date_of_birth=dob,
-            avatar=avatar_url
+        account, _ = await register_account(
+            db_session, payload, request, issue_session=False,
+            legacy_profile={"phone": cleaned_phone, "gender": data.get("gender", "male"),
+                "first_name": data.get("first_name"), "last_name": data.get("last_name"),
+                "date_of_birth": dob, "avatar": avatar_url},
         )
-        
-        return {
-            "status": "ok",
-            "user_id": str(user.uid),
-            "username": user.username
-        }
+        return {"status": "ok", "user_id": str(account.uid), "username": payload.handle}
 
+    except HTTPException as error:
+        response.status_code = error.status_code
+        return {"status": "error", "message": "Не удалось создать аккаунт с указанными данными"}
     except UserValidationError as e:
         response.status_code = 400
         return {"status": "error", "message": str(e)}
@@ -153,33 +149,30 @@ async def register(request: Request, response: Response, db_session=None):
         return {"status": "error", "message": "Внутренняя ошибка сервера"}
         
     
-@get_session
-async def check_username(request: Request, db_session=None):
+async def check_username(request: Request):
     data = await parse_request_data(request)
     username = data.get("username")
-    if not username:
+    if not isinstance(username, str):
         raise HTTPException(status_code=400, detail="Username is required")
-    
-    is_unique = not await User.get_user_by_credentials(db_session, username)
-    return {"isUnique": is_unique}
+    return {"isUnique": await lookup_handle_availability(username, request)}
 
-@get_session
-async def check_email(request: Request, db_session=None):
+
+async def check_email(request: Request):
     data = await parse_request_data(request)
-    email = data.get("email")
-    if not email:
-        raise HTTPException(status_code=400, detail="Email is required")
-    is_unique = not await User.get_user_by_credentials(db_session, email)
-    return {"isUnique": is_unique}
+    try:
+        TypeAdapter(EmailStr).validate_python(data.get("email"))
+    except ValidationError:
+        raise HTTPException(status_code=400, detail="Invalid email") from None
+    return {"isUnique": None, "status": "format_valid"}
 
-@get_session
-async def check_phone(request: Request, db_session=None):
+
+async def check_phone(request: Request):
     data = await parse_request_data(request)
     phone = data.get("phone")
-    if not phone:
-        raise HTTPException(status_code=400, detail="Phone is required")
-    is_unique = not await User.get_user_by_credentials(db_session, phone)
-    return {"isUnique": is_unique}
+    if not isinstance(phone, str) or not re.fullmatch(r'\+?(375\d{9}|7\d{10})', phone):
+        raise HTTPException(status_code=400, detail="Invalid phone")
+    return {"isUnique": None, "status": "format_valid"}
+
 
 @get_session
 async def login(request: Request, response: Response, db_session=None):

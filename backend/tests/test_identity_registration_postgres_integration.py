@@ -1,0 +1,219 @@
+import asyncio
+import os
+import unittest
+from uuid import UUID, uuid4
+from unittest.mock import patch
+from types import SimpleNamespace
+import httpx
+from app import app
+from components.realtime.redis_client import create_redis_client
+
+from fastapi import HTTPException, FastAPI, Depends, Request as APIRequest
+from sqlalchemy.ext.asyncio import AsyncSession
+from views.identity.routers import check_handle_budget
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+from sqlalchemy import func, select, text, update
+from passlib.context import CryptContext
+from sqlalchemy.exc import IntegrityError
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from starlette.requests import Request
+
+from components.identity.model import Account, Credential, Persona
+from components.identity.schemas import RegisterRequest
+from components.identity.service import register_account
+from components.user.model import User
+from database import Database
+
+
+@unittest.skipUnless(os.getenv("PUBCHAT_POSTGRES_INTEGRATION") == "1", "PostgreSQL integration environment is not enabled")
+class RegistrationPostgresIntegrationTests(unittest.TestCase):
+    def test_concurrent_duplicate_handle_case_variants_and_email(self):
+        async def case():
+            suffix = uuid4().hex[:12]
+            request = Request({
+                "type": "http", "method": "POST", "path": "/identity/v2/register",
+                "headers": [], "client": ("192.0.2.42", 34567),
+                "server": ("pubchat.local", 80), "scheme": "http",
+            })
+            try:
+                for kind in ("handle", "email"):
+                    base = "race" + kind + suffix
+                    email = f"{base}@example.com" if kind == "email" else None
+                    first = RegisterRequest(handle=base, password="synthetic-password", email=email)
+                    second = RegisterRequest(handle=base.upper() if kind == "handle" else base + "2",
+                                             password="synthetic-password", email=email)
+                    barrier = asyncio.Barrier(2)
+                    async def register(payload):
+                        session = await Database.get_session()
+                        real_execute = session.execute
+                        count = 0
+                        async def execute(*args, **kwargs):
+                            nonlocal count
+                            result = await real_execute(*args, **kwargs)
+                            count += 1
+                            # Both requests have read a free value before either inserts.
+                            if count == (2 if email else 1):
+                                await asyncio.wait_for(barrier.wait(), 10)
+                            return result
+                        session.execute = execute
+                        try:
+                            account, _ = await register_account(session, payload, request)
+                            return (201, str(account.uid))
+                        except HTTPException as error:
+                            return (error.status_code, error.detail["error_type"])
+                        finally:
+                            await session.close()
+
+                    results = await asyncio.wait_for(asyncio.gather(register(first), register(second)), 40)
+                    self.assertEqual(sorted(code for code, _ in results), [201, 409], results)
+                    self.assertIn((409, "handle_taken" if kind=="handle" else "registration_conflict"), results)
+                    session = await Database.get_session()
+                    try:
+                        handles = [first.handle.casefold(), second.handle.casefold()]
+                        personas = (await session.execute(select(Persona).where(func.lower(Persona.handle).in_(handles)))).scalars().all()
+                        users = (await session.execute(select(User).where(func.lower(User.username).in_(handles)))).scalars().all()
+                        self.assertEqual(len(personas), 1)
+                        self.assertEqual(len(users), 1)
+                        self.assertEqual(str(personas[0].account_uid), str(users[0].uid))
+                        self.assertIsNotNone(await session.get(Account, users[0].uid))
+                        if email:
+                            self.assertEqual(await session.scalar(select(func.count(Credential.uid)).where(Credential.kind == "email", Credential.value_normalized == email)), 1)
+                    finally:
+                        await session.close()
+            finally:
+                await Database.dispose()
+        asyncio.run(case())
+
+    def test_http_delayed_redis_does_not_hold_postgres(self):
+        async def case():
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def delayed(*args):
+                entered.set()
+                await release.wait()
+                return await redis.client.eval(*args)
+            pool = Database.get_engine().pool
+            old = FastAPI()
+            @old.get("/probe")
+            async def old_order(request: APIRequest, db: AsyncSession = Depends(Database.session_generator)):
+                await check_handle_budget(request)
+                return {"ok": True}
+            try:
+                for target, path, checkedout in ((old,"/probe",1),(app,"/identity/v2/handle-availability",0)):
+                    entered.clear()
+                    release.clear()
+                    redis = create_redis_client()
+                    wrapper = SimpleNamespace(client=SimpleNamespace(eval=delayed), aclose=redis.aclose)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=target,client=("192.0.2.99",12345)),base_url="http://test") as client:
+                        with patch("views.identity.routers.create_redis_client",return_value=wrapper):
+                            pending = asyncio.create_task(client.get(path,params={"handle":"probe"+uuid4().hex[:8]}))
+                            try:
+                                await asyncio.wait_for(entered.wait(),1)
+                                self.assertEqual(pool.checkedout(),checkedout)
+                                self.assertTrue(await Database.health_check())
+                            finally:
+                                release.set()
+                                reply = await pending
+                        self.assertEqual(reply.status_code,200)
+                        self.assertEqual(pool.checkedout(),0)
+            finally:
+                await Database.dispose()
+        asyncio.run(case())
+
+    def test_populated_migration_refuses_case_collision_without_renaming(self):
+        async def case():
+            suffix = uuid4().hex[:12]
+            async with Database.get_engine().connect() as conn:
+                outer = await conn.begin()
+                try:
+                    # Run actual revision functions via file path (Alembic package is external).
+                    import runpy
+                    revision = runpy.run_path("alembic/versions/a6r0t5u55005_normalized_persona_handle.py")
+                    def migrate(sync, action):
+                        with Operations.context(MigrationContext.configure(sync)):
+                            revision[action]()
+                    await conn.run_sync(migrate, "downgrade")
+                    for handle in ("collision"+suffix, ("collision"+suffix).upper()):
+                        uid = uuid4()
+                        await conn.execute(text("INSERT INTO accounts (uid,status,trust_level,created_at,updated_at) VALUES (:uid,'active','new',now(),now())"),{"uid":uid})
+                        await conn.execute(text("INSERT INTO personas (uid,account_uid,handle,display_name,social_intent,is_primary,created_at,updated_at) VALUES (:uid,:uid,:handle,:handle,'open',true,now(),now())"),{"uid":uid,"handle":handle})
+                    nested = await conn.begin_nested()
+                    with self.assertRaises(IntegrityError):
+                        await conn.run_sync(migrate,"upgrade")
+                    await nested.rollback()
+                    rows = (await conn.execute(text("SELECT handle FROM personas WHERE lower(handle)=:handle"),{"handle":"collision"+suffix})).scalars().all()
+                    self.assertEqual(set(rows),{"collision"+suffix,("collision"+suffix).upper()})
+                finally:
+                    await outer.rollback()
+            await Database.dispose()
+        asyncio.run(case())
+
+    def test_legacy_http_registration_creates_canonical_identity_and_login(self):
+        async def case():
+            suffix = uuid4().hex[:12]
+            handle = "old"+suffix
+            email = handle+"@example.com"
+            phone = "+79"+str(int(suffix,16)%10**9).zfill(9)
+            password = "я"*40+"distinct"
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+                    csrf = (await client.get("/csrf/get")).json()["csrf_token"]
+                    headers={"X-CSRF-Token":csrf}
+                    registered = await client.post("/users/registration",json={"username":handle,"email":email,"phone":phone,"password":password},headers=headers)
+                    self.assertEqual(registered.status_code,201,registered.text)
+                    self.assertEqual(registered.json()["username"],handle)
+                    for path in ("/users/login","/identity/v2/login"):
+                        result = await client.post(path,json={"identifier":handle,"password":password},headers=headers)
+                        self.assertEqual(result.status_code,200,result.text)
+                    conflict = await client.post("/identity/v2/register",json={"handle":"other"+suffix,"email":email,"password":password},headers=headers)
+                    self.assertEqual(conflict.status_code,409,conflict.text)
+                    self.assertEqual(conflict.json()["detail"],{"error_type":"registration_conflict"})
+                    phone_login = await client.post('/identity/v2/login',json={'identifier':phone.lstrip('+'),'password':password},headers=headers)
+                    self.assertEqual(phone_login.status_code,200,phone_login.text)
+                    phone_conflict = await client.post("/users/registration",json={"username":"phone"+suffix,"email":"other"+email,"phone":phone.lstrip("+"),"password":password},headers=headers)
+                    self.assertEqual(phone_conflict.status_code,409)
+                    rejected = await client.post("/identity/v2/login",json={"identifier":handle,"password":password+"x"},headers=headers)
+                    self.assertEqual(rejected.status_code,401)
+                    # Verify genuine historical bcrypt hashes through both HTTP
+                    # authenticators; never rehash an ambiguous legacy secret.
+                    legacy_hash = CryptContext(schemes=["bcrypt"]).hash(password)
+                    uid = UUID(registered.json()["user_id"])
+                    async with Database.sessionmaker()() as db:
+                        await db.execute(update(User).where(User.uid == uid).values(hashed_password=legacy_hash))
+                        await db.execute(update(Credential).where(Credential.account_uid == uid,Credential.kind=="password").values(secret_hash=legacy_hash))
+                        await db.commit()
+                    for path in ("/users/login","/identity/v2/login"):
+                        result = await client.post(path,json={"identifier":handle,"password":password},headers=headers)
+                        self.assertEqual(result.status_code,200,result.text)
+                    async with Database.sessionmaker()() as db:
+                        self.assertEqual(await db.scalar(select(User.hashed_password).where(User.uid==uid)),legacy_hash)
+                        self.assertEqual(await db.scalar(select(Credential.secret_hash).where(Credential.account_uid==uid,Credential.kind=="password")),legacy_hash)
+            finally:
+                await Database.dispose()
+        asyncio.run(case())
+
+    def test_real_redis_shared_nat_budget_and_trusted_proxy(self):
+        async def case():
+            import hmac, hashlib
+            from settings import config
+            peer = "198.51.100."+str(uuid4().int%250+1)
+            redis = create_redis_client()
+            async def clear(ip):
+                fingerprint=hmac.new(config.CSRF_SECRET_KEY.encode(),ip.encode(),hashlib.sha256).hexdigest()[:32]
+                await redis.client.delete(*(f"pubchat:identity:handle_preflight:{w}:{fingerprint}" for w in (60,3600)))
+            await clear(peer)
+            try:
+                transport = httpx.ASGITransport(app=ProxyHeadersMiddleware(app,trusted_hosts=["127.0.0.1"]),client=(peer,12345))
+                async with httpx.AsyncClient(transport=transport,base_url="http://test") as client:
+                    for i in range(31):
+                        result=await client.get("/identity/v2/handle-availability",params={"handle":"natprobe"+str(i)},headers={"X-Forwarded-For":"203.0.113."+str(i+1)})
+                        self.assertEqual(result.status_code,200 if i<30 else 429)
+                proxy = httpx.ASGITransport(app=ProxyHeadersMiddleware(app,trusted_hosts=["127.0.0.1"]),client=("127.0.0.1",12345))
+                async with httpx.AsyncClient(transport=proxy,base_url="http://test") as client:
+                    result=await client.get("/identity/v2/handle-availability",params={"handle":"natprobe"},headers={"X-Forwarded-For":peer})
+                    self.assertEqual(result.status_code,429)
+            finally:
+                await clear(peer)
+                await redis.aclose()
+                await Database.dispose()
+        asyncio.run(case())
