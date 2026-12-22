@@ -81,3 +81,12 @@ The migration is deliberately additive.
 - only the primary Persona is active in the UI; multi-Persona switching is a later product stage.
 
 These are explicit migration constraints, not target architecture.
+
+## Web registration (#169)
+
+- The public Persona handle check is advisory, uses a shared Redis IP-keyed budget (30 per minute, 120 per hour) and returns no-store. Redis errors fail closed for the preflight; registration remains authoritative.
+- The SPA debounces handle input for 450 ms, cancels and invalidates earlier responses, and treats malformed/error responses as unverified. A final conflicting registration is mapped to HTTP 409 with full transaction rollback.
+- The database enforces case-insensitive Persona handle uniqueness (including concurrent registrations with differing case). Before migration, operators can check for historical conflicts using `SELECT lower(handle), count(*) FROM personas GROUP BY lower(handle) HAVING count(*) > 1`. The unique index intentionally fails on duplicates; reconcile those identities explicitly, never rename/merge automatically.
+- Email is optional. The new Web form validates only the format and displays a generic submission failure for an email conflict. Existing legacy/native API compatibility endpoints and the historical identity registration conflict code remain transitional enumeration risks; removing those contracts requires a separate coordinated privacy migration. No claim is made that the entire API prevents enumeration.
+- Password length is 8–128, confirmation is mandatory in the Web form; the meter is only an estimate, not a breached-password check.
+- Native Android/iOS behavior and physical-device acceptance remain separate parts of #169.

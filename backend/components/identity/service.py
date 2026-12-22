@@ -355,46 +355,56 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
     password_hash = hash_password(payload.password)
     display_name = payload.display_name or handle
 
-    legacy_user = User(
-        uid=account_uid,
-        username=handle,
-        email=email,
-        phone=None,
-        hashed_password=password_hash,
-        avatar="/static/default_male.webp",
-        global_role="user",
-        rating=0,
-        is_active=True,
-        is_verified=False,
-        bio=payload.bio,
-    )
-    db.add(legacy_user)
-    await db.flush()
+    try:
+        legacy_user = User(
+            uid=account_uid,
+            username=handle,
+            email=email,
+            phone=None,
+            hashed_password=password_hash,
+            avatar="/static/default_male.webp",
+            global_role="user",
+            rating=0,
+            is_active=True,
+            is_verified=False,
+            bio=payload.bio,
+        )
+        db.add(legacy_user)
+        await db.flush()
 
-    account = Account(uid=account_uid, legacy_user_uid=account_uid, status="active", trust_level="new")
-    db.add(account)
-    await db.flush()
+        account = Account(uid=account_uid, legacy_user_uid=account_uid, status="active", trust_level="new")
+        db.add(account)
+        await db.flush()
 
-    persona = Persona(
-        account_uid=account_uid,
-        handle=handle,
-        display_name=display_name,
-        avatar=legacy_user.avatar,
-        bio=payload.bio,
-        social_intent=payload.social_intent,
-        is_primary=True,
-    )
-    db.add(persona)
-    await db.flush()
+        persona = Persona(
+            account_uid=account_uid,
+            handle=handle,
+            display_name=display_name,
+            avatar=legacy_user.avatar,
+            bio=payload.bio,
+            social_intent=payload.social_intent,
+            is_primary=True,
+        )
+        db.add(persona)
+        await db.flush()
 
-    db.add(Credential(account_uid=account_uid, kind="password", secret_hash=password_hash, is_primary=True))
-    if email:
-        db.add(Credential(account_uid=account_uid, kind="email", value_normalized=email, is_primary=True))
-    db.add(PrivacySettings(persona_uid=persona.uid))
-    db.add(AccountRole(account_uid=account_uid, role_id=1))
+        db.add(Credential(account_uid=account_uid, kind="password", secret_hash=password_hash, is_primary=True))
+        if email:
+            db.add(Credential(account_uid=account_uid, kind="email", value_normalized=email, is_primary=True))
+        db.add(PrivacySettings(persona_uid=persona.uid))
+        db.add(AccountRole(account_uid=account_uid, role_id=1))
 
-    tokens = await _issue_session(db, account, request)
-    await db.commit()
+        tokens = await _issue_session(db, account, request)
+        await db.commit()
+    except IntegrityError:
+        # A conflicting insert may win after the advisory preflight. Roll back
+        # every partial Identity/legacy row before resolving the conflict.
+        await db.rollback()
+        if await db.scalar(select(Persona.uid).where(func.lower(Persona.handle) == normalized_handle).limit(1)) or await db.scalar(select(User.uid).where(User.username == handle).limit(1)):
+            raise HTTPException(status_code=409, detail={"error_type": "handle_taken", "field": "handle"}) from None
+        if email and (await db.scalar(select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).limit(1)) or await db.scalar(select(User.uid).where(User.email == email).limit(1))):
+            raise HTTPException(status_code=409, detail={"error_type": "email_taken", "field": "email"}) from None
+        raise
     await db.refresh(account)
     return account, tokens
 

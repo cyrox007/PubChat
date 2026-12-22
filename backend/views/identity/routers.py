@@ -54,14 +54,14 @@ class EmailAvailabilityRequest(BaseModel):
 
 # Atomic Redis counter, shared between backend workers. No email address or
 # raw client IP is stored in a key. Fail closed when Redis is unavailable.
-_EMAIL_BUDGET_SCRIPT = """
+_AVAILABILITY_BUDGET_SCRIPT = """
 local n = redis.call('INCR', KEYS[1])
 if n == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return n
 """
 
 
-async def check_email_budget(request: Request) -> None:
+async def _check_availability_budget(request: Request, kind: str) -> None:
     peer = request.client.host if request.client else "unknown"
     fingerprint = hmac.new(
         config.CSRF_SECRET_KEY.encode(), peer.encode(), hashlib.sha256,
@@ -70,14 +70,14 @@ async def check_email_budget(request: Request) -> None:
     try:
         for window, limit in ((60, 30), (3600, 120)):
             count = await redis.client.eval(
-                _EMAIL_BUDGET_SCRIPT, 1,
-                f"pubchat:identity:email_preflight:{window}:{fingerprint}",
+                _AVAILABILITY_BUDGET_SCRIPT, 1,
+                f"pubchat:identity:{kind}_preflight:{window}:{fingerprint}",
                 window,
             )
             if int(count) > limit:
                 raise HTTPException(
                     status_code=429,
-                    detail={"error_type": "email_preflight_rate_limited"},
+                    detail={"error_type": f"{kind}_preflight_rate_limited"},
                     headers={"Retry-After": str(window)},
                 )
     except HTTPException:
@@ -85,10 +85,18 @@ async def check_email_budget(request: Request) -> None:
     except Exception:
         raise HTTPException(
             status_code=503,
-            detail={"error_type": "email_preflight_unavailable"},
+            detail={"error_type": f"{kind}_preflight_unavailable"},
         ) from None
     finally:
         await redis.aclose()
+
+
+async def check_email_budget(request: Request) -> None:
+    await _check_availability_budget(request, "email")
+
+
+async def check_handle_budget(request: Request) -> None:
+    await _check_availability_budget(request, "handle")
 
 
 COOKIE_NAME = "refresh_token"
@@ -159,6 +167,8 @@ def install(app: FastAPI):
     @router.get("/handle-availability")
     async def handle_availability(
         handle: str,
+        request: Request,
+        response: Response,
         db: AsyncSession = Depends(Database.session_generator),
     ):
         # An advisory check only: register_account enforces the authoritative
@@ -166,6 +176,8 @@ def install(app: FastAPI):
         normalized = handle.strip()
         if not re.fullmatch(r"[A-Za-z0-9_.]{3,32}", normalized):
             raise HTTPException(status_code=422, detail="Invalid handle")
+        await check_handle_budget(request)
+        response.headers["Cache-Control"] = "no-store"
         existing = await db.execute(
             select(Persona.uid).where(func.lower(Persona.handle) == normalized.casefold()).limit(1)
         )

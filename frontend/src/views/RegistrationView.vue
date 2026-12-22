@@ -82,7 +82,7 @@
 					</div>
 				</fieldset>
 
-				<button class="ui-button ui-button--primary ui-button--block" type="submit">Продолжить</button>
+				<button class="ui-button ui-button--primary ui-button--block" type="submit" :disabled="handleAvailability === 'checking' || handleAvailability === 'taken'">Продолжить</button>
 			</form>
 
 			<form v-else key="security" class="auth-form" @submit.prevent="register">
@@ -95,9 +95,12 @@
 						minlength="8"
 						maxlength="128"
 						autocomplete="new-password"
-						placeholder="Минимум 8 символов"
+						placeholder="От 8 до 128 символов"
+                        aria-label="Пароль"
+                        aria-describedby="registration-password-requirements"
 						required
 					/>
+                    <span id="registration-password-requirements" class="field__hint">От 8 до 128 символов. Оценка надёжности приблизительная.</span>
                     <div class="field-feedback-slot">
                         <Transition name="field-feedback" mode="out-in">
                             <div v-if="form.password" key="password-strength" class="password-strength" aria-live="polite">
@@ -149,7 +152,7 @@
                                 <span :key="emailHint.key" :class="emailHint.className" role="status">{{ emailHint.text }}</span>
                             </Transition>
                         </div>
-                        <span class="field__hint">Email необязателен. Проверка занятости предварительная; окончательное решение — при регистрации.</span>
+                        <span class="field__hint">Email необязателен. Проверяем только формат; окончательная проверка данных выполняется при регистрации.</span>
 				</label>
 
 				<label class="field">
@@ -268,65 +271,20 @@ const strengthScore = computed(() => {
 const strengthLabel = computed(() => ['Не задан', 'Низкая', 'Средняя', 'Хорошая', 'Высокая'][strengthScore.value]);
 const passwordsMatch = computed(() => Boolean(confirmPassword.value) && form.password === confirmPassword.value);
 const emailValid = computed(() => isValidOptionalRegistrationEmail(form.email));
-const emailAvailability = ref('idle');
-const emailCheckFailure = ref('');
 const emailFormatSettled = ref(false);
-let emailCheckTimer = null;
 let emailValidationTimer = null;
-let emailCheckVersion = 0;
-let emailRequestController = null;
 
-watch(() => form.email, (raw) => {
-    const version = ++emailCheckVersion;
-    if (emailCheckTimer !== null) clearTimeout(emailCheckTimer);
+watch(() => form.email, (value) => {
     if (emailValidationTimer !== null) clearTimeout(emailValidationTimer);
-    emailRequestController?.abort();
-    emailRequestController = null;
-    emailAvailability.value = 'idle';
-    emailCheckFailure.value = '';
     emailFormatSettled.value = false;
-
-    if (!raw.trim()) return;
-    if (!emailValid.value) {
-        // Do not flash an error while the user is still typing an address.
+    if (value.trim() && !emailValid.value) {
         emailValidationTimer = setTimeout(() => {
-            if (version === emailCheckVersion) emailFormatSettled.value = true;
+            if (value === form.email) emailFormatSettled.value = true;
         }, 280);
-        return;
     }
-
-    emailAvailability.value = 'checking';
-    emailCheckTimer = setTimeout(async () => {
-        const controller = new AbortController();
-        emailRequestController = controller;
-        try {
-            const response = await AuthService.emailAvailability(raw.trim(), controller.signal);
-            if (version !== emailCheckVersion || controller.signal.aborted || raw !== form.email) return;
-            emailAvailability.value = parseHandleAvailability(response.data);
-            if (emailAvailability.value === 'unverified')
-                emailCheckFailure.value = 'Сервер вернул неожиданный ответ. Проверим email при регистрации.';
-        } catch (error) {
-            if (version !== emailCheckVersion || controller.signal.aborted || raw !== form.email) return;
-            emailAvailability.value = 'unverified';
-            const status = error?.response?.status;
-            emailCheckFailure.value = status === 429
-                ? 'Слишком много проверок. Повторите позднее или продолжите регистрацию.'
-                : status === 404
-                    ? 'Сервис проверки email ещё не обновлён. Проверим при регистрации.'
-                    : status
-                        ? `Проверить email сейчас не удалось (HTTP ${status}). Проверим при регистрации.`
-                        : 'Нет связи для проверки email. Проверим при регистрации.';
-        } finally {
-            if (emailRequestController === controller) emailRequestController = null;
-        }
-    }, 650);
 });
-
 onUnmounted(() => {
-    ++emailCheckVersion;
-    if (emailCheckTimer !== null) clearTimeout(emailCheckTimer);
     if (emailValidationTimer !== null) clearTimeout(emailValidationTimer);
-    emailRequestController?.abort();
 });
 
 const handleHint = computed(() => {
@@ -345,19 +303,11 @@ const emailHint = computed(() => {
     if (!emailValid.value) return emailFormatSettled.value
         ? { key: 'invalid', className: 'field__error', text: 'Проверьте формат email.' }
         : { key: 'typing', className: 'field__hint', text: 'Введите адрес полностью…' };
-    switch (emailAvailability.value) {
-        case 'checking': return { key: 'checking', className: 'field__hint', text: 'Проверяем, свободен ли email…' };
-        case 'available': return { key: 'available', className: 'field__success', text: '✓ Email предварительно свободен' };
-        case 'taken': return { key: 'taken', className: 'field__error', text: 'Этот email уже используется другим аккаунтом.' };
-        case 'unverified': return { key: 'unverified', className: 'field__hint', text: emailCheckFailure.value || 'Не удалось проверить email.' };
-        default: return { key: 'idle', className: 'field__hint', text: 'Формат email корректен.' };
-    }
+    return { key: 'valid', className: 'field__hint', text: 'Формат email корректен.' };
 });
 const canComplete = computed(() => emailValid.value &&
-    emailAvailability.value !== 'taken' && emailAvailability.value !== 'checking' &&
-    form.password.length >= 8 &&
-    form.password.length <= 128 && passwordsMatch.value && !isSubmitting.value);
-
+    form.password.length >= 8 && form.password.length <= 128 &&
+    passwordsMatch.value && !isSubmitting.value);
 
 const intents = [
 	{ value: 'open', label: 'Хочу пообщаться', description: 'Открыт разговорам без конкретной цели' },
@@ -376,7 +326,7 @@ const goToSecurity = () => {
 		return;
 	}
 	if (!form.display_name) return;
-    if (handleAvailability.value === 'taken') return;
+    if (['checking', 'taken'].includes(handleAvailability.value)) return;
 	step.value = 2;
 };
 
@@ -384,8 +334,9 @@ const register = async () => {
 	errorMessage.value = '';
 	passwordError.value = '';
 
-	if (form.password.length < 8) {
-		passwordError.value = 'Пароль должен содержать минимум 8 символов.';
+	if (isSubmitting.value) return;
+	if (form.password.length < 8 || form.password.length > 128) {
+		passwordError.value = 'Пароль должен содержать от 8 до 128 символов.';
 		return;
 	}
 	if (form.password !== confirmPassword.value) {
@@ -415,10 +366,11 @@ const register = async () => {
 		const detail = error.response?.data?.detail;
 		const errorType = detail?.error_type || detail?.detail?.error_type;
 		if (errorType === 'handle_taken') {
+            handleAvailability.value = 'taken';
 			step.value = 1;
 			handleError.value = 'Такой адрес уже занят. Попробуйте другой.';
 		} else if (errorType === 'email_taken') {
-			errorMessage.value = 'Этот email уже связан с другим аккаунтом.';
+			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные или оставьте необязательный email пустым.';
 		} else if (error.response?.status === 422) {
 			errorMessage.value = 'Проверьте введённые данные.';
 		} else {
