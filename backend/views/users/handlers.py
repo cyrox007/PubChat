@@ -148,7 +148,7 @@ async def register(request: Request, response: Response, db_session=None):
         response.status_code = 400
         return {"status": "error", "message": str(e)}
     except Exception as e:
-        logger.exception("Ошибка при регистрации")
+        logger.error("Ошибка при регистрации: %s", type(e).__name__)
         response.status_code = 500
         return {"status": "error", "message": "Внутренняя ошибка сервера"}
         
@@ -273,7 +273,7 @@ async def login(request: Request, response: Response, db_session=None):
         response.headers.update(error.headers or {})
         return {'status': 'error', 'message': 'Не удалось выполнить авторизацию'}
     except Exception as e:
-        logger.exception("Произошла ошибка при авторизации пользователя")
+        logger.error("Произошла ошибка при авторизации пользователя: %s", type(e).__name__)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return {'status': 'error', 'message': f"Internal server error"}
 
@@ -301,7 +301,7 @@ async def logout(request: Request, response: Response, db_session=None):
         return {"status": "ok", "message": "Logged out successfully"}
 
     except Exception as e:
-        logger.exception("Произошла ошибка при выходе пользователя")
+        logger.error("Произошла ошибка при выходе пользователя: %s", type(e).__name__)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return {'status': 'error', 'message': f"Internal server error"}
 

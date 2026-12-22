@@ -93,7 +93,6 @@
 						class="ui-input"
 						type="password"
 						minlength="8"
-						maxlength="256"
 						autocomplete="new-password"
 						placeholder="От 8 до 128 символов"
                         aria-label="Пароль"

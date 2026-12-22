@@ -189,6 +189,9 @@ test('registration policy is byte-aware and temporary refusal permits only manua
   await page.getByRole('button',{name:'Обновить требования сервера'}).click();
   await pass.fill('😀'.repeat(128));
   await confirmation.fill('😀'.repeat(128));
+  await expect(pass).toHaveValue('😀'.repeat(128));
+  await expect(confirmation).toHaveValue('😀'.repeat(128));
+  await expect(page.getByText('От 8 до 128 символов. Оценка надёжности приблизительная.')).toBeVisible();
   await expect(submit).toBeEnabled();
   await submit.click();
   await expect(page.getByRole('alert')).toContainText('72 байтами UTF-8');
@@ -204,7 +207,7 @@ test('registration policy is byte-aware and temporary refusal permits only manua
   await expect(submit).toBeEnabled({timeout:5000});
   expect(submissions).toBe(2);
   await submit.click();
-  await expect(page.getByRole('alert')).toContainText('Не удалось создать аккаунт');
+  await expect(page.getByRole('alert').filter({hasText:'Не удалось создать аккаунт'})).toBeVisible();
   expect(submissions).toBe(3);
 });
 
