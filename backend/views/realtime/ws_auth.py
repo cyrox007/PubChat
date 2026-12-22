@@ -12,7 +12,7 @@ from components.realtime import realtime_service
 from components.realtime.schemas import RealtimeAuthFrame
 from database import Database
 from settings import config
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 
 logger = setup_logger(__name__)
 
@@ -48,7 +48,7 @@ async def authenticate_websocket(
         await websocket.close(code=4401, reason="Invalid realtime authentication frame")
         return None
     except Exception:
-        logger.exception("Ошибка чтения realtime auth frame")
+        safe_exception(logger, "Ошибка чтения realtime auth frame")
         await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="Realtime handshake failed")
         return None
 
@@ -114,7 +114,7 @@ async def authenticate_websocket(
     except Exception:
         # Redis and DB failures must terminate this handshake, not leave a
         # half-authorized socket waiting indefinitely for realtime_ready.
-        logger.exception("Realtime ticket/identity verification failed: target=%s", target)
+        safe_exception(logger, "Realtime ticket/identity verification failed: target=%s", target)
         try:
             await asyncio.wait_for(
                 websocket.close(code=1013, reason="Realtime temporarily unavailable"),
@@ -178,6 +178,6 @@ async def send_realtime_ready(
         # A replaced or closed client may disappear after ticket validation.
         return False
     except Exception:
-        logger.exception("Realtime ready frame failed: target=%s", target)
+        safe_exception(logger, "Realtime ready frame failed: target=%s", target)
         return False
     return True

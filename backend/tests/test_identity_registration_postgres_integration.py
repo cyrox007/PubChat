@@ -412,3 +412,184 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
             finally:
                 await Database.dispose()
         asyncio.run(case())
+
+
+    def test_r20_cross_namespace_and_canonical_legacy_binding(self):
+        async def case():
+            from components.identity import service
+            from utils import password as password_module
+            old = os.getenv("PUBCHAT_R20_EXPECT_OLD") == "1"
+            suffix=uuid4().hex[:8]
+            password="actual-r20-password"
+            # Baseline crosses two namespaces in V2, and canonical-only
+            # mutations can bypass the independent legacy User projection.
+            cases = [(False,"mixed"),(True,"higher"),(True,"ambiguity"),(True,"account"),(True,"password"),(True,"delete"),(False,"user_delete"),(True,"user_delete"),(False,"legacy_password")] if old else [
+                (legacy, scenario) for legacy in (False,True) for scenario in
+                ("handle_change","higher","ambiguity","mixed","after_resolution","password","account","registration_overlap","delete","phone_change","user_delete","legacy_password")
+            ]
+            try:
+                for index,(legacy,scenario) in enumerate(cases):
+                    peer=f"198.51.100.{20+index}"
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,34567)),base_url="http://test") as client:
+                        headers={"X-CSRF-Token":(await client.get("/csrf/get")).json()["csrf_token"]}
+                        profiles=[]
+                        for label in ("a","b"):
+                            handle=f"r20{suffix}{index}{label}"
+                            phone="+79"+str((int(suffix,16)+index*2+int(label=="b"))%10**9).zfill(9)
+                            seed=await client.post("/users/registration",json={"username":handle,"email":handle+"@example.com","phone":phone,"password":password if label=="a" else "different-r20-password"},headers=headers)
+                            self.assertEqual(seed.status_code,201,seed.text)
+                            profiles.append((UUID(seed.json()["user_id"]),handle,phone))
+                        (uid,handle,phone),(other_uid,other_handle,other_phone)=profiles
+                        identifier=handle if scenario in ("handle_change","delete") else phone.lstrip("+")
+                        entered=asyncio.Event()
+                        release=threading.Event()
+                        loop=asyncio.get_running_loop()
+                        real_verify=password_module.verify_password
+                        def delayed_verify(*args):
+                            loop.call_soon_threadsafe(entered.set)
+                            if not release.wait(5):
+                                raise RuntimeError("R20 bcrypt barrier timed out")
+                            return real_verify(*args)
+                        resolver=service._resolve_login_binding
+                        resolutions=0
+                        async def resolve(db,candidates):
+                            nonlocal resolutions
+                            resolutions+=1
+                            if resolutions!=2 or scenario not in ("mixed","after_resolution"):
+                                return await resolver(db,candidates)
+                            original_execute=db.execute
+                            triggered=False
+                            async def execute(*args,**kwargs):
+                                nonlocal triggered
+                                result=await original_execute(*args,**kwargs)
+                                if not triggered:
+                                    triggered=True
+                                    # Original binding remains locked: unrelated
+                                    # row mutations can nevertheless commit.
+                                    async with Database.sessionmaker()() as probe:
+                                        with self.assertRaises(DBAPIError):
+                                            await probe.scalar(select(Credential.uid).where(Credential.account_uid==uid,Credential.kind=="phone").with_for_update(nowait=True))
+                                        await probe.rollback()
+                                    async with Database.sessionmaker()() as mutation:
+                                        mutation.add(Persona(account_uid=other_uid,handle=identifier,display_name=identifier,is_primary=False))
+                                        if scenario=="mixed":
+                                            await mutation.execute(delete(Credential).where(Credential.account_uid==other_uid,Credential.kind=="phone",Credential.value_normalized==identifier))
+                                        await mutation.commit()
+                                return result
+                            with patch.object(db,"execute",side_effect=execute):
+                                return await resolver(db,candidates)
+                        path="/users/login" if legacy else "/identity/v2/login"
+                        async with Database.sessionmaker()() as db:
+                            before=await db.scalar(select(func.count(UserDevice.id)).where(UserDevice.user_uid==uid))
+                        replacement=password_module.hash_password("replacement-r20-password") if scenario in ("password","legacy_password") else None
+                        with patch("utils.password.verify_password",side_effect=delayed_verify), patch.object(service,"_resolve_login_binding",side_effect=resolve):
+                            pending=asyncio.create_task(client.post(path,json={"identifier":identifier,"password":password},headers=headers))
+                            try:
+                                await asyncio.wait_for(entered.wait(),2)
+                                self.assertEqual(Database.get_engine().pool.checkedout(),0)
+                                async with Database.sessionmaker()() as mutation:
+                                    if scenario=="handle_change":
+                                        await mutation.execute(update(Persona).where(Persona.account_uid==uid).values(handle=handle+"x"))
+                                        await mutation.execute(update(User).where(User.uid==uid).values(username=handle+"x"))
+                                    elif scenario=="higher":
+                                        mutation.add(Persona(account_uid=other_uid,handle=identifier,display_name=identifier,is_primary=False))
+                                    elif scenario in ("ambiguity","mixed"):
+                                        mutation.add(Credential(account_uid=other_uid,kind="phone",value_normalized=identifier))
+                                    elif scenario=="password":
+                                        await mutation.execute(update(Credential).where(Credential.account_uid==uid,Credential.kind=="password").values(secret_hash=replacement))
+                                    elif scenario=="legacy_password":
+                                        await mutation.execute(update(User).where(User.uid==uid).values(hashed_password=replacement))
+                                    elif scenario=="user_delete":
+                                        await mutation.execute(update(User).where(User.uid==uid).values(deleted_at=__import__("datetime").datetime.utcnow()))
+                                    elif scenario=="account":
+                                        await mutation.execute(update(Account).where(Account.uid==uid).values(status="locked"))
+                                    elif scenario=="delete":
+                                        await mutation.execute(delete(Persona).where(Persona.account_uid==uid))
+                                    elif scenario=="phone_change":
+                                        changed="+78"+phone[3:]
+                                        await mutation.execute(update(Credential).where(Credential.account_uid==uid,Credential.kind=="phone").values(value_normalized=changed))
+                                        await mutation.execute(update(User).where(User.uid==uid).values(phone=changed))
+                                    await mutation.commit()
+                                if scenario=="registration_overlap":
+                                    # A real concurrent registration may use
+                                    # a numeric public handle equal to a phone.
+                                    reply=await client.post("/identity/v2/register",json={"handle":identifier,"password":"new-owner-r20-password"},headers=headers)
+                                    self.assertEqual(reply.status_code,201,reply.text)
+                            finally:
+                                release.set()
+                                reply=await pending
+                        success=old or scenario=="after_resolution"
+                        expected=200 if success else (403 if legacy or scenario in ("account","user_delete") else 401)
+                        self.assertEqual(reply.status_code,expected,reply.text)
+                        async with Database.sessionmaker()() as db:
+                            after=await db.scalar(select(func.count(UserDevice.id)).where(UserDevice.user_uid==uid))
+                            identities=await db.scalar(select(func.count(IdentitySession.uid)).where(IdentitySession.account_uid==uid))
+                        self.assertEqual(after-before,int(success))
+                        self.assertEqual(identities,int(success and not legacy))
+                        if not success:
+                            self.assertNotIn("access_token",reply.json())
+                            self.assertNotIn("refresh_token",reply.headers.get("set-cookie",""))
+                        if scenario=="user_delete" and not old:
+                            preexisting=await client.post(path,json={"identifier":identifier,"password":password},headers=headers)
+                            self.assertEqual(preexisting.status_code,403)
+                        if scenario=="after_resolution":
+                            # Overlapping request linearizes at the final
+                            # snapshot; subsequent obsolete login is rejected.
+                            later=await client.post(path,json={"identifier":identifier,"password":password},headers=headers)
+                            self.assertIn(later.status_code,(401,403),later.text)
+                        print(f"R20_HTTP_PG mode={'baseline' if old else 'fixed'} path={path} scenario={scenario} status={reply.status_code} session_delta={after-before}",flush=True)
+            finally:
+                await Database.dispose()
+        asyncio.run(case())
+
+
+    def test_r22_real_auth_http_log_capture(self):
+        async def case():
+            import logging
+            from io import StringIO
+            stream=StringIO()
+            handler=logging.StreamHandler(stream)
+            root=logging.getLogger()
+            previous=root.level
+            root.addHandler(handler)
+            root.setLevel(logging.DEBUG)
+            # Do not log request/response data or intentionally print secrets.
+            secrets=["SYNTHETIC_R22_PASSWORD_"+uuid4().hex,"SYNTHETIC_R22_WRONG_PASSWORD_"+uuid4().hex]
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=("203.0.113.201",34567)),base_url="https://test") as client:
+                    csrf=(await client.get("/csrf/get")).json()["csrf_token"]
+                    secrets.append(csrf)
+                    headers={"X-CSRF-Token":csrf}
+                    handle="r22"+uuid4().hex[:12]
+                    reg=await client.post("/identity/v2/register",json={"handle":handle,"password":secrets[0]},headers=headers)
+                    self.assertEqual(reg.status_code,201)
+                    uid=UUID(reg.json()["user"]["uid"])
+                    secrets.extend([reg.json()["access_token"],reg.cookies["refresh_token"]])
+                    async with Database.sessionmaker()() as db:
+                        secrets.append(await db.scalar(select(Credential.secret_hash).where(Credential.account_uid==uid,Credential.kind=="password")))
+                    invalid=await client.post("/identity/v2/login",json={"identifier":handle,"password":secrets[1]},headers=headers)
+                    self.assertEqual(invalid.status_code,401)
+                    login=await client.post("/identity/v2/login",json={"identifier":handle,"password":secrets[0]},headers=headers)
+                    self.assertEqual(login.status_code,200)
+                    secrets.extend([login.json()["access_token"],login.cookies["refresh_token"]])
+                    refresh=await client.post("/identity/v2/refresh",headers=headers)
+                    self.assertEqual(refresh.status_code,200)
+                    secrets.extend([refresh.json()["access_token"],refresh.cookies["refresh_token"]])
+                    logout=await client.post("/identity/v2/logout",headers=headers)
+                    self.assertEqual(logout.status_code,200)
+                    self.assertEqual((await client.post("/identity/v2/register",json={"handle":"!"},headers=headers)).status_code,422)
+                    for status_code in (429,503):
+                        with patch("views.identity.routers.check_login_budget",new_callable=__import__("unittest.mock",fromlist=["AsyncMock"]).AsyncMock,side_effect=HTTPException(status_code,detail={"error_type":"synthetic"})):
+                            self.assertEqual((await client.post("/identity/v2/login",json={"identifier":handle,"password":secrets[0]},headers=headers)).status_code,status_code)
+                # SQLAlchemy engine/pool DEBUG cannot be enabled in the
+                # capture path: bind params and result rows are sensitive.
+                data=stream.getvalue()
+                for secret in secrets:
+                    self.assertTrue(secret and secret not in data, "synthetic auth secret was logged")
+                self.assertTrue(Database.get_engine().sync_engine.hide_parameters)
+                print("R22_REAL_AUTH_HTTP_LOG_PASS",flush=True)
+            finally:
+                root.removeHandler(handler)
+                root.setLevel(previous)
+                await Database.dispose()
+        asyncio.run(case())

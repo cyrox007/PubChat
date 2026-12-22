@@ -1,5 +1,9 @@
 # PubChat — история версий
 
+## Unreleased — R20–R22 согласованность auth и безопасные журналы
+
+- Единый снимок разрешения Persona/Credential, проверка migrated legacy mapping/Account/User перед новой сессией, конкурентные HTTP/PostgreSQL регрессии. Проверки границ отмены admission без увеличения квот. Безопасные auth/DB/Redis/WS ошибки, исключение query и параметров из штатных журналов; эксплуатационная проверка исторических логов отдельно #189.
+
 ## Unreleased — R15–R18 registration/identity
 
 - Recheck normalized identifier binding at auth commit after async password verification; stale or reassigned identifier never issues a session. Public service/version exposes temporary password policy. Web auth retains entered data and honors Retry-After manual cooldown; staged native updates follow server rollout. Multiworker rolling-restart resource rehearsal added.

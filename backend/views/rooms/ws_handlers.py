@@ -24,7 +24,7 @@ from utils.file_handler import (
     save_message_files,
     save_message_voice,
 )
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 
 from views.realtime.ws_auth import send_realtime_ready
 
@@ -122,7 +122,7 @@ async def _rate_limit_message(websocket: WebSocket, user_uid: UUID, db_session: 
             scope_uid=room_uid,
         )
     except Exception:
-        logger.exception("Failed to record Space message abuse signal")
+        safe_exception(logger, "Failed to record Space message abuse signal")
 
     await websocket.send_json(
         {
@@ -215,7 +215,7 @@ async def _notify_online_members(
             formatted_message=formatted_message,
         )
     except Exception:
-        logger.exception("Could not queue personal Space reply; room message is already persisted")
+        safe_exception(logger, "Could not queue personal Space reply; room message is already persisted")
         await db_session.rollback()
     try:
         await notify_online_space_members(
@@ -228,7 +228,7 @@ async def _notify_online_members(
     except Exception:
         # A notification outage must not tear down an active room socket or
         # turn an already committed message into a duplicate retry.
-        logger.exception("Space message persisted but online notification failed")
+        safe_exception(logger, "Space message persisted but online notification failed")
         await db_session.rollback()
 
 
@@ -251,7 +251,7 @@ async def _deliver_saved_room_message(
             timeout=POST_COMMIT_DELIVERY_TIMEOUT_SECONDS,
         )
     except Exception:
-        logger.exception("Space message saved but room broadcast unavailable: room=%s", room_uid)
+        safe_exception(logger, "Space message saved but room broadcast unavailable: room=%s", room_uid)
         # Local sender ACK remains usable even if the distributed pub/sub bus
         # failed. The next history reconciliation will recover other clients.
         try:
@@ -260,7 +260,7 @@ async def _deliver_saved_room_message(
                 timeout=POST_COMMIT_DELIVERY_TIMEOUT_SECONDS,
             )
         except Exception:
-            logger.exception("Space sender acknowledgement unavailable after commit")
+            safe_exception(logger, "Space sender acknowledgement unavailable after commit")
 
     try:
         # Do not reuse the socket's long-lived AsyncSession for optional
@@ -274,7 +274,7 @@ async def _deliver_saved_room_message(
                 timeout=POST_COMMIT_DELIVERY_TIMEOUT_SECONDS,
             )
     except Exception:
-        logger.exception("Space message saved but post-commit notification timed out or failed")
+        safe_exception(logger, "Space message saved but post-commit notification timed out or failed")
 
 
 async def process_incoming_messages(
@@ -352,7 +352,7 @@ async def process_incoming_messages(
             # A single failed message should not close an otherwise healthy
             # socket with 1011. The failed transaction is reset before the
             # next frame; the client gets a correlated, non-sensitive error.
-            logger.exception("Space message frame failed for room %s", room_uid)
+            safe_exception(logger, "Space message frame failed for room %s", room_uid)
             await db_session.rollback()
             await websocket.send_json({
                 "type": "error",
@@ -499,7 +499,7 @@ async def handle_file_message(
             for item in saved_files:
                 remove_saved_file(item.get("url"))
         await _release_client_event(room_uid, user_uid, front_id)
-        logger.exception("Не удалось сохранить Space attachment message")
+        safe_exception(logger, "Не удалось сохранить Space attachment message")
         await websocket.send_json(
             {
                 "type": "error",
@@ -601,7 +601,7 @@ async def handle_audio_message(
         if not message_persisted and saved_audio:
             remove_saved_file(saved_audio.get("url"))
         await _release_client_event(room_uid, user_uid, front_id)
-        logger.exception("Не удалось обработать audio frame")
+        safe_exception(logger, "Не удалось обработать audio frame")
         await websocket.send_json(
             {
                 "type": "error",
@@ -647,7 +647,7 @@ async def handle_moderator_action(
             "timestamp": datetime.utcnow().isoformat(),
         }
     except Exception:
-        logger.exception("Ошибка изменения scoped роли пространства")
+        safe_exception(logger, "Ошибка изменения scoped роли пространства")
         return {"type": "error", "error_type": "moderator_action_failed"}
 
 
@@ -695,7 +695,7 @@ async def handle_ban_user(
     except (KeyError, ValueError):
         return {"type": "error", "error_type": "invalid_restriction_target"}
     except Exception:
-        logger.exception("Ошибка ограничения доступа к пространству")
+        safe_exception(logger, "Ошибка ограничения доступа к пространству")
         return {"type": "error", "error_type": "space_restriction_failed"}
 
 
@@ -744,13 +744,13 @@ async def handle_websocket_connection(
         if getattr(websocket, "application_state", None) == WebSocketState.DISCONNECTED:
             logger.info("Room socket closed during initialization or delivery")
         else:
-            logger.exception("Room realtime handler failed")
+            safe_exception(logger, "Room realtime handler failed")
             try:
                 await websocket.close(code=1011, reason="Realtime room error")
             except Exception:
                 pass
     except Exception:
-        logger.exception("Room realtime handler failed")
+        safe_exception(logger, "Room realtime handler failed")
         try:
             await websocket.close(code=1011, reason="Realtime room error")
         except Exception:
@@ -764,6 +764,6 @@ async def handle_websocket_connection(
                     timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
                 )
             except Exception:
-                logger.warning("Space initialization timeout cleanup failed", exc_info=True)
+                safe_exception(logger, "Space initialization timeout cleanup failed")
         else:
             await manager.disconnect(websocket, normalized_room_uid)

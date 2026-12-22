@@ -114,6 +114,19 @@ jobs:
           trap 'git -C "$root" worktree remove --force "$old"' EXIT
           cp "$root/backend/tests/test_identity_registration_postgres_integration.py" "$old/backend/tests/"
           (cd "$old/backend"; python -m unittest tests.test_identity_registration_postgres_integration.RegistrationPostgresIntegrationTests.test_r15_identifier_binding_changed_during_actual_password_work)
+      - name: Reproduce R20 cross-namespace mixed snapshot and legacy bypass on reviewed SHA
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
+        env:
+          PUBCHAT_POSTGRES_INTEGRATION: "1"
+          PUBCHAT_R20_EXPECT_OLD: "1"
+        run: |
+          root="$(git rev-parse --show-toplevel)"
+          old="$RUNNER_TEMP/r20-accepted-baseline"
+          git fetch --depth=1 origin 9e79597d6d226b43ca960fd67b192b007d5626a0
+          git worktree add --detach "$old" 9e79597d6d226b43ca960fd67b192b007d5626a0
+          trap 'git -C "$root" worktree remove --force "$old"' EXIT
+          cp "$root/backend/tests/test_identity_registration_postgres_integration.py" "$old/backend/tests/"
+          (cd "$old/backend"; python -m unittest tests.test_identity_registration_postgres_integration.RegistrationPostgresIntegrationTests.test_r20_cross_namespace_and_canonical_legacy_binding)
       - name: Compare registration resource profile on the same runner
         if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
         env:
@@ -123,8 +136,8 @@ jobs:
           root="$(git rev-parse --show-toplevel)"
           profile="$root/backend/tests/registration_resource_profile.py"
           old="$RUNNER_TEMP/registration-profile-baseline"
-          git fetch --depth=1 origin d24163776ce05fef2536c05557e88a7e366ab89e
-          git worktree add --detach "$old" d24163776ce05fef2536c05557e88a7e366ab89e
+          git fetch --depth=1 origin 9e79597d6d226b43ca960fd67b192b007d5626a0
+          git worktree add --detach "$old" 9e79597d6d226b43ca960fd67b192b007d5626a0
           trap 'git -C "$root" worktree remove --force "$old"' EXIT
           (cd "$old/backend"; PYTHONPATH="$old/backend" PROFILE_MODE=before python "$profile")
           (cd "$root/backend"; PYTHONPATH="$root/backend" PROFILE_MODE=after python "$profile")

@@ -10,7 +10,7 @@ from fastapi import Depends, Request, HTTPException, Response, UploadFile, statu
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError, EmailStr, TypeAdapter
 from components.identity.schemas import RegisterRequest
-from components.identity.service import register_account
+from components.identity.service import register_account, capture_legacy_login_binding, check_legacy_login_binding
 from views.identity.routers import lookup_handle_availability, check_registration_budget, check_login_budget
 
 # Локальные модули
@@ -54,7 +54,7 @@ def extract_client_metadata(request: Request):
     ip_address = request.client.host
     user_agent = request.headers.get("User-Agent", "")
     parsed_user_agent = parse_user_agent(user_agent)
-    logger.info(f"Метаданные клиента извлечены: IP={ip_address}, User-Agent={parsed_user_agent}")
+    logger.info("Метаданные клиента извлечены")
     return {
         "ip_address": ip_address,
         "user_agent": user_agent,
@@ -128,7 +128,7 @@ async def register(request: Request, response: Response, db_session=None):
             try:
                 avatar_url = save_file(avatar_data, allowed_mime_types=IMAGE_MIME_TYPES)
             except Exception as e:
-                logger.error(f"Ошибка загрузки аватара: {e}")
+                logger.error("Ошибка загрузки аватара: %s", type(e).__name__)
                 response.status_code = 400
                 return {"status": "error", "message": "Не удалось загрузить аватар"}
 
@@ -203,10 +203,11 @@ async def login(request: Request, response: Response, db_session=None):
             response.status_code = 403
             return {'status': 'error', 'message': 'Неверные учетные данные'}
         uid, secret_hash = user.uid, user.hashed_password
+        snapshot = await capture_legacy_login_binding(db_session, uid, data['identifier'], secret_hash)
         await db_session.rollback()
         verified = await verify_password_async(data["password"], secret_hash)
         user = None
-        if verified:
+        if verified and await check_legacy_login_binding(db_session, uid, data['identifier'], secret_hash, snapshot):
             # Lock only the original legacy User with its original identifier
             # predicate, then re-resolve ambiguity before issuing a session.
             user = await User.get_user_by_credentials(db_session, data["identifier"], lock_uid=uid)
@@ -214,7 +215,7 @@ async def login(request: Request, response: Response, db_session=None):
                 resolved = await User.get_user_by_credentials(db_session, data["identifier"])
                 if not resolved or resolved.uid != uid:
                     user = None
-        if not user or user.hashed_password != secret_hash:
+        if not user or user.hashed_password != secret_hash or user.deleted_at is not None or user.is_active is False:
             response.status_code = 403
             return {'status': 'error', 'message': 'Неверные учетные данные'}
     

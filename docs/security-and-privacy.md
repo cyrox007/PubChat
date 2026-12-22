@@ -132,3 +132,10 @@ Checkpoint `0.6.28-alpha.1` закрывает базовый upload/media secur
 - отсутствие известных P0/P1 security blockers.
 
 Уязвимости не следует публиковать как exploit instructions в открытом issue до определения процесса responsible disclosure; отдельная security policy будет добавлена перед публичным beta launch.
+
+
+## R22 — безопасные эксплуатационные журналы
+
+Не записывать пароль/хеш, JWT/access/refresh/session bearer, CSRF, Cookie/Set-Cookie, Authorization, WS tickets/resume tokens, Redis/DB credentials и recovery/confirmation material ни в INFO/DEBUG, ни в тексты исключений. Для auth/HTTP/DB/Redis/WS-boundary ошибок сохраняются категория, тип исключения и ограниченный список имён функций/номеров строк без текста исключения, локальных переменных или payload. SQLAlchemy: echo=False, hide_parameters=True, engine/pool WARNING (DEBUG rows тоже чувствительны). Штатный run_server удаляет query string из HTTP access/WS handshake logs, запрещает ASGI/WS protocol debug, сохраняет path/status; token в URL по контракту запрещён. Успешные действия могут содержать внутренний идентификатор аккаунта/устройства, но не credential. Существующие автономные transport diagnostics используют только синтетический invalid ticket и тип ошибки.
+
+Исторический R19 обнаружил прямо логируемые refresh tokens; наличие, период и доступность реальных production записей не установлены. Отдельная эксплуатационная проверка и возможные действия только по согласованию владельца: [#189](https://github.com/cyrox007/PubChat/issues/189). Не удалять журналы или отзывать сессии автоматически и не выводить реальные значения. Текущий технический обзор не является полным аудитом всех внешних сборщиков и production-конфигураций.

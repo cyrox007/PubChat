@@ -4,7 +4,7 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -429,19 +429,25 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
 
 
 async def _resolve_login_binding(db: AsyncSession, candidates: list[str]):
-    """Return immutable (source, row uid, account uid) for a unique match."""
-    rows = (await db.execute(
-        select(Persona.uid, Persona.account_uid).where(func.lower(Persona.handle) == candidates[0]).limit(2)
-    )).all()
-    if rows:
-        return ("persona", rows[0].uid, rows[0].account_uid) if len(rows) == 1 else None
-    rows = (await db.execute(
-        select(Credential.kind, Credential.uid, Credential.account_uid).where(
+    """Resolve precedence and uniqueness in one READ COMMITTED statement snapshot."""
+    # Separate SELECTs could mix a prior absence of a Persona with a later
+    # disappearance of an ambiguous Credential. The two namespaces overlap
+    # for numeric handles and formatted phone aliases.
+    matches = select(
+        literal("persona").label("source"), Persona.uid.label("uid"),
+        Persona.account_uid.label("account_uid"), literal(0).label("priority"),
+    ).where(func.lower(Persona.handle) == candidates[0]).union_all(
+        select(Credential.kind, Credential.uid, Credential.account_uid, literal(1)).where(
             Credential.kind.in_(["email", "phone"]), Credential.value_normalized.in_(candidates),
-        ).limit(2)
+        )
+    ).subquery()
+    rows = (await db.execute(
+        select(matches.c.source, matches.c.uid, matches.c.account_uid, matches.c.priority)
+        .order_by(matches.c.priority).limit(2)
     )).all()
-    return tuple(rows[0]) if len(rows) == 1 else None
-
+    if not rows or (len(rows) == 2 and rows[0].priority == rows[1].priority):
+        return None
+    return tuple(rows[0][:3])
 
 async def _lock_login_binding(db: AsyncSession, candidates: list[str], binding) -> bool:
     source, row_uid, account_uid = binding
@@ -461,6 +467,38 @@ async def _lock_login_binding(db: AsyncSession, candidates: list[str], binding) 
         return False
     # Re-resolve precedence/ambiguity while the original row remains locked.
     return await _resolve_login_binding(db, candidates) == binding
+
+
+async def capture_legacy_login_binding(db: AsyncSession, user_uid: UUID, identifier: str, secret_hash: str):
+    """Capture canonical binding for a migrated legacy account without retaining ORM state."""
+    account_uid = await db.scalar(select(Account.uid).where(Account.legacy_user_uid == user_uid))
+    if account_uid is None:
+        # Legacy-only rows are still supported, but must not become canonical
+        # while authentication is in flight.
+        return None
+    binding = await _resolve_login_binding(db, _normalize_identifier(identifier))
+    credential = (await db.execute(select(Credential.uid, Credential.secret_hash).where(
+        Credential.account_uid == account_uid, Credential.kind == "password",
+    ).limit(2))).all()
+    if not binding or binding[2] != account_uid or len(credential) != 1 or credential[0].secret_hash != secret_hash:
+        return False
+    return account_uid, credential[0].uid, binding
+
+
+async def check_legacy_login_binding(db: AsyncSession, user_uid: UUID, identifier: str, secret_hash: str, snapshot) -> bool:
+    """Use the same canonical lock order as Identity v2 before locking legacy User."""
+    if snapshot is False:
+        return False
+    if snapshot is None:
+        return await db.scalar(select(Account.uid).where(Account.legacy_user_uid == user_uid)) is None
+    account_uid, credential_uid, binding = snapshot
+    account = await db.get(Account, account_uid, populate_existing=True, with_for_update=True)
+    credential = await db.get(Credential, credential_uid, populate_existing=True, with_for_update=True)
+    if (not account or account.legacy_user_uid != user_uid or account.status != "active"
+        or account.deleted_at is not None or not credential or credential.account_uid != account_uid
+        or credential.kind != "password" or credential.secret_hash != secret_hash):
+        return False
+    return await _lock_login_binding(db, _normalize_identifier(identifier), binding)
 
 
 async def authenticate_account(db: AsyncSession, identifier: str, password: str, request: Request) -> tuple[Account, dict]:
@@ -502,6 +540,18 @@ async def authenticate_account(db: AsyncSession, identifier: str, password: str,
 
     if not await _lock_login_binding(db, candidates, binding):
         raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
+
+    # The supported legacy delete endpoint still changes users.deleted_at
+    # directly. Do not issue a new canonical session from a retired or
+    # inconsistent migrated projection. Keep the same lock order as legacy.
+    if account.legacy_user_uid is not None:
+        legacy = (await db.execute(select(User.deleted_at, User.is_active, User.hashed_password).where(
+            User.uid == account.legacy_user_uid,
+        ).with_for_update())).one_or_none()
+        if not legacy or legacy.deleted_at is not None or legacy.is_active is False:
+            raise HTTPException(status_code=403, detail={"error_type": "account_unavailable"})
+        if legacy.hashed_password != secret_hash:
+            raise HTTPException(status_code=401, detail={"error_type": "invalid_credentials"})
 
     tokens = await _issue_session(db, account, request)
     await db.commit()

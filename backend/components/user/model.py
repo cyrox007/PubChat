@@ -108,7 +108,7 @@ class User(Database.Base):
         Только создает пользователя в БД. 
         Все валидации должны быть выполнены в хэндлере!
         """
-        logger.info(f"Создание пользователя: {username}")
+        logger.info("Создание пользователя")
         try:
             new_user = cls(
                 username=username,
@@ -128,11 +128,11 @@ class User(Database.Base):
             return new_user
 
         except IntegrityError as e:
-            logger.error(f"Ошибка целостности: {e}")
+            logger.error("Ошибка целостности: %s", type(e).__name__)
             await db_session.rollback()
             raise UserValidationError("Пользователь с такими данными уже существует") from e
         except Exception as e:
-            logger.error(f"Ошибка при создании пользователя: {e}")
+            logger.error("Ошибка при создании пользователя: %s", type(e).__name__)
             await db_session.rollback()
             raise
 
@@ -265,7 +265,7 @@ class User(Database.Base):
             return user
 
         except IntegrityError as e:
-            logger.exception(f"Ошибка целостности данных при обновлении last_online: {e}")
+            logger.error("Ошибка целостности данных при обновлении last_online: %s", type(e).__name__)
             await db_session.rollback()
             return None
 
