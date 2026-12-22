@@ -369,8 +369,8 @@ const register = async () => {
             handleAvailability.value = 'taken';
 			step.value = 1;
 			handleError.value = 'Такой адрес уже занят. Попробуйте другой.';
-		} else if (errorType === 'email_taken') {
-			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные или оставьте необязательный email пустым.';
+		} else if (error.response?.status === 409) {
+			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные и попробуйте снова.';
 		} else if (error.response?.status === 422) {
 			errorMessage.value = 'Проверьте введённые данные.';
 		} else {

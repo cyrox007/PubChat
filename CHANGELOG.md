@@ -1,5 +1,9 @@
 # PubChat — история версий
 
+## Unreleased — регистрация #169
+
+- Web: живые подсказки имени, формата email и пароля; атомарная регистрация, Redis до PostgreSQL, bounded budget и защита case-insensitive handle. Публичные проверки email/phone ограничены форматом, регистрация возвращает нейтральный конфликт. Новые пароли bcrypt_sha256, прежние bcrypt продолжают проверяться. Физическая и native интеграционная QA ожидают; VERSION не меняется.
+
 ## Unreleased — ограничение WebSocket-handshake для iPhone Safari, 2026-11-15
 
 - Проверка одноразового realtime ticket в Redis и валидация Identity/ограничений в PostgreSQL ограничены по времени: зависший checkout из SQLAlchemy pool не удерживает авторизацию дольше браузерного watchdog.

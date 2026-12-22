@@ -1,3 +1,4 @@
+import asyncio
 import re
 import hmac
 import hashlib
@@ -11,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from components.auth.middleware import auth_middle
 from components.identity.legacy import rotate_session_with_legacy_fallback
-from components.identity.model import Persona, Credential
+from components.identity.model import Persona
+from components.user.model import User
 from components.identity.schemas import (
     LoginRequest,
     PersonaCreateRequest,
@@ -66,37 +68,56 @@ async def _check_availability_budget(request: Request, kind: str) -> None:
     fingerprint = hmac.new(
         config.CSRF_SECRET_KEY.encode(), peer.encode(), hashlib.sha256,
     ).hexdigest()[:32]
-    redis = create_redis_client()
+    redis = None
+    outcome = None
     try:
-        for window, limit in ((60, 30), (3600, 120)):
-            count = await redis.client.eval(
-                _AVAILABILITY_BUDGET_SCRIPT, 1,
-                f"pubchat:identity:{kind}_preflight:{window}:{fingerprint}",
-                window,
-            )
-            if int(count) > limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail={"error_type": f"{kind}_preflight_rate_limited"},
-                    headers={"Retry-After": str(window)},
+        async with asyncio.timeout(2):
+            redis = create_redis_client()
+            for window, limit in ((60, 30), (3600, 120)):
+                count = await redis.client.eval(
+                    _AVAILABILITY_BUDGET_SCRIPT, 1,
+                    f"pubchat:identity:{kind}_preflight:{window}:{fingerprint}",
+                    window,
                 )
-    except HTTPException:
-        raise
+                if int(count) > limit:
+                    outcome = HTTPException(429, detail={"error_type": f"{kind}_preflight_rate_limited"},
+                                            headers={"Retry-After": str(window)})
+                    break
     except Exception:
-        raise HTTPException(
-            status_code=503,
-            detail={"error_type": f"{kind}_preflight_unavailable"},
-        ) from None
+        outcome = HTTPException(503, detail={"error_type": f"{kind}_preflight_unavailable"})
     finally:
-        await redis.aclose()
-
-
-async def check_email_budget(request: Request) -> None:
-    await _check_availability_budget(request, "email")
+        if redis is not None:
+            try:
+                async with asyncio.timeout(0.5):
+                    await redis.aclose()
+            except Exception:
+                if outcome is None:
+                    outcome = HTTPException(503, detail={"error_type": f"{kind}_preflight_unavailable"})
+    if outcome is not None:
+        raise outcome from None
 
 
 async def check_handle_budget(request: Request) -> None:
     await _check_availability_budget(request, "handle")
+
+
+async def lookup_handle_availability(handle: str, request: Request) -> bool:
+    normalized = handle.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.]{3,32}", normalized):
+        raise HTTPException(status_code=422, detail="Invalid handle")
+    await check_handle_budget(request)
+    # The session generator actually checks out a connection (SELECT 1).
+    # Resolve it only after the budget completes successfully.
+    db = await Database.get_session()
+    try:
+        existing = await db.execute(
+            select(Persona.uid).where(func.lower(Persona.handle) == normalized.casefold()).union_all(
+                select(User.uid).where(func.lower(User.username) == normalized.casefold())
+            ).limit(1)
+        )
+        return existing.scalar_one_or_none() is None
+    finally:
+        await Database.close_session(db)
 
 
 COOKIE_NAME = "refresh_token"
@@ -165,43 +186,16 @@ def install(app: FastAPI):
     router = APIRouter(prefix="/identity/v2", tags=["identity-v2"])
 
     @router.get("/handle-availability")
-    async def handle_availability(
-        handle: str,
-        request: Request,
-        response: Response,
-        db: AsyncSession = Depends(Database.session_generator),
-    ):
-        # An advisory check only: register_account enforces the authoritative
-        # case-insensitive uniqueness constraint under concurrency.
-        normalized = handle.strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.]{3,32}", normalized):
-            raise HTTPException(status_code=422, detail="Invalid handle")
-        await check_handle_budget(request)
+    async def handle_availability(handle: str, request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
-        existing = await db.execute(
-            select(Persona.uid).where(func.lower(Persona.handle) == normalized.casefold()).limit(1)
-        )
-        return {"available": existing.scalar_one_or_none() is None}
+        return {"available": await lookup_handle_availability(handle, request)}
 
-    @router.post("/email-availability")
-    async def email_availability(
-        payload: EmailAvailabilityRequest,
-        request: Request,
-        response: Response,
-        db: AsyncSession = Depends(Database.session_generator),
-    ):
-        # Advisory only: registration owns the final unique credential check.
-        # This endpoint intentionally mirrors an existing register/email_taken
-        # conflict, but is throttled to limit account enumeration.
-        await check_email_budget(request)
-        email = str(payload.email).strip().casefold()
-        existing = await db.execute(
-            select(Credential.uid).where(
-                Credential.kind == "email", Credential.value_normalized == email,
-            ).limit(1)
-        )
+    @router.post("/email-availability", deprecated=True)
+    async def email_availability(payload: EmailAvailabilityRequest, response: Response):
+        # Keep the route and strict schema, but not an account-existence oracle.
+        # Unknown availability must not be interpreted as "available".
         response.headers["Cache-Control"] = "no-store"
-        return {"available": existing.scalar_one_or_none() is None}
+        return {"available": None, "status": "format_valid"}
 
     @router.post("/register", status_code=status.HTTP_201_CREATED)
     async def register(

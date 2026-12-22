@@ -1,54 +1,49 @@
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
-
-from fastapi import HTTPException, Response
+from fastapi import HTTPException
 from starlette.requests import Request
-
-from app import app
-from views.identity.routers import check_handle_budget
+from views.identity.routers import check_handle_budget, lookup_handle_availability
 
 
-def request_from():
-    return Request({
-        "type": "http", "method": "GET", "path": "/identity/v2/handle-availability",
-        "headers": [], "client": ("192.0.2.41", 34567),
-        "server": ("pubchat.local", 80), "scheme": "http",
-    })
+def request_from(ip="192.0.2.41", headers=()):
+    return Request({"type":"http","method":"GET","path":"/identity/v2/handle-availability",
+                    "headers":list(headers),"client":(ip,34567),"server":("pubchat.local",80),"scheme":"http"})
 
 
 class HandleAvailabilityTests(unittest.TestCase):
-    def test_budget_is_shared_and_failure_never_queries_database(self):
+    def test_budget_and_all_failure_boundaries(self):
         async def case():
             redis = Mock()
             redis.client.eval = AsyncMock(return_value=1)
             redis.aclose = AsyncMock()
             with patch("views.identity.routers.create_redis_client", return_value=redis):
-                await check_handle_budget(request_from())
-            self.assertEqual(redis.client.eval.await_count, 2)
-            for args, _ in redis.client.eval.call_args_list:
-                self.assertIn("pubchat:identity:handle_preflight:", args[2])
-                self.assertNotIn("192.0.2.41", args[2])
-            redis.aclose.assert_awaited_once()
-
-            route = next(item for item in app.routes if item.path == "/identity/v2/handle-availability")
-            db = Mock()
-            db.execute = AsyncMock()
+                await check_handle_budget(request_from(headers=[(b"x-forwarded-for",b"203.0.113.1")]))
+                await check_handle_budget(request_from(headers=[(b"x-forwarded-for",b"203.0.113.2")]))
+                await check_handle_budget(request_from("192.0.2.42"))
+            keys = [args[2] for args, _ in redis.client.eval.call_args_list]
+            self.assertEqual(keys[:2], keys[2:4])
+            self.assertNotEqual(keys[:2], keys[4:])
+            self.assertNotIn("192.0.2.41", keys[0])
             for failure, status in (([31], 429), (ConnectionError("offline"), 503)):
                 redis.client.eval = AsyncMock(side_effect=failure)
-                with patch("views.identity.routers.create_redis_client", return_value=redis):
+                redis.aclose = AsyncMock(side_effect=RuntimeError("close"))
+                with patch("views.identity.routers.create_redis_client", return_value=redis), patch("database.Database.get_session",new_callable=AsyncMock) as get:
                     with self.assertRaises(HTTPException) as raised:
-                        await route.endpoint("ValidName", request_from(), Response(), db)
-                self.assertEqual(raised.exception.status_code, status)
-                db.execute.assert_not_awaited()
-
-            result = Mock()
-            result.scalar_one_or_none.return_value = "existing"
-            db.execute.return_value = result
-            response = Response()
-            with patch("views.identity.routers.check_handle_budget", new_callable=AsyncMock) as budget:
-                answer = await route.endpoint("ValidName", request_from(), response, db)
-            budget.assert_awaited_once()
-            self.assertEqual(answer, {"available": False})
-            self.assertEqual(response.headers["cache-control"], "no-store")
+                        await lookup_handle_availability("ValidName", request_from())
+                    self.assertEqual(raised.exception.status_code,status)
+                    get.assert_not_awaited()
+            with patch("views.identity.routers.create_redis_client",side_effect=ValueError("configuration")):
+                with self.assertRaises(HTTPException) as raised:
+                    await check_handle_budget(request_from())
+                self.assertEqual(raised.exception.status_code,503)
+            async def delay(*args):
+                await asyncio.sleep(10)
+            for phase in ("eval","close"):
+                redis.client.eval = AsyncMock(return_value=1) if phase=="close" else AsyncMock(side_effect=delay)
+                redis.aclose = AsyncMock(side_effect=delay) if phase=="close" else AsyncMock()
+                with patch("views.identity.routers.create_redis_client",return_value=redis):
+                    with self.assertRaises(HTTPException) as raised:
+                        await asyncio.wait_for(check_handle_budget(request_from()),4)
+                    self.assertEqual(raised.exception.status_code,503)
         asyncio.run(case())
