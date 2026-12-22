@@ -77,7 +77,20 @@ test('registration confirms username and accepts normal optional email', async (
   expect(runtimeErrors).toEqual([]);
 });
 
-test('stale handle responses cannot override the latest value and submit remains authoritative', async ({ page }, testInfo) => {
+// The race test injects artificial response order, not a PWA cache scenario.
+test.describe('controlled availability transport', () => {
+test.use({ serviceWorkers: 'block' });
+
+test('stale handle responses cannot override the latest value and submit remains authoritative', async ({ page, context }, testInfo) => {
+  // The actual production bundle installs a service worker. WebKit can forward
+  // a worker-owned fetch directly to the backend without Playwright routing,
+  // so suppress registration only in this artificial transport scenario.
+  // Normal registration above runs with the production worker unchanged.
+  await context.addInitScript(() => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register = () => Promise.reject(new Error('Controlled test transport'));
+    }
+  });
   const suffix = Date.now().toString(36) + testInfo.project.name.replace(/[^a-z]/g, '').slice(0, 5);
   const old = 'old' + suffix;
   const occupied = 'dupe' + suffix;
@@ -92,15 +105,21 @@ test('stale handle responses cannot override the latest value and submit remains
   } finally { await api.dispose(); }
 
   let releaseOld;
-  let enteredOld;
-  const oldEntered = new Promise(resolve => { enteredOld = resolve; });
+  let enteredOld = false;
+  let finishedOld = false;
   const oldRelease = new Promise(resolve => { releaseOld = resolve; });
-  await page.route('**/identity/v2/handle-availability?*', async route => {
+  await context.route(url => url.pathname.endsWith('/identity/v2/handle-availability'), async route => {
     const handle = new URL(route.request().url()).searchParams.get('handle');
     if (handle === old) {
-      enteredOld();
+      enteredOld = true;
       await oldRelease;
-      await route.fulfill({ json: { available: false } }).catch(() => {});
+      try {
+        await route.fulfill({ json: { available: false } });
+      } catch {
+        // A cancelled browser request cannot receive the stale response.
+      } finally {
+        finishedOld = true;
+      }
     } else if (handle === occupied) {
       // Simulate an outdated successful advisory answer; submit must still reject.
       await route.fulfill({ json: { available: true } });
@@ -112,11 +131,16 @@ test('stale handle responses cannot override the latest value and submit remains
   await page.getByLabel('Как вас называть?').fill('Проверка гонки');
   const handle = page.getByLabel('Уникальный адрес');
   await handle.fill(old);
-  await oldEntered;
-  await handle.fill(occupied);
+  try {
+    await expect.poll(() => enteredOld, { message: 'Old request must enter the controlled transport' }).toBe(true);
+    await handle.fill(occupied);
+    await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
+  } finally {
+    releaseOld();
+  }
+  await expect.poll(() => finishedOld).toBe(true);
   await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
-  releaseOld();
-  await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
+  await expect(page.getByText('Этот username уже занят.')).not.toBeVisible();
   await handle.fill('unknown' + suffix);
   await expect(page.getByText('Сервер вернул неожиданный ответ. Имя проверится при регистрации.')).toBeVisible();
   await handle.fill(occupied);
@@ -127,4 +151,6 @@ test('stale handle responses cannot override the latest value and submit remains
   await page.getByRole('button', { name: 'Войти в PubChat' }).click();
   await expect(page.getByText('Такой адрес уже занят. Попробуйте другой.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Продолжить' })).toBeDisabled();
+});
+
 });
