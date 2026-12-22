@@ -15,7 +15,7 @@ from views.identity.routers import check_handle_budget, check_registration_budge
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from sqlalchemy import func, select, text, update
 from passlib.context import CryptContext
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, DBAPIError
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from starlette.requests import Request
@@ -148,13 +148,30 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                     # Synthetic duplicate removed only inside this rolled-back
                     # transaction. Run a populated successful index build.
                     await conn.execute(text("DELETE FROM personas WHERE handle=:handle"),{"handle":("collision"+suffix).upper()})
+                    await conn.execute(text("""
+                        WITH seeded AS (
+                          INSERT INTO accounts (uid,status,trust_level,created_at,updated_at)
+                          SELECT gen_random_uuid(),'active','new',now(),now() FROM generate_series(1,10000)
+                          RETURNING uid
+                        )
+                        INSERT INTO personas (uid,account_uid,handle,display_name,social_intent,is_primary,created_at,updated_at)
+                        SELECT uid,uid,'p'||substr(replace(uid::text,'-',''),1,24),'Synthetic migration fixture','open',true,now(),now()
+                        FROM seeded
+                    """))
                     count = (await conn.execute(text("SELECT count(*) FROM personas"))).scalar_one()
                     started=time.perf_counter()
                     await conn.run_sync(migrate,"upgrade")
                     elapsed=time.perf_counter()-started
                     modes=(await conn.execute(text("SELECT mode FROM pg_locks WHERE relation='personas'::regclass AND pid=pg_backend_pid() AND granted"))).scalars().all()
                     self.assertTrue(any(mode in {"ShareLock","ShareRowExclusiveLock","ExclusiveLock","AccessExclusiveLock"} for mode in modes),modes)
-                    print(f"REGISTRATION_MIGRATION_PROFILE rows={count} build_ms={elapsed*1000:.2f} locks={modes}",flush=True)
+                    # An independent would-be writer cannot acquire the table
+                    # lock while index creation transaction remains open.
+                    async with Database.get_engine().connect() as writer:
+                        with self.assertRaises(DBAPIError) as blocked:
+                            await writer.execute(text("LOCK TABLE personas IN ROW EXCLUSIVE MODE NOWAIT"))
+                        self.assertEqual(blocked.exception.orig.sqlstate,"55P03")
+                        await writer.rollback()
+                    print(f"REGISTRATION_MIGRATION_PROFILE rows={count} build_ms={elapsed*1000:.2f} writer_blocked=true locks={modes}",flush=True)
                 finally:
                     await outer.rollback()
             await Database.dispose()

@@ -177,6 +177,36 @@ async def main():
                 assert not errors,report
                 assert active_peak<=2 and waiting_peak<=8,report
                 assert len(latency["event_loop"])>0,report
+        # Paired private-identifier timing on the same runner. The existing
+        # address is genuine synthetic registered data; no real delivery.
+        email=f"existing-{suffix}@example.com"
+        timing_client,timing_headers=await api_for("192.0.2.3")
+        try:
+            seed=await timing_client.post("/identity/v2/register",json={"handle":"email"+suffix,"password":password,"email":email},headers=timing_headers)
+            assert seed.status_code==201,seed.text
+            for legacy in (False,True):
+                private_samples={"existing":[],"new":[]}
+                outcomes={}
+                path="/users/registration" if legacy else "/identity/v2/register"
+                for i in range(5):
+                    for existing in ((True,False) if i%2==0 else (False,True)):
+                        kind="existing" if existing else "new"
+                        label=f"pair{suffix}{int(legacy)}{i}{int(existing)}"
+                        payload={"username" if legacy else "handle":label,"password":password,
+                                 "email":email if existing else label+"@example.com"}
+                        if legacy:
+                            payload["phone"]="+79"+str((int(suffix,16)+i*2+int(existing))%10**9).zfill(9)
+                        started=time.perf_counter()
+                        response=await timing_client.post(path,json=payload,headers=timing_headers)
+                        private_samples[kind].append(time.perf_counter()-started)
+                        assert response.status_code==(409 if existing else 201),response.text
+                        # Only record shape/status; never print session tokens.
+                        outcomes[kind]={"http":response.status_code,"keys":sorted(response.json().keys())}
+                        if existing:
+                            assert email not in response.text and "email_taken" not in response.text,response.text
+                            if not legacy: assert response.json()["detail"]=={"error_type":"registration_conflict"}
+                print("REGISTRATION_PRIVATE_TIMING "+json.dumps({"mode":os.environ.get("PROFILE_MODE"),"route":path,"n_per_class":5,"timing":{k:stats(v) for k,v in private_samples.items()},"outcomes":outcomes}),flush=True)
+        finally: await timing_client.aclose()
     finally:
         for ws in sockets: await ws.close()
         await client.aclose()
