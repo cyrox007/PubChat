@@ -46,7 +46,7 @@ class PasswordContractTests(unittest.TestCase):
                 entered.set()
                 release.wait(5)
                 return True
-            tasks = [asyncio.create_task(_run_password_work(blocking)) for _ in range(2)]
+            tasks = [asyncio.create_task(_run_password_work(blocking, lane=lane)) for lane in ('registration','login')]
             try:
                 for _ in range(100):
                     if password_workload()["active"] == 2 and entered.is_set(): break
@@ -55,8 +55,11 @@ class PasswordContractTests(unittest.TestCase):
                 tasks[0].cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await tasks[0]
+                tasks[1].cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await tasks[1]
                 self.assertEqual(password_workload()["active"],2)
-                waiting = [asyncio.create_task(_run_password_work(blocking)) for _ in range(8)]
+                waiting = [asyncio.create_task(_run_password_work(blocking,lane=lane)) for lane in ('registration','login') for _ in range(6 if lane=='registration' else 2)]
                 await asyncio.sleep(.05)
                 self.assertEqual(password_workload()["waiting"],8)
                 with self.assertRaises(HTTPException) as raised:

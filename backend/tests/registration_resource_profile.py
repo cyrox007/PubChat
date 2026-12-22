@@ -13,6 +13,8 @@ import websockets
 from app import app
 from components.realtime import realtime_service
 from components.room.model import Room
+from components.user.model import User
+from components.identity.model import Account
 from components.space.model import SpaceMembership
 from database import Database
 from settings import config
@@ -69,7 +71,11 @@ async def main():
         assert response.status_code==201,response.text
         account_uid=UUID(response.json()["account"]["uid"])
         room_uid=uuid4()
+        peer_uid=uuid4()
         async with Database.sessionmaker()() as db:
+            db.add(User(uid=peer_uid,username="peer"+suffix))
+            await db.flush()
+            db.add(Account(uid=peer_uid,legacy_user_uid=peer_uid))
             db.add(Room(uid=room_uid,name="registration profile",owner_uid=account_uid,is_active=True))
             await db.flush()
             db.add(SpaceMembership(room_uid=room_uid,account_uid=account_uid))
@@ -86,7 +92,7 @@ async def main():
 
         for n in (1,5,10,25,50):
             stop=asyncio.Event()
-            latency={"ready":[],"http":[],"auth":[],"space_ws":[],"messenger_ws":[],"event_loop":[],"registration":[]}
+            latency={"ready":[],"http":[],"auth":[],"space_ws":[],"messenger_ws":[],"event_loop":[],"registration":[],"space_message":[],"messenger_read":[]}
             errors={}
             pool_peak=active_peak=waiting_peak=0
             status_counts={}
@@ -124,6 +130,18 @@ async def main():
                     except Exception: record(name,True)
                     latency[name].append(time.perf_counter()-started)
                     await asyncio.sleep(.03)
+            async def app_ws_probe(name,ws,payload,predicate):
+                started=time.perf_counter()
+                try:
+                    await ws.send(json.dumps(payload))
+                    async def receive():
+                        while True:
+                            frame=json.loads(await ws.recv())
+                            if predicate(frame): return
+                    await asyncio.wait_for(receive(),30)
+                except Exception: record(name,True)
+                latency[name].append(time.perf_counter()-started)
+
             async def login_probe():
                 started=time.perf_counter()
                 response=await client.post("/identity/v2/login",json={"identifier":seed_handle,"password":password},headers=headers)
@@ -141,7 +159,14 @@ async def main():
             probes=[asyncio.create_task(monitor()),asyncio.create_task(http_probe("ready","/health/ready")),asyncio.create_task(http_probe("http","/service/version")),asyncio.create_task(ws_probe("space_ws",sockets[0])),asyncio.create_task(ws_probe("messenger_ws",sockets[1]))]
             try:
                 await asyncio.sleep(.05)
-                await asyncio.gather(login_probe(), *(registration(i) for i in range(n)))
+                front_id=str(uuid4())
+                request_id=str(uuid4())
+                await asyncio.gather(
+                    *(registration(i) for i in range(n)),
+                    login_probe(),
+                    app_ws_probe("space_message",sockets[0],{"type":"message","content_type":"text","content":"Synthetic registration profile","frontId":front_id},lambda f:f.get("type")=="message" and f.get("frontId")==front_id),
+                    app_ws_probe("messenger_read",sockets[1],{"action":"get_conversation","other_user_uid":str(peer_uid),"request_id":request_id},lambda f:f.get("type")=="conversation" and f.get("request_id")==request_id),
+                )
             finally:
                 stop.set()
                 await asyncio.gather(*probes)
@@ -149,7 +174,7 @@ async def main():
             print("REGISTRATION_PROFILE "+json.dumps(report),flush=True)
             assert all(code in {"201","503"} for code in status_counts),report
             if os.environ.get("PROFILE_MODE")=="after":
-                assert not any(v for k,v in errors.items() if not k.startswith("auth_")),report
+                assert not errors,report
                 assert active_peak<=2 and waiting_peak<=8,report
                 assert len(latency["event_loop"])>0,report
     finally:

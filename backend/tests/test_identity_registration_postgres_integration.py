@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 import unittest
 from uuid import UUID, uuid4
 from unittest.mock import patch
@@ -144,6 +145,16 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                     await nested.rollback()
                     rows = (await conn.execute(text("SELECT handle FROM personas WHERE lower(handle)=:handle"),{"handle":"collision"+suffix})).scalars().all()
                     self.assertEqual(set(rows),{"collision"+suffix,("collision"+suffix).upper()})
+                    # Synthetic duplicate removed only inside this rolled-back
+                    # transaction. Run a populated successful index build.
+                    await conn.execute(text("DELETE FROM personas WHERE handle=:handle"),{"handle":("collision"+suffix).upper()})
+                    count = (await conn.execute(text("SELECT count(*) FROM personas"))).scalar_one()
+                    started=time.perf_counter()
+                    await conn.run_sync(migrate,"upgrade")
+                    elapsed=time.perf_counter()-started
+                    modes=(await conn.execute(text("SELECT mode FROM pg_locks WHERE relation='personas'::regclass AND pid=pg_backend_pid() AND granted"))).scalars().all()
+                    self.assertTrue(any(mode in {"ShareLock","ShareRowExclusiveLock","ExclusiveLock","AccessExclusiveLock"} for mode in modes),modes)
+                    print(f"REGISTRATION_MIGRATION_PROFILE rows={count} build_ms={elapsed*1000:.2f} locks={modes}",flush=True)
                 finally:
                     await outer.rollback()
             await Database.dispose()
@@ -254,4 +265,53 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                             self.assertEqual(rejected.status_code,429,rejected.text)
                             self.assertEqual(Database.get_engine().pool.checkedout(),0)
             finally: await Database.dispose()
+        asyncio.run(case())
+ 
+    def test_rollout_phases_and_login_rechecks_credential_after_cpu_wait(self):
+        async def case():
+            suffix=uuid4().hex[:8]
+            handle="roll"+suffix
+            password="😀"*128
+            other="safe-password-123"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=("192.0.2.212",34567)),base_url="http://test") as client:
+                csrf=(await client.get("/csrf/get")).json()["csrf_token"]
+                headers={"X-CSRF-Token":csrf}
+                try:
+                    with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt"):
+                        failure=await client.post("/identity/v2/register",json={"handle":handle,"password":password},headers=headers)
+                        self.assertEqual(failure.status_code,422,failure.text)
+                        self.assertEqual(failure.json()["detail"]["error_type"],"password_policy_temporarily_unavailable")
+                        first=await client.post("/identity/v2/register",json={"handle":"old"+suffix,"password":other},headers=headers)
+                        self.assertEqual(first.status_code,201,first.text)
+                    with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt_sha256"):
+                        result=await client.post("/identity/v2/register",json={"handle":handle,"password":password},headers=headers)
+                        self.assertEqual(result.status_code,201,result.text)
+                    uid=UUID(result.json()["account"]["uid"])
+                    # Rollback writer choice but not verifier availability.
+                    with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt"):
+                        for login_handle,secret in ((handle,password),("old"+suffix,other)):
+                            login=await client.post("/identity/v2/login",json={"identifier":login_handle,"password":secret},headers=headers)
+                            self.assertEqual(login.status_code,200,login.text)
+                    entered, release=asyncio.Event(),asyncio.Event()
+                    from utils.password import verify_password_async
+                    async def delayed(*args):
+                        entered.set()
+                        await release.wait()
+                        return await verify_password_async(*args)
+                    from utils.password import hash_password
+                    replacement=hash_password(other)
+                    with patch("components.identity.service.verify_password_async",side_effect=delayed):
+                        pending=asyncio.create_task(client.post("/identity/v2/login",json={"identifier":handle,"password":password},headers=headers))
+                        try:
+                            await asyncio.wait_for(entered.wait(),1)
+                            self.assertEqual(Database.get_engine().pool.checkedout(),0)
+                            async with Database.sessionmaker()() as db:
+                                await db.execute(update(User).where(User.uid==uid).values(hashed_password=replacement))
+                                await db.execute(update(Credential).where(Credential.account_uid==uid,Credential.kind=="password").values(secret_hash=replacement))
+                                await db.commit()
+                        finally:
+                            release.set()
+                            reply=await pending
+                        self.assertEqual(reply.status_code,401,reply.text)
+                finally: await Database.dispose()
         asyncio.run(case())
