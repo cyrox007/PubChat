@@ -58,6 +58,8 @@ def _normalize_identifier(value: str) -> list[str]:
     phone = re.sub(r"[^0-9+]", "", value.strip())
     if phone and phone != normalized:
         candidates.append(phone)
+    if re.fullmatch(r'[+\d\s()-]+', value.strip()) and re.fullmatch(r'\+?(375\d{9}|7\d{10})', phone):
+        candidates.extend([phone.lstrip('+'), '+' + phone.lstrip('+')])
     return list(dict.fromkeys(candidates))
 
 
@@ -360,8 +362,9 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
     display_name = payload.display_name or handle
 
     profile = legacy_profile or {}
-    phone = profile.get('phone')
-    if phone and await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized == phone).union_all(select(User.uid).where(User.phone == phone)).limit(1)):
+    phone = '+' + profile['phone'].lstrip('+') if profile.get('phone') else None
+    phone_variants = [phone, phone.lstrip('+')] if phone else []
+    if phone and await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized.in_(phone_variants)).union_all(select(User.uid).where(User.phone.in_(phone_variants))).limit(1)):
         raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"})
     try:
         legacy_user = User(
@@ -417,7 +420,7 @@ async def register_account(db: AsyncSession, payload: RegisterRequest, request: 
             raise HTTPException(status_code=409, detail={"error_type": "handle_taken", "field": "handle"}) from None
         if email and (await db.scalar(select(Credential.uid).where(Credential.kind == "email", Credential.value_normalized == email).limit(1)) or await db.scalar(select(User.uid).where(User.email == email).limit(1))):
             raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"}) from None
-        if phone and (await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized == phone).limit(1)) or await db.scalar(select(User.uid).where(User.phone == phone).limit(1))):
+        if phone and (await db.scalar(select(Credential.uid).where(Credential.kind == 'phone', Credential.value_normalized.in_(phone_variants)).limit(1)) or await db.scalar(select(User.uid).where(User.phone.in_(phone_variants)).limit(1))):
             raise HTTPException(status_code=409, detail={"error_type": "registration_conflict"}) from None
         raise
     await db.refresh(account)

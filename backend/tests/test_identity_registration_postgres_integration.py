@@ -1,7 +1,7 @@
 import asyncio
 import os
 import unittest
-from uuid import uuid4
+from uuid import UUID, uuid4
 from unittest.mock import patch
 from types import SimpleNamespace
 import httpx
@@ -12,7 +12,8 @@ from fastapi import HTTPException, FastAPI, Depends, Request as APIRequest
 from sqlalchemy.ext.asyncio import AsyncSession
 from views.identity.routers import check_handle_budget
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
+from passlib.context import CryptContext
 from sqlalchemy.exc import IntegrityError
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -167,8 +168,26 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                     conflict = await client.post("/identity/v2/register",json={"handle":"other"+suffix,"email":email,"password":password},headers=headers)
                     self.assertEqual(conflict.status_code,409,conflict.text)
                     self.assertEqual(conflict.json()["detail"],{"error_type":"registration_conflict"})
+                    phone_login = await client.post('/identity/v2/login',json={'identifier':phone.lstrip('+'),'password':password},headers=headers)
+                    self.assertEqual(phone_login.status_code,200,phone_login.text)
+                    phone_conflict = await client.post("/users/registration",json={"username":"phone"+suffix,"email":"other"+email,"phone":phone.lstrip("+"),"password":password},headers=headers)
+                    self.assertEqual(phone_conflict.status_code,409)
                     rejected = await client.post("/identity/v2/login",json={"identifier":handle,"password":password+"x"},headers=headers)
                     self.assertEqual(rejected.status_code,401)
+                    # Verify genuine historical bcrypt hashes through both HTTP
+                    # authenticators; never rehash an ambiguous legacy secret.
+                    legacy_hash = CryptContext(schemes=["bcrypt"]).hash(password)
+                    uid = UUID(registered.json()["user_id"])
+                    async with Database.sessionmaker()() as db:
+                        await db.execute(update(User).where(User.uid == uid).values(hashed_password=legacy_hash))
+                        await db.execute(update(Credential).where(Credential.account_uid == uid,Credential.kind=="password").values(secret_hash=legacy_hash))
+                        await db.commit()
+                    for path in ("/users/login","/identity/v2/login"):
+                        result = await client.post(path,json={"identifier":handle,"password":password},headers=headers)
+                        self.assertEqual(result.status_code,200,result.text)
+                    async with Database.sessionmaker()() as db:
+                        self.assertEqual(await db.scalar(select(User.hashed_password).where(User.uid==uid)),legacy_hash)
+                        self.assertEqual(await db.scalar(select(Credential.secret_hash).where(Credential.account_uid==uid,Credential.kind=="password")),legacy_hash)
             finally:
                 await Database.dispose()
         asyncio.run(case())
