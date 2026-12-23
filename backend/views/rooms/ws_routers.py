@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, WebSocket, status
 
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 from views.realtime.ws_auth import authenticate_websocket
 from views.rooms.ws_typing import handle_websocket_connection
 
@@ -26,7 +26,7 @@ def install(app: FastAPI):
         try:
             await handle_websocket_connection(websocket, room_uid, user)
         except Exception as exc:
-            logger.exception("Room WebSocket error for %s: %s", room_uid, exc)
+            safe_exception(logger, "Room WebSocket error for %s", room_uid)
             try:
                 await websocket.close(
                     code=status.WS_1011_INTERNAL_ERROR,

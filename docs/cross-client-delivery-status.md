@@ -15,7 +15,7 @@
 
 | Пользовательский сценарий | Web / сервер | Android | iOS | Что ещё блокирует приёмку |
 | --- | --- | --- | --- | --- |
-| Registration UX #169 | Web/backend PR [#186](https://github.com/cyrox007/PubChat/pull/186), на ревью | Слиты #89/#90/#91; R09 A→B→A ожидает | Слиты #25/#26/#27 | Новый API 429/503/neutral conflict, физические устройства, privacy migration |
+| Registration UX #169 | Web/backend [#186](https://github.com/cyrox007/PubChat/pull/186) слит; follow-up R11–R18 #188; native policy/cooldown PRs pending separate review | Слиты #89/#90/#91; R09 A→B→A ожидает | Слиты #25/#26/#27 | Новый API 429/503/neutral conflict, физические устройства, privacy migration |
 | Регистрация, вход, refresh/logout | Есть Identity v2 | Код | Код | Сценарии отказов/сессий на реальных устройствах |
 | Private Multi-Persona: создать, выбрать | Сервер/Web [#108](https://github.com/cyrox007/PubChat/pull/108) | Слито [#35](https://github.com/cyrox007/PubChat-Android/pull/35) | Слито [#3](https://github.com/cyrox007/PubChat-iOS/pull/3) | Публичная адресация, attribution, cross-Persona privacy и device QA **не готовы** |
 | Подписки, друзья, блокировки | API + Web | Код, friendship hub [#36](https://github.com/cyrox007/PubChat-Android/pull/36) | Код, friendship hub [#4](https://github.com/cyrox007/PubChat-iOS/pull/4) | 401/403/409, block/revocation, реальное взаимодействие устройств |
@@ -97,3 +97,15 @@ Admin/server: [PR #154](https://github.com/cyrox007/PubChat/pull/154), merge [`8
 - **CI verified:** точный head с подтверждёнными unit/integration/browser/build проверками; не объединять статус разных коммитов.
 - **Device verified:** реальный Android и/или iPhone с протоколом версий/сценариев, сеть/фон/permissions.
 - **Parity accepted:** Web/Android/iOS одинаково ведут себя для success и 401/403/409, privacy, revoke, retry; нет обхода серверных правил. Только после этого родительская parity-задача может быть закрыта.
+
+
+### R23–R24, текущий серверный PR #188
+
+Проверки безопасности транспортного логирования и исторических проекций выполняются внутри текущего [backend/Web PR #188](https://github.com/cyrox007/PubChat/pull/188). Они не изменяют публичный контракт Identity V2/legacy, registration_policy, refresh/session/tickets, 401/403/422/429/503 или ручной Retry-After. Legacy-only User по-прежнему поддерживается старым API; вход через оба API для мигрированного/нового согласованного Account проверяется отдельно. Рассогласование хешей отклоняется без новой сессии. Android [#102](https://github.com/cyrox007/PubChat-Android/pull/102) и iOS [#29](https://github.com/cyrox007/PubChat-iOS/pull/29) уже имеют самостоятельные программные проверки, но это не совместный физический Web/Android/iPhone rollout. Нативный код не меняется без подтверждённой необходимости. #169 и эксплуатационный [#189](https://github.com/cyrox007/PubChat/issues/189) остаются открытыми; #187 и Android R09 не входят в этот цикл.
+
+Первый R23/R24 CI `5b07484aa229ed59416c661a574e1d75bb7d7a89`: backend, frontend и browser PASS; единственный отказ — новый advisory Axios CVE-2026-139876. Обновление 1.21.0 требуется обязательным security gate, официальный registry SHA512 проверен, остальные версии не меняются. Точный итоговый CI см. в PR #188.
+
+
+## R25 — единый контракт
+
+Backend/Web #188, Android #102, iOS #29 остаются предметными PR без слияния. Retry-After: ASCII целые неотрицательные seconds или canonical IMF-fixdate GMT; прошедшая дата даёт 0; отсутствующий, malformed/overflow (> 2^31−1 ms) — 2s. Интервал преобразуется по system wall clock один раз для даты, далее только monotonic (performance.now/elapsedRealtime/systemUptime). Предел обусловлен переносимым интервалом интерфейса; server rate limit остаётся окончательным барьером. Cooldown в памяти переживает обычную recreation/mode switch, не вводится сложное восстановление после завершения процесса; пароли никогда не сериализуются. Политика advisory: поколение запроса / cancellation / authoritative 422 исключают stale policy; manual refresh, manual retry. Порядок будущего принятия Backend/Web → Android → iOS, только решение владельца; physical devices, R09, #187, #189 отдельно.

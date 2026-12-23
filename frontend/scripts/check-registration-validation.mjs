@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import {
     isValidRegistrationHandle,
     isValidOptionalRegistrationEmail,
-    parseHandleAvailability,
+    parseHandleAvailability, retryAfterMilliseconds, registrationPasswordLength,
+    registrationPasswordBytes, violatesRegistrationPolicy,
 } from '../src/utils/registrationValidation.js';
 
 // Regression: double-escaped \\s and \\. in an inline Vue regex rejected valid mail.
@@ -64,3 +65,28 @@ assert.doesNotMatch(auth, /email-availability/,
     'The Web authentication client no longer provides email preflight');
 
 console.log('Registration email, username, component initialization and API regression checks passed.');
+
+const now = Date.parse('Thu, 01 Jan 1970 00:00:00 GMT');
+for (const [raw,expected] of [
+    ['0',0],['5',5000],[' 0002 ',2000],['Thu, 01 Jan 1970 00:00:05 GMT',5000],
+    ['Wed, 31 Dec 1969 23:59:59 GMT',0], ['Fri, 30 Feb 2024 00:00:00 GMT',2000],
+    ['Fri, 01 Jan 1970 00:00:05 GMT',2000],['Thu, 01 Jan 1970 00:00:05 GMT junk',2000],
+    ['-1',2000],['+3',2000],['1.5',2000],['1e3',2000],['999999999999999999999',2000],
+    ['2147484',2000],['2147483',2147483000],[null,2000],['12junk',2000],
+]) assert.equal(retryAfterMilliseconds(raw,now),expected);
+for (const n of [71,72,73,127,128,129]) {
+    const value='a'.repeat(n);
+    assert.equal(registrationPasswordLength(value),n);
+    assert.equal(registrationPasswordBytes(value),n);
+    assert.equal(violatesRegistrationPolicy(value,{maxBytes:72}),n>72);
+}
+assert.equal(registrationPasswordLength('е\u0301'.repeat(64)),128);
+assert.equal(registrationPasswordLength('😀'.repeat(128)),128);
+assert.equal(registrationPasswordBytes('😀'.repeat(18)),72);
+assert.equal(violatesRegistrationPolicy('я'.repeat(36),{maxBytes:72}),false);
+assert.equal(violatesRegistrationPolicy('a'.repeat(8)+'\0',{maxBytes:72}),true);
+assert.equal(violatesRegistrationPolicy('a'.repeat(8)+'\0',null),false);
+assert.match(component,/password_policy_temporarily_unavailable'\)\s*\{\s*policyController\?\.abort\(\)/);
+const cooldown = readFileSync(new URL('../src/utils/authRetryCooldown.js', import.meta.url), 'utf8');
+assert.match(cooldown,/performance\.now\(\)/);
+assert.doesNotMatch(cooldown,/Date\.now\(\)/);

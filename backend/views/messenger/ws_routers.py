@@ -5,7 +5,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, status
 from components.message.encryption_policy import assert_plaintext_allowed
 from database import Database
 from socket_manager import private_manager
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 from views.messenger.ws_handlers import handle_messenger_connection
 from views.realtime.ws_auth import authenticate_websocket
 
@@ -72,7 +72,7 @@ def install(app: FastAPI):
             account_uid = UUID(str(user["user_uid"]))
             await handle_messenger_connection(EncryptionPolicyWebSocket(websocket, account_uid), user)
         except Exception as exc:
-            logger.exception("Messenger WebSocket error: %s", exc)
+            safe_exception(logger, "Messenger WebSocket error")
             try:
                 await websocket.close(
                     code=status.WS_1011_INTERNAL_ERROR,

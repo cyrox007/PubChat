@@ -69,13 +69,13 @@ async def refresh_tokens(request: Request, response: Response, db_session = None
         )
         logger.info("Запись о токене успешно обновлена в базе данных.")
     except ValueError as e:
-        logger.error(f"Ошибка при обновлении токена в базе данных: {e}")
+        logger.error("Ошибка при обновлении токена в базе данных: %s", type(e).__name__)
         
         # Проверяем, существует ли новый токен
         existing_record = await UserDevice.find_active_by_token(db_session, new_access_token)
         
         if existing_record:
-            logger.info(f"Новый токен {new_refresh_token} уже существует. Возвращаем существующий токен.")
+            logger.info("Новый токен уже существует. Возвращаем существующий токен.")
             # Формируем ответ с уже существующим токеном
             #response = JSONResponse(content={"access_token": new_access_token})
             response.set_cookie(
@@ -126,6 +126,6 @@ async def check_token(request: Request, response: Response, db_session=None):
 
     except Exception as e:
         # Логируем ошибку для отладки
-        print(f"Unexpected error in check_token: {str(e)}")
+        logger.error("Unexpected error in check_token: %s", type(e).__name__)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return {"status": "error", "message": "Internal server error"}, 500

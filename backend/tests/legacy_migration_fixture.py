@@ -10,10 +10,13 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 import psycopg2
+from passlib.context import CryptContext
 from psycopg2 import sql
 
 
 LEGACY_DB_NAME = os.getenv("PUBCHAT_LEGACY_DB_NAME", "chat_legacy_ci")
+LEGACY_TEST_PASSWORD = "historical-owner-r24-synthetic"
+SHA256_TEST_PASSWORD = "historical-member-r24-synthetic"
 OWNER_UID = UUID("11111111-1111-1111-1111-111111111111")
 MEMBER_UID = UUID("22222222-2222-2222-2222-222222222222")
 BANNED_UID = UUID("33333333-3333-3333-3333-333333333333")
@@ -45,6 +48,7 @@ def create_database() -> None:
 
 def seed_legacy() -> None:
     now = datetime(2025, 4, 25, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    passwords = CryptContext(schemes=["bcrypt_sha256","bcrypt"], deprecated="auto")
     with psycopg2.connect(**connection_kwargs(LEGACY_DB_NAME)) as connection:
         with connection.cursor() as cursor:
             users = [
@@ -56,7 +60,7 @@ def seed_legacy() -> None:
                     "+49 (170) 123-45-67",
                     "Alex",
                     "Owner",
-                    "legacy-password-hash-owner",
+                    passwords.hash(LEGACY_TEST_PASSWORD, scheme="bcrypt"),
                     "admin",
                     True,
                     True,
@@ -70,7 +74,7 @@ def seed_legacy() -> None:
                     "+49 170 7654321",
                     "Maria",
                     "Member",
-                    "legacy-password-hash-member",
+                    passwords.hash(SHA256_TEST_PASSWORD, scheme="bcrypt_sha256"),
                     "user",
                     True,
                     False,

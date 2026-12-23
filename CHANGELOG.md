@@ -1,5 +1,28 @@
 # PubChat — история версий
 
+## Unreleased — R25 межплатформенная стабилизация auth
+
+- Web: строгий Retry-After (целые seconds или IMF-fixdate GMT, неизвестное/переполненное значение — 2с), монотонный in-memory cooldown между auth routes; authoritative 422 отменяет устаревшее обновление policy. Повтор только вручную, пароль без обрезания.
+- Идемпотентная настройка application logger: одна console/file пара, без повторного root propagation; транспортный фильтр и R23 реальный capture сохранены. PostgreSQL mixed legacy/V2 conflict и unrelated IntegrityError проверяются независимо; текущая canonical unique архитектура без новой схемы.
+- Ограниченный повтор R14 с первичными и агрегированными выборками, отдельными 201/503, сравнительный HUP с актуальной main; production не изменяется. Android/iOS согласованные state/monotonic tests в существующих #102/#29.
+
+## Unreleased — R23–R24 проверка транспорта и исторических аккаунтов
+
+- Реальный изолированный Uvicorn HTTP/WS профиль логирования с DEBUG, двумя worker и HUP; проверка синтетических секретов в консоли и файлах, ошибок PostgreSQL/Redis и вложенных исключений. Реальные исторические хеши проверяются на Alembic upgrade и восстановленной копии; обе схемы writer, legacy-only и безопасный отказ рассогласованным проекциям. Исторический эксплуатационный аудит отдельно #189.
+- Обязательный аудит зависимостей обнаружил CVE-2026-139876 (High, GHSA-6746-99mh-37fc); Axios 1.20.0 → 1.21.0, официальная npm integrity проверена. Остальной lockfile и контракт API не менялись.
+
+## Unreleased — R20–R22 согласованность auth и безопасные журналы
+
+- Единый снимок разрешения Persona/Credential, проверка migrated legacy mapping/Account/User перед новой сессией, конкурентные HTTP/PostgreSQL регрессии. Проверки границ отмены admission без увеличения квот. Безопасные auth/DB/Redis/WS ошибки, исключение query и параметров из штатных журналов; эксплуатационная проверка исторических логов отдельно #189.
+
+## Unreleased — R15–R18 registration/identity
+
+- Recheck normalized identifier binding at auth commit after async password verification; stale or reassigned identifier never issues a session. Public service/version exposes temporary password policy. Web auth retains entered data and honors Retry-After manual cooldown; staged native updates follow server rollout. Multiworker rolling-restart resource rehearsal added.
+
+## Unreleased — Identity registration resource isolation
+
+- Redis registration/login budgets before IO-heavy work; bounded off-loop password hashing, shortened DB lifetimes and revalidation on login. Verifier-first rolling update/rollback gate with explicit new hash activation. Legacy privacy contracts preserved without enumeration preflight; remaining verification-first tracked in #187.
+
 ## Unreleased — регистрация #169
 
 - Web: живые подсказки имени, формата email и пароля; атомарная регистрация, Redis до PostgreSQL, bounded budget и защита case-insensitive handle. Публичные проверки email/phone ограничены форматом, регистрация возвращает нейтральный конфликт. Новые пароли bcrypt_sha256, прежние bcrypt продолжают проверяться. Физическая и native интеграционная QA ожидают; VERSION не меняется.

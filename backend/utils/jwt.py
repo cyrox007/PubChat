@@ -115,7 +115,7 @@ def validate_access_token(token: str) -> Optional[Dict[str, Any]]:
         logger.info("Истек срок действия access-токена")
         return None
     except jwt.InvalidTokenError as exc:
-        logger.warning("Невалидный access-токен: %s", exc)
+        logger.warning("Невалидный access-токен: %s", type(exc).__name__)
         return None
 
 
@@ -139,5 +139,5 @@ def validate_refresh_token(token: str) -> Optional[Dict[str, Any]]:
         logger.info("Истек срок действия refresh-токена")
         return None
     except jwt.InvalidTokenError as exc:
-        logger.warning("Невалидный refresh-токен: %s", exc)
+        logger.warning("Невалидный refresh-токен: %s", type(exc).__name__)
         return None

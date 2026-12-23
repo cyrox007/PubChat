@@ -108,7 +108,7 @@ class User(Database.Base):
         Только создает пользователя в БД. 
         Все валидации должны быть выполнены в хэндлере!
         """
-        logger.info(f"Создание пользователя: {username}")
+        logger.info("Создание пользователя")
         try:
             new_user = cls(
                 username=username,
@@ -128,16 +128,16 @@ class User(Database.Base):
             return new_user
 
         except IntegrityError as e:
-            logger.error(f"Ошибка целостности: {e}")
+            logger.error("Ошибка целостности: %s", type(e).__name__)
             await db_session.rollback()
             raise UserValidationError("Пользователь с такими данными уже существует") from e
         except Exception as e:
-            logger.error(f"Ошибка при создании пользователя: {e}")
+            logger.error("Ошибка при создании пользователя: %s", type(e).__name__)
             await db_session.rollback()
             raise
 
     @classmethod
-    async def get_user_by_credentials(cls, db_session: AsyncSession, identifier: str):
+    async def get_user_by_credentials(cls, db_session: AsyncSession, identifier: str, *, lock_uid=None):
         normalized = identifier.strip()
         
         # Подготовка условий для телефона
@@ -150,8 +150,8 @@ class User(Database.Base):
 
         # Формируем условия запроса
         conditions = [
-            cls.email.ilike(normalized),
-            cls.username.ilike(normalized)
+            func.lower(cls.email) == normalized.casefold(),
+            func.lower(cls.username) == normalized.casefold()
         ]
         
         # Добавляем условие для телефона, только если есть варианты
@@ -160,12 +160,14 @@ class User(Database.Base):
         
         # Единый запрос
         query = select(cls).where(or_(*conditions))
-        
-        result = await db_session.execute(query)
-        user = result.scalars().first()
+        if lock_uid is not None:
+            query = query.where(cls.uid == lock_uid).with_for_update()
+        result = await db_session.execute(query.limit(2))
+        users = result.scalars().all()
+        user = users[0] if len(users) == 1 else None
         
         if user:
-            logger.info(f"Пользователь найден: {normalized}")
+            logger.info("Пользователь найден")
         return user
 
     @classmethod
@@ -263,7 +265,7 @@ class User(Database.Base):
             return user
 
         except IntegrityError as e:
-            logger.exception(f"Ошибка целостности данных при обновлении last_online: {e}")
+            logger.error("Ошибка целостности данных при обновлении last_online: %s", type(e).__name__)
             await db_session.rollback()
             return None
 
