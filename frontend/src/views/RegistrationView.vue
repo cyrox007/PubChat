@@ -215,7 +215,7 @@ const handleError = ref('');
 const passwordError = ref('');
 const isSubmitting = ref(false);
 const registrationPolicy = ref(null);
-const { retrySeconds, startRetryCooldown } = useAuthRetryCooldown();
+const { retrySeconds, startRetryCooldown, isRetryBlocked } = useAuthRetryCooldown();
 let policyController = null;
 const passwordPolicyViolation = computed(() => violatesRegistrationPolicy(form.password, registrationPolicy.value));
 const passwordPolicyHint = computed(() => {
@@ -360,7 +360,7 @@ const register = async () => {
 	errorMessage.value = '';
 	passwordError.value = '';
 
-	if (isSubmitting.value || retrySeconds.value > 0 || passwordPolicyViolation.value) return;
+	if (isSubmitting.value || isRetryBlocked() || passwordPolicyViolation.value) return;
 	if (registrationPasswordLength(form.password) < 8 || registrationPasswordLength(form.password) > 128) {
 		passwordError.value = 'Пароль должен содержать от 8 до 128 символов.';
 		return;
@@ -398,6 +398,7 @@ const register = async () => {
 		} else if (error.response?.status === 409) {
 			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные и попробуйте снова.';
 		} else if (errorType === 'password_policy_temporarily_unavailable') {
+            policyController?.abort();
             registrationPolicy.value = { maxBytes: 72 };
 			errorMessage.value = 'Во время обновления сервера пароль ограничен 72 байтами UTF-8, включая кириллицу и emoji; нулевой символ недопустим. Сократите пароль или обновите требования сервера.';
 		} else if (error.response?.status === 429 || error.response?.status === 503) {

@@ -99,3 +99,51 @@ class AuthLogRedactionTests(unittest.TestCase):
             options=build_server_options()
         self.assertIn("safe_transport",options["log_config"]["handlers"]["access"]["filters"])
         self.assertEqual(options["log_config"]["loggers"]["uvicorn.asgi"]["level"],"WARNING")
+
+
+    def test_r25_repeated_logger_setup_owns_one_pair_and_no_root_duplicates(self):
+        import contextlib
+        import io
+        import logging
+        import tempfile
+        from pathlib import Path
+        from uuid import uuid4
+        from utils.logger import setup_logger, SafeTransportLogFilter
+
+        root = logging.getLogger()
+        previous = root.level
+        root_output, console_output = io.StringIO(), io.StringIO()
+        root_handler = logging.StreamHandler(root_output)
+        root.addHandler(root_handler)
+        root.setLevel(logging.DEBUG)
+        names = ["r25.synthetic." + uuid4().hex, "uvicorn.error.r25." + uuid4().hex]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                with contextlib.redirect_stderr(console_output):
+                    for name in names:
+                        path = Path(directory) / (name + ".log")
+                        logger = setup_logger(name, str(path))
+                        self.assertIs(logger, setup_logger(name, str(path)))
+                        self.assertEqual(len([h for h in logger.handlers if getattr(h, "_pubchat_owned", False)]), 2)
+                        logger.warning("R25_DIAGNOSTIC_ONCE")
+                        body = path.read_text()
+                        self.assertEqual(body.count("R25_DIAGNOSTIC_ONCE"), 1)
+                        if name.startswith("uvicorn."):
+                            self.assertTrue(all(any(isinstance(f, SafeTransportLogFilter) for f in h.filters)
+                                                for h in logger.handlers))
+                            logger.info('%s - "WebSocket %s" [accepted]', "127.0.0.1",
+                                        "/socket?ticket=R25_SYNTHETIC_SECRET")
+                            self.assertTrue("/socket" in path.read_text())
+                            self.assertTrue("R25_SYNTHETIC_SECRET" not in path.read_text())
+                self.assertEqual(console_output.getvalue().count("R25_DIAGNOSTIC_ONCE"), 2)
+                self.assertTrue("R25_SYNTHETIC_SECRET" not in console_output.getvalue())
+                self.assertTrue("R25_DIAGNOSTIC_ONCE" not in root_output.getvalue())
+                self.assertTrue("R25_SYNTHETIC_SECRET" not in root_output.getvalue())
+        finally:
+            for name in names:
+                logger = logging.getLogger(name)
+                for handler in list(logger.handlers):
+                    logger.removeHandler(handler)
+                    handler.close()
+            root.removeHandler(root_handler)
+            root.setLevel(previous)

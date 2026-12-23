@@ -228,6 +228,9 @@ test('login Retry-After retains credentials and never retries automatically', as
   await page.getByRole('button',{name:'Войти',exact:true}).click();
   await expect(page.getByRole('button',{name:/Повторить через/})).toBeDisabled();
   await expect(password).toHaveValue('manual-password');
+  await page.evaluate(() => { window.__r25OriginalNow=Date.now; Date.now=()=>window.__r25OriginalNow()+864000000; });
+  await expect(page.getByRole('button',{name:/Повторить через/})).toBeDisabled();
+  await page.evaluate(() => { Date.now=window.__r25OriginalNow; delete window.__r25OriginalNow; });
   await expect(page.getByLabel('Логин или email')).toHaveValue('user');
   await expect(page.getByRole('button',{name:'Войти',exact:true})).toBeEnabled({timeout:5000});
   expect(calls).toBe(1);
@@ -235,5 +238,43 @@ test('login Retry-After retains credentials and never retries automatically', as
   await expect(page.getByRole('alert')).toContainText('Проверьте логин и пароль');
   expect(calls).toBe(2);
 });
+
+
+test('late policy response cannot override authoritative 422', async ({page,context},testInfo) => {
+  await context.addInitScript(() => {
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Controlled test transport'));
+  });
+  let release, entered=false, finished=false, posts=0;
+  const wait = new Promise(resolve=>{ release=resolve; });
+  await context.route(url=>url.pathname.endsWith('/service/version'), async route=>{
+    entered=true;
+    await wait;
+    try { await route.fulfill({json:{registration_policy:{max_characters:128,max_utf8_bytes:null}}}); }
+    catch {} finally { finished=true; }
+  });
+  await context.route(url=>url.pathname.endsWith('/identity/v2/handle-availability'), route=>route.fulfill({json:{available:true}}));
+  await context.route(url=>url.pathname.endsWith('/identity/v2/register'), async route=>{
+    posts++;
+    expect(route.request().postDataJSON().password).toBe('😀'.repeat(19));
+    await route.fulfill({status:422,json:{detail:{error_type:'password_policy_temporarily_unavailable'}}});
+  });
+  try {
+    await page.goto('/registration');
+    await expect.poll(()=>entered).toBe(true);
+    await page.getByLabel('Как вас называть?').fill('R25');
+    await page.getByLabel('Уникальный адрес').fill('latepolicy'+testInfo.project.name.replace(/[^a-z]/g,'').slice(0,7));
+    await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
+    await page.getByRole('button',{name:'Продолжить'}).click();
+    await page.getByLabel('Пароль',{exact:true}).fill('😀'.repeat(19));
+    await page.getByLabel('Повторите пароль').fill('😀'.repeat(19));
+    await page.getByRole('button',{name:'Войти в PubChat'}).click();
+    await expect(page.getByRole('alert')).toContainText('72 байтами UTF-8');
+  } finally { release(); }
+  await expect.poll(()=>finished).toBe(true);
+  await expect(page.getByText(/Сейчас 76 байт/)).toBeVisible();
+  await expect(page.getByRole('button',{name:'Войти в PubChat'})).toBeDisabled();
+  expect(posts).toBe(1);
+});
+
 
 });

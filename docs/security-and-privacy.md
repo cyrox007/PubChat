@@ -150,3 +150,8 @@ CI-профиль `PUBCHAT_R23_TRANSPORT_INTEGRATION=1` запускает из�
 Этот тест не заменяет проверку логов systemd/journal, Nginx (например, `$request`/`$request_uri` против безопасного `$uri`), внешних сборщиков и самого PostgreSQL/Redis на production. Не изменять или удалять такие журналы, ключи или сессии без отдельного разрешения; все исторические риски и конфигурация внешних слоёв остаются в [#189](https://github.com/cyrox007/PubChat/issues/189).
 
 Результат первого изолированного прогона R23 на `5b07484aa229ed59416c661a574e1d75bb7d7a89`: [backend CI](https://github.com/cyrox007/PubChat/actions/runs/51273899529/job/158385018885) — PASS, production-подобный режим проверил 88 синтетических значений, DEBUG — 39; консоль + app.log, две исходные и две замещающие worker PID, HTTP/WS и реальные ошибки PostgreSQL/Redis. Проверяемые секреты не обнаружены. Это не результат просмотра production.
+
+
+### R25.7 — повторная настройка логгеров
+
+Первоначальная повторная инициализация `setup_logger` одного имени добавляла вторую console/file пару, а propagation давал дополнительную запись в root. Настройка пары идемпотентна, сохраняет формат/уровень/два направления, исключает повторный root propagation. Uvicorn transport handlers и SafeTransportLogFilter остаются в штатной конфигурации; при каждом обновлении Uvicorn, websocket/protocol ASGI/HTTP dependencies **обязательно повторить реальный R23 профиль** (DEBUG, multiworker/HUP, HTTP/WS реальный ticket, синтетические исключения, capture console/application files) до выпуска. Нельзя считать старые LogRecord shapes универсальными для новых версий библиотек. Root-independent capture теста R22 охватывает application loggers с собственной парой. #189 внешние/исторические журналы отдельно.

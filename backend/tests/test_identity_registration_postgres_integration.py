@@ -552,6 +552,11 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
             root=logging.getLogger()
             previous=root.level
             root.addHandler(handler)
+            owned_loggers = [logger for logger in root.manager.loggerDict.values()
+                             if isinstance(logger, logging.Logger) and not logger.propagate
+                             and any(getattr(h, '_pubchat_owned', False) for h in logger.handlers)]
+            for logger in owned_loggers:
+                logger.addHandler(handler)
             root.setLevel(logging.DEBUG)
             # Do not log request/response data or intentionally print secrets.
             secrets=["SYNTHETIC_R22_PASSWORD_"+uuid4().hex,"SYNTHETIC_R22_WRONG_PASSWORD_"+uuid4().hex]
@@ -589,6 +594,8 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                 self.assertTrue(Database.get_engine().sync_engine.hide_parameters)
                 print("R22_REAL_AUTH_HTTP_LOG_PASS",flush=True)
             finally:
+                for logger in owned_loggers:
+                    logger.removeHandler(handler)
                 root.removeHandler(handler)
                 root.setLevel(previous)
                 await Database.dispose()
@@ -776,6 +783,84 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                         for path in ("/users/login","/identity/v2/login"):
                             await login(client,path,handle,password,headers,uid,200)
                 print("R24_PROJECTION_MATRIX_PASS",flush=True)
+            finally:
+                await Database.dispose()
+        asyncio.run(case())
+
+
+    def test_r25_mixed_http_adapters_and_unrelated_integrity_error(self):
+        async def case():
+            from components.identity import service
+            import secrets
+            label="r25"+uuid4().hex[:12]
+            password="synthetic-r25-password"
+            phone="+79"+str(secrets.randbelow(10**9)).zfill(9)
+            handles=(label,label.upper())
+            try:
+                barrier=asyncio.Barrier(2)
+                execute=AsyncSession.execute
+                async def gated(db, statement, *args, **kwargs):
+                    result=await execute(db, statement, *args, **kwargs)
+                    sql=str(statement)
+                    if "UNION ALL" in sql and "personas.handle" in sql and "users.username" in sql:
+                        await asyncio.wait_for(barrier.wait(),10)
+                    return result
+
+                async def register(legacy, handle):
+                    peer="198.51.100.205" if legacy else "198.51.100.206"
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,34567)),
+                                                 base_url="http://test") as client:
+                        headers={"X-CSRF-Token":(await client.get("/csrf/get")).json()["csrf_token"]}
+                        body={"username" if legacy else "handle":handle,"password":password}
+                        if legacy:
+                            body.update(email=label+"@example.com",phone=phone)
+                        reply=await client.post("/users/registration" if legacy else "/identity/v2/register",json=body,headers=headers)
+                        return reply.status_code
+                with patch.object(AsyncSession,"execute",new=gated):
+                    codes=await asyncio.gather(register(False,handles[0]),register(True,handles[1]))
+                self.assertEqual(sorted(codes),[201,409])
+                async with Database.sessionmaker()() as db:
+                    users=(await db.execute(select(User.uid).where(func.lower(User.username)==label))).scalars().all()
+                    personas=(await db.execute(select(Persona.account_uid).where(func.lower(Persona.handle)==label))).scalars().all()
+                    self.assertEqual(users,personas)
+                    self.assertEqual(len(users),1)
+                    self.assertEqual(await db.scalar(select(func.count(Account.uid)).where(Account.uid.in_(users))),1)
+                    self.assertEqual(await db.scalar(select(func.count(Credential.uid)).where(Credential.account_uid.in_(users),Credential.kind=="password")),1)
+                    legacy_only="r25old"+uuid4().hex[:12]
+                    db.add(User(username=legacy_only,hashed_password="synthetic-unused-hash"))
+                    await db.commit()
+                # A genuine historical legacy-only row is not a supported
+                # concurrent writer; the preflight nevertheless blocks its
+                # case variant consistently for both HTTP adapters.
+                for path,key in (("/identity/v2/register","handle"),("/users/registration","username")):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=("198.51.100.207",34567)),
+                                                 base_url="http://test") as client:
+                        headers={"X-CSRF-Token":(await client.get("/csrf/get")).json()["csrf_token"]}
+                        payload={key:legacy_only.upper(),"password":password}
+                        if key=="username":
+                            payload.update(email=legacy_only+"@example.com",phone="+79"+str(secrets.randbelow(10**9)).zfill(9))
+                        self.assertEqual((await client.post(path,json=payload,headers=headers)).status_code,409)
+                async with Database.sessionmaker()() as db:
+                    self.assertEqual(await db.scalar(select(func.count(User.uid)).where(func.lower(User.username)==legacy_only)),1)
+                    self.assertEqual(await db.scalar(select(func.count(Persona.uid)).where(func.lower(Persona.handle)==legacy_only)),0)
+
+                # Cause a real unrelated uniqueness violation inside the
+                # issuing transaction, not a conflict of requested identifiers.
+                requested="r25other"+uuid4().hex[:12]
+                request=Request({"type":"http","method":"POST","path":"/identity/v2/register",
+                    "headers":[],"client":("192.0.2.42",34567),"server":("local",80),"scheme":"http"})
+                async def unrelated(db, account, request):
+                    db.add(User(username=legacy_only))
+                    await db.flush()
+                    raise AssertionError("expected actual PG constraint")
+                async with Database.sessionmaker()() as db:
+                    with patch.object(service,"_issue_session",side_effect=unrelated):
+                        with self.assertRaises(IntegrityError):
+                            await service.register_account(db,RegisterRequest(handle=requested,password=password),request)
+                async with Database.sessionmaker()() as db:
+                    self.assertEqual(await db.scalar(select(func.count(User.uid)).where(User.username==requested)),0)
+                    self.assertEqual(await db.scalar(select(func.count(Persona.uid)).where(Persona.handle==requested)),0)
+                print("R25_6_HTTP_PG_MIXED_ADAPTERS_AND_UNRELATED_INTEGRITY_PASS",flush=True)
             finally:
                 await Database.dispose()
         asyncio.run(case())

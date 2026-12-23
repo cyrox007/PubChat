@@ -95,6 +95,7 @@ class ProductionReloadIntegrationTest(unittest.TestCase):
 
             # Routine deploy path: the Uvicorn supervisor stays alive and rolls
             # workers one by one on SIGHUP.
+            hup_started = time.monotonic()
             os.kill(process.pid, signal.SIGHUP)
 
             failures = []
@@ -106,11 +107,18 @@ class ProductionReloadIntegrationTest(unittest.TestCase):
                 ok, elapsed, error = _http_probe(health_url)
                 latencies.append(elapsed)
                 if not ok:
-                    failures.append((elapsed, error))
+                    failures.append((elapsed, error, round(time.monotonic()-hup_started, 3)))
                 time.sleep(0.05)
 
             self.assertIsNone(process.poll(), "Uvicorn supervisor exited after SIGHUP")
             self.assertGreater(checks, 10)
+            if failures:
+                log_file.flush()
+                log_file.seek(0)
+                phases = [line.strip() for line in log_file.read().splitlines() if any(marker in line for marker in (
+                    'Started server process', 'Stopping', 'Shutting down', 'Application shutdown',
+                    'Waiting for application startup', 'Application startup complete', 'Parent process'))]
+                print('R25_HUP_FAILURE_PHASES '+json.dumps({'failures':failures,'worker_phases':phases},ensure_ascii=False),flush=True)
             self.assertEqual(
                 failures,
                 [],

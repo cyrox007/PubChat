@@ -78,10 +78,10 @@ const password = ref('');
 const showPassword = ref(false);
 const errorMessage = ref('');
 const isSubmitting = ref(false);
-const { retrySeconds, startRetryCooldown } = useAuthRetryCooldown();
+const { retrySeconds, startRetryCooldown, isRetryBlocked } = useAuthRetryCooldown();
 
 const handleLogin = async () => {
-    if (isSubmitting.value || retrySeconds.value > 0) return;
+    if (isSubmitting.value || isRetryBlocked()) return;
 	errorMessage.value = '';
 	isSubmitting.value = true;
 	try {

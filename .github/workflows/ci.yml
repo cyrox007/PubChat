@@ -131,6 +131,28 @@ jobs:
           trap 'git -C "$root" worktree remove --force "$old"' EXIT
           cp "$root/backend/tests/test_identity_registration_postgres_integration.py" "$old/backend/tests/"
           (cd "$old/backend"; python -m unittest tests.test_identity_registration_postgres_integration.RegistrationPostgresIntegrationTests.test_r20_cross_namespace_and_canonical_legacy_binding)
+      - name: Compare HUP listener on current main baseline (R25.1)
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
+        env:
+          PUBCHAT_PRODUCTION_RELOAD_INTEGRATION: "1"
+        run: |
+          root="$(git rev-parse --show-toplevel)"
+          old="$RUNNER_TEMP/r25-hup-main"
+          git fetch --depth=1 origin d24163776ce05fef2536c05557e88a7e366ab89e
+          git worktree add --detach "$old" d24163776ce05fef2536c05557e88a7e366ab89e
+          trap 'git -C "$root" worktree remove --force "$old"' EXIT
+          cp "$root/backend/tests/test_production_reload_integration.py" "$old/backend/tests/"
+          # A baseline failure is evidence, not a candidate pass or hidden retry.
+          for trial in 1 2; do
+            result=0
+            (cd "$old/backend"; python -m unittest tests.test_production_reload_integration.ProductionReloadIntegrationTest.test_listener_survives_worker_reload_and_supervisor_restart) || result=$?
+            echo "R25_HUP_BASELINE trial=$trial status=$result"
+          done
+      - name: Verify candidate HUP listener independently (R25.1)
+        if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
+        env:
+          PUBCHAT_PRODUCTION_RELOAD_INTEGRATION: "1"
+        run: python -m unittest tests.test_production_reload_integration.ProductionReloadIntegrationTest.test_listener_survives_worker_reload_and_supervisor_restart
       - name: Compare registration resource profile on the same runner
         if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
         env:

@@ -35,12 +35,20 @@ export const registrationPasswordBytes = value => new TextEncoder().encode(value
 export const violatesRegistrationPolicy = (value, policy) => policy?.maxBytes === 72 &&
     (registrationPasswordBytes(value) > 72 || value.includes('\x00'));
 
+
+const MAX_RETRY_MILLIS = 2_147_483_647;
+const IMF_FIXDATE = /^[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$/;
 export const retryAfterMilliseconds = (header, now = Date.now()) => {
     const raw = typeof header === 'string' || typeof header === 'number' ? String(header).trim() : '';
-    if (/^\d+$/.test(raw)) {
+    if (/^[0-9]+$/.test(raw)) {
         const seconds = Number(raw);
-        if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+        return Number.isSafeInteger(seconds) && seconds <= Math.floor(MAX_RETRY_MILLIS / 1000)
+            ? seconds * 1000 : 2000;
     }
+    if (!IMF_FIXDATE.test(raw)) return 2000;
     const until = Date.parse(raw);
-    return Number.isFinite(until) ? Math.max(0, until - now) : 2000;
+    // Round-trip rejects rollover dates, incorrect weekday and trailing garbage.
+    if (!Number.isFinite(until) || new Date(until).toUTCString() !== raw) return 2000;
+    const remaining = Math.max(0, until - now);
+    return Number.isFinite(remaining) && remaining <= MAX_RETRY_MILLIS ? remaining : 2000;
 };

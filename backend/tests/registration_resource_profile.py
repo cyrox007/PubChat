@@ -98,9 +98,10 @@ async def main():
                 ready=json.loads(await asyncio.wait_for(ws.recv(),10))
                 if ready.get("type")=="realtime_ready": break
 
-        for n in (1,5,10,25,50):
+        aggregates={}
+        for n, trial in ((n, trial) for n in (1,5,10,25,50) for trial in range(5 if n in (25,50) else 3)):
             stop=asyncio.Event()
-            latency={"ready":[],"http":[],"auth":[],"space_ws":[],"messenger_ws":[],"event_loop":[],"registration":[],"space_message":[],"messenger_read":[]}
+            latency={"ready":[],"http":[],"auth":[],"space_ws":[],"messenger_ws":[],"event_loop":[],"registration":[],"registration_success":[],"registration_503":[],"space_message":[],"messenger_read":[]}
             errors={}
             pool_peak=active_peak=waiting_peak=0
             status_counts={}
@@ -160,8 +161,11 @@ async def main():
                 cli,head=await api_for(peer)
                 try:
                     started=time.perf_counter()
-                    response=await cli.post("/identity/v2/register",json={"handle":f"load{suffix}{n}_{i}","password":password},headers=head)
-                    latency["registration"].append(time.perf_counter()-started)
+                    response=await cli.post("/identity/v2/register",json={"handle":f"load{suffix}{n}_{trial}_{i}","password":password},headers=head)
+                    elapsed=time.perf_counter()-started
+                    latency["registration"].append(elapsed)
+                    if response.status_code==201: latency["registration_success"].append(elapsed)
+                    elif response.status_code==503: latency["registration_503"].append(elapsed)
                     status_counts[str(response.status_code)]=status_counts.get(str(response.status_code),0)+1
                 finally: await cli.aclose()
             probes=[asyncio.create_task(monitor()),asyncio.create_task(http_probe("ready","/health/ready")),asyncio.create_task(http_probe("http","/service/version")),asyncio.create_task(ws_probe("space_ws",sockets[0])),asyncio.create_task(ws_probe("messenger_ws",sockets[1]))]
@@ -178,13 +182,24 @@ async def main():
             finally:
                 stop.set()
                 await asyncio.gather(*probes)
-            report={"mode":os.environ.get("PROFILE_MODE"),"n":n,"status":status_counts,"errors":errors,"latency":{k:stats(v) for k,v in latency.items()},"pool_peak":max([pool_peak,*hash_pool]),"pool_at_hash_peak":max(hash_pool,default=0),"hash":stats(hash_samples),"active_peak":active_peak if hasattr(passwords,"password_workload") else int(bool(hash_samples)),"waiting_peak":waiting_peak if hasattr(passwords,"password_workload") else None}
+            report={"mode":os.environ.get("PROFILE_MODE"),"n":n,"trial":trial,"status":status_counts,"errors":errors,"latency":{k:stats(v) for k,v in latency.items()},"pool_peak":max([pool_peak,*hash_pool]),"pool_at_hash_peak":max(hash_pool,default=0),"hash":stats(hash_samples),"active_peak":active_peak if hasattr(passwords,"password_workload") else int(bool(hash_samples)),"waiting_peak":waiting_peak if hasattr(passwords,"password_workload") else None}
             print("REGISTRATION_PROFILE "+json.dumps(report),flush=True)
             assert all(code in {"201","503"} for code in status_counts),report
             if os.environ.get("PROFILE_MODE")=="after":
                 assert not errors,report
                 assert active_peak<=2 and waiting_peak<=8,report
                 assert len(latency["event_loop"])>0,report
+            entry=aggregates.setdefault(n,{"latency":{key:[] for key in latency},"status":{},"errors":{},
+                "trials":0,"pool_peak":0,"active_peak":0,"waiting_peak":0})
+            entry["trials"]+=1
+            for key,values in latency.items(): entry["latency"][key].extend(values)
+            for key,value in status_counts.items(): entry["status"][key]=entry["status"].get(key,0)+value
+            for key,value in errors.items(): entry["errors"][key]=entry["errors"].get(key,0)+value
+            for key in ("pool_peak","active_peak","waiting_peak"):
+                entry[key]=max(entry[key],report[key] or 0)
+        for n,entry in aggregates.items():
+            entry["latency"]={key:stats(values) for key,values in entry["latency"].items()}
+            print("R25_REGISTRATION_AGGREGATE "+json.dumps({"mode":os.environ.get("PROFILE_MODE"),"n":n,**entry}),flush=True)
         # Paired private-identifier timing on the same runner. The existing
         # address is genuine synthetic registered data; no real delivery.
         email=f"existing-{suffix}@example.com"
