@@ -101,6 +101,10 @@ jobs:
           python -m unittest tests.test_postgres_integration
           python -m unittest tests.test_space_reply_postgres_integration
           python -m unittest tests.test_message_frontid_postgres_integration
+      - name: Verify real Uvicorn HTTP and WebSocket transport redaction (R23)
+        env:
+          PUBCHAT_R23_TRANSPORT_INTEGRATION: "1"
+        run: python -m unittest tests.test_r23_transport_logging_integration
       - name: Reproduce R15 on the previously reviewed HTTP implementation
         if: github.event_name == 'pull_request' && github.head_ref == 'fix/registration-resource-isolation'
         env:

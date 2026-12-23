@@ -593,3 +593,189 @@ class RegistrationPostgresIntegrationTests(unittest.TestCase):
                 root.setLevel(previous)
                 await Database.dispose()
         asyncio.run(case())
+
+
+    def test_r24_projection_invariants_legacy_only_and_supported_writers(self):
+        async def case():
+            from components.identity.model import PrivacySettings, AccountRole
+            from utils import password as password_module
+            from datetime import datetime
+            ctx = CryptContext(schemes=["bcrypt_sha256", "bcrypt"], deprecated="auto")
+            password = "r24-valid-" + uuid4().hex[:12]
+            replacement = "r24-other-" + uuid4().hex[:12]
+            suffix = uuid4().hex[:8]
+            legacy_uid = uuid4()
+            old_handle = "r24legacy" + suffix
+            old_hash = ctx.hash(password, scheme="bcrypt")
+
+            async def session_counts(uid):
+                async with Database.sessionmaker()() as db:
+                    return (
+                        await db.scalar(select(func.count(UserDevice.id)).where(UserDevice.user_uid == uid)),
+                        await db.scalar(select(func.count(IdentitySession.uid)).where(IdentitySession.account_uid == uid)),
+                    )
+
+            async def login(client, path, handle, secret, headers, uid, expected):
+                # Prevent a previous successful cookie from obscuring a new
+                # rejected session; verify both projections in a separate txn.
+                client.cookies.delete("refresh_token")
+                before = await session_counts(uid)
+                reply = await client.post(path, json={"identifier":handle,"password":secret}, headers=headers)
+                self.assertEqual(reply.status_code, expected, "R24 login status")
+                after = await session_counts(uid)
+                if expected == 200:
+                    self.assertTrue(reply.json().get("access_token"))
+                    self.assertTrue(reply.cookies.get("refresh_token"))
+                    self.assertEqual(reply.json()["user"]["uid"], str(uid))
+                    self.assertEqual(after, (before[0]+1,before[1]+int(path.startswith("/identity/"))))
+                else:
+                    self.assertNotIn("access_token", reply.json())
+                    self.assertNotIn("refresh_token", reply.headers.get("set-cookie",""))
+                    self.assertEqual(after,before)
+
+            async def backfill_copy():
+                # Emulate only the password/identity subset of offline backfill.
+                # This is not a new supported live migration entry point.
+                async with Database.sessionmaker()() as db:
+                    db.add(Account(uid=legacy_uid,legacy_user_uid=legacy_uid,status="active"))
+                    await db.flush()
+                    db.add(Persona(uid=legacy_uid,account_uid=legacy_uid,handle=old_handle,
+                                   display_name=old_handle,is_primary=True))
+                    db.add(Credential(account_uid=legacy_uid,kind="password",secret_hash=old_hash,is_primary=True))
+                    db.add(AccountRole(account_uid=legacy_uid,role_id=1))
+                    await db.flush()
+                    db.add(PrivacySettings(persona_uid=legacy_uid))
+                    await db.commit()
+
+            try:
+                # A legacy-only User may still exist in the current schema.
+                async with Database.sessionmaker()() as db:
+                    db.add(User(uid=legacy_uid,username=old_handle,hashed_password=old_hash))
+                    await db.commit()
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=("198.51.100.180",34567)),
+                                             base_url="http://test") as client:
+                    headers={"X-CSRF-Token":(await client.get("/csrf/get")).json()["csrf_token"]}
+                    await login(client,"/users/login",old_handle,password,headers,legacy_uid,200)
+                    await login(client,"/identity/v2/login",old_handle,password,headers,legacy_uid,401)
+                    # A backfill that commits while legacy login is computing
+                    # bcrypt invalidates the previously captured legacy-only
+                    # state; independent PostgreSQL transaction, real worker.
+                    loop=asyncio.get_running_loop()
+                    entered, release=asyncio.Event(), threading.Event()
+                    real_verify=password_module.verify_password
+                    def delayed_verify(*args):
+                        loop.call_soon_threadsafe(entered.set)
+                        if not release.wait(5):
+                            raise RuntimeError("R24 migration barrier timeout")
+                        return real_verify(*args)
+                    client.cookies.delete("refresh_token")
+                    before=await session_counts(legacy_uid)
+                    with patch("utils.password.verify_password",side_effect=delayed_verify):
+                        pending=asyncio.create_task(client.post("/users/login",
+                            json={"identifier":old_handle,"password":password},headers=headers))
+                        try:
+                            await asyncio.wait_for(entered.wait(),2)
+                            self.assertEqual(Database.get_engine().pool.checkedout(),0)
+                            await backfill_copy()
+                        finally:
+                            release.set()
+                            reply=await pending
+                    self.assertEqual(reply.status_code,403)
+                    self.assertNotIn("access_token",reply.json())
+                    self.assertNotIn("refresh_token",reply.headers.get("set-cookie",""))
+                    self.assertEqual(await session_counts(legacy_uid),before)
+                    for path in ("/users/login","/identity/v2/login"):
+                        await login(client,path,old_handle,password,headers,legacy_uid,200)
+                    print("R24_LEGACY_ONLY_AND_CONCURRENT_BACKFILL_PASS",flush=True)
+
+                # Application-supported states are produced by actual HTTP
+                # registrations, not constructed by issuing unrelated hashes.
+                # Verify both write schemes across both registration adapters
+                # and both login adapters, then deliberately damage projections.
+                for index,(legacy,scheme) in enumerate(
+                        (legacy,scheme) for legacy in (False,True) for scheme in ("bcrypt","bcrypt_sha256")):
+                    peer=f"198.51.100.{181+index}"
+                    handle=f"r24{suffix}{index}"
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app,client=(peer,34567)),
+                                                 base_url="http://test") as client:
+                        headers={"X-CSRF-Token":(await client.get("/csrf/get")).json()["csrf_token"]}
+                        payload={"username" if legacy else "handle":handle,"password":password}
+                        if legacy:
+                            payload.update(email=handle+"@example.com",
+                                           phone="+79"+str((int(suffix,16)+index)%10**9).zfill(9))
+                        with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME",scheme):
+                            registered=await client.post("/users/registration" if legacy else "/identity/v2/register",
+                                                         json=payload,headers=headers)
+                        self.assertEqual(registered.status_code,201)
+                        uid=UUID(registered.json()["user_id"] if legacy else registered.json()["account"]["uid"])
+                        async with Database.sessionmaker()() as db:
+                            user_hash=await db.scalar(select(User.hashed_password).where(User.uid==uid))
+                            credential_hash=await db.scalar(select(Credential.secret_hash).where(
+                                Credential.account_uid==uid,Credential.kind=="password"))
+                            self.assertTrue(user_hash == credential_hash, "registered projections must contain identical hash")
+                            self.assertEqual(ctx.identify(user_hash),scheme)
+                            self.assertTrue(ctx.verify(password,user_hash))
+                        # Supported rollback changes the writer, never verifier.
+                        with patch.object(config,"PASSWORD_HASH_WRITE_SCHEME","bcrypt"):
+                            for path in ("/users/login","/identity/v2/login"):
+                                await login(client,path,handle,password,headers,uid,200)
+                        async with Database.sessionmaker()() as db:
+                            self.assertTrue(user_hash == await db.scalar(select(User.hashed_password).where(User.uid==uid)))
+                            self.assertTrue(user_hash == await db.scalar(select(Credential.secret_hash).where(
+                                Credential.account_uid==uid,Credential.kind=="password")))
+                        print(f"R24_WRITER_PASS adapter={'legacy' if legacy else 'v2'} scheme={scheme} rollback=dual-verifier",flush=True)
+
+                        if index != 0:
+                            continue
+                        # Independently salted identical password is a valid
+                        # cryptographic hash, but not a reachable dual-writer
+                        # projection. Explicitly classify it as corrupt data.
+                        same=ctx.hash(password,scheme="bcrypt")
+                        different=ctx.hash(replacement,scheme="bcrypt_sha256")
+                        self.assertTrue(same!=user_hash and ctx.verify(password,same))
+                        for label,value in (("different_salt_same_password",same),("different_password",different)):
+                            async with Database.sessionmaker()() as db:
+                                await db.execute(update(User).where(User.uid==uid).values(hashed_password=value))
+                                await db.commit()
+                            for path in ("/users/login","/identity/v2/login"):
+                                await login(client,path,handle,password,headers,uid,403 if path=="/users/login" else 401)
+                                if label=="different_password":
+                                    await login(client,path,handle,replacement,headers,uid,403 if path=="/users/login" else 401)
+                            print(f"R24_CORRUPT_PROJECTION_REJECTED state={label}",flush=True)
+                        async with Database.sessionmaker()() as db:
+                            await db.execute(update(User).where(User.uid==uid).values(hashed_password=user_hash))
+                            # Missing mapped User cannot be created through the
+                            # supported data model (actual PG FK).
+                            with self.assertRaises(IntegrityError) as error:
+                                async with db.begin_nested():
+                                    await db.execute(delete(User).where(User.uid==uid))
+                            self.assertEqual(error.exception.orig.sqlstate,"23503")
+                            await db.commit()
+                        for kind in ("missing_password_credential","deleted_user","locked_account"):
+                            async with Database.sessionmaker()() as db:
+                                if kind=="missing_password_credential":
+                                    await db.execute(delete(Credential).where(Credential.account_uid==uid,Credential.kind=="password"))
+                                elif kind=="deleted_user":
+                                    await db.execute(update(User).where(User.uid==uid).values(deleted_at=datetime.utcnow()))
+                                else:
+                                    await db.execute(update(Account).where(Account.uid==uid).values(status="locked"))
+                                await db.commit()
+                            for path in ("/users/login","/identity/v2/login"):
+                                expected=403 if path=="/users/login" or kind!="missing_password_credential" else 401
+                                await login(client,path,handle,password,headers,uid,expected)
+                            # Restore only this deliberately synthetic fixture.
+                            async with Database.sessionmaker()() as db:
+                                if kind=="missing_password_credential":
+                                    db.add(Credential(account_uid=uid,kind="password",secret_hash=user_hash,is_primary=True))
+                                elif kind=="deleted_user":
+                                    await db.execute(update(User).where(User.uid==uid).values(deleted_at=None))
+                                else:
+                                    await db.execute(update(Account).where(Account.uid==uid).values(status="active"))
+                                await db.commit()
+                            print(f"R24_CORRUPT_PROJECTION_REJECTED state={kind}",flush=True)
+                        for path in ("/users/login","/identity/v2/login"):
+                            await login(client,path,handle,password,headers,uid,200)
+                print("R24_PROJECTION_MATRIX_PASS",flush=True)
+            finally:
+                await Database.dispose()
+        asyncio.run(case())

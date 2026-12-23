@@ -84,3 +84,8 @@ Before updating, inspect historical case collisions (`SELECT lower(handle), coun
 
 
 R18 capacity: with repository default 2 Uvicorn workers the auth executor bound is 4 active computations total / 16 waiting; for W workers 2W/8W. A conservative one-worker overlap is 2(W+1)/8(W+1). Graceful shutdown default 30s/min 5s. No production config inspected: before rollout verify actual worker count/CPU quota, observe rejected signup vs reserved login, worker retirement and readiness, keep rollback dual verifier. Do not increase workers or admission queue to mask saturation.
+
+
+### R23 — контроль журналов при выпуске
+
+Штатный отслеживаемый systemd unit использует `backend/run_server.py`, наследуемый FD=3, два worker по умолчанию и HUP. `build_server_options()` устанавливает фильтр HTTP access/WS handshakes в handlers Uvicorn и ограничения уровней протокольных логгеров; SQLAlchemy отдельно исключает параметры/row DEBUG. CI реальными процессами проверяет как production-подобный inherited socket с rolling restart, так и DEBUG reload; это не наблюдение установленного reverse proxy или журналов рабочего сервера. При подготовке выпуска отдельный [#189](https://github.com/cyrox007/PubChat/issues/189) должен проверить формат access/error logs Nginx/systemd, PostgreSQL/Redis, резервные копии, forwarders и срок/ACL хранения. Не использовать вывод реальных cookies, headers или токенов в диагностике. Откат только к dual-verifier, не менять hash и не сбрасывать пароль автоматически.

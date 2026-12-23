@@ -97,3 +97,8 @@ Admin/server: [PR #154](https://github.com/cyrox007/PubChat/pull/154), merge [`8
 - **CI verified:** точный head с подтверждёнными unit/integration/browser/build проверками; не объединять статус разных коммитов.
 - **Device verified:** реальный Android и/или iPhone с протоколом версий/сценариев, сеть/фон/permissions.
 - **Parity accepted:** Web/Android/iOS одинаково ведут себя для success и 401/403/409, privacy, revoke, retry; нет обхода серверных правил. Только после этого родительская parity-задача может быть закрыта.
+
+
+### R23–R24, текущий серверный PR #188
+
+Проверки безопасности транспортного логирования и исторических проекций выполняются внутри текущего [backend/Web PR #188](https://github.com/cyrox007/PubChat/pull/188). Они не изменяют публичный контракт Identity V2/legacy, registration_policy, refresh/session/tickets, 401/403/422/429/503 или ручной Retry-After. Legacy-only User по-прежнему поддерживается старым API; вход через оба API для мигрированного/нового согласованного Account проверяется отдельно. Рассогласование хешей отклоняется без новой сессии. Android [#102](https://github.com/cyrox007/PubChat-Android/pull/102) и iOS [#29](https://github.com/cyrox007/PubChat-iOS/pull/29) уже имеют самостоятельные программные проверки, но это не совместный физический Web/Android/iPhone rollout. Нативный код не меняется без подтверждённой необходимости. #169 и эксплуатационный [#189](https://github.com/cyrox007/PubChat/issues/189) остаются открытыми; #187 и Android R09 не входят в этот цикл.
