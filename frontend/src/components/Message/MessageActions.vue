@@ -3,15 +3,18 @@
     <div v-if="reactions.length" class="reaction-summary">
       <button v-for="reaction in reactions" :key="reaction.emoji" type="button" :class="{ selected: reaction.selected }" @click="toggleReaction(reaction.emoji)"><span>{{ reaction.emoji }}</span><small>{{ reaction.count }}</small></button>
     </div>
-    <button class="message-actions__toggle" type="button" aria-label="Действия с сообщением" :aria-expanded="open" @click.stop="open = !open"><i class="fas fa-ellipsis"></i></button>
+    <button ref="menuToggle" class="message-actions__toggle" type="button" aria-label="Действия с сообщением" :aria-expanded="open" @click.stop="open = !open"><i class="fas fa-ellipsis"></i></button>
     <div v-if="open" class="message-actions__menu" @click.stop>
       <div class="quick-reactions" aria-label="Реакции"><button v-for="emoji in quickReactions" :key="emoji" type="button" @click="toggleReaction(emoji)">{{ emoji }}</button></div>
       <button type="button" @click="beginReply"><i class="fas fa-reply"></i><span>Ответить</span></button>
       <button type="button" @click="copyText"><i class="far fa-copy"></i><span>Копировать</span></button>
       <button type="button" @click="openForward"><i class="fas fa-share"></i><span>Переслать</span></button>
+      <button v-if="canReport && !reportOutcome" type="button" @click="beginReport"><i class="far fa-flag"></i><span>Пожаловаться</span></button>
       <button v-if="isOwn" type="button" @click="beginEdit"><i class="far fa-pen-to-square"></i><span>Редактировать</span></button>
       <button v-if="isOwn" class="danger" type="button" @click="removeMessage"><i class="far fa-trash-can"></i><span>Удалить</span></button>
     </div>
+    <span v-if="reportOutcome" class="report-outcome" role="status">{{ reportOutcome }}</span>
+    <MessageReportDialog v-if="reporting && canReport" :key="reportKey" :source-type="reportSource" :source-uid="message.uid" :encrypted="encryptedReport" @dismiss="endReport" @submitted="reportSubmitted" />
     <Teleport to="body">
       <div v-if="replying" class="message-dialog-backdrop" @click.self="replying = false">
         <form class="message-dialog" @submit.prevent="sendReply">
@@ -33,16 +36,26 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import $api from '@/API';
 import MessageActionsService from '@/API/MessageActionsService';
 import MessengerService from '@/API/MessengerService';
+import MessageReportDialog from './MessageReportDialog.vue';
 
 const props = defineProps({ surface:{type:String,required:true}, message:{type:Object,required:true}, isOwn:{type:Boolean,default:false} });
 const quickReactions=['👍','❤️','😂','😮','😢','🔥'];
 const open=ref(false),replying=ref(false),editing=ref(false),forwarding=ref(false),busy=ref(false),error=ref(''),replyText=ref(''),editText=ref(''),targets=ref([]),targetsLoading=ref(false),targetSearch=ref('');
 const reactions=ref(Array.isArray(props.message.media_metadata?.reactions)?props.message.media_metadata.reactions:[]);
 const isDeleted=computed(()=>props.message.content_type==='deleted');
+const reporting=ref(false), reportOutcome=ref(''), menuToggle=ref(null);
+const reportSource=computed(()=>({room:'space_message',messenger:'messenger_message'})[props.surface]);
+const canReport=computed(()=>Boolean(reportSource.value && typeof props.message.uid==='string' && props.message.uid && !props.isOwn && !isDeleted.value));
+const reportKey=computed(()=>JSON.stringify([reportSource.value,props.message.uid,canReport.value]));
+const encryptedReport=computed(()=>props.surface==='messenger' && Boolean(props.message.encrypted || props.message.e2ee_locked || props.message.content_type==='e2ee'));
+const beginReport=()=>{if(canReport.value){open.value=false;reporting.value=true;}};
+const endReport=async()=>{reporting.value=false;await nextTick();menuToggle.value?.focus();};
+const reportSubmitted=(outcome)=>{reportOutcome.value=outcome;endReport();};
+watch(reportKey,()=>{reporting.value=false;reportOutcome.value='';},{flush:'sync'});
 const replyAuthor=computed(()=>props.message.sender?.name||props.message.sender?.username||'Участник PubChat');
 const replyExcerpt=computed(()=>{const text=String(props.message.content||'Медиа-сообщение');return text.length>120?`${text.slice(0,120)}…`:text;});
 const filteredTargets=computed(()=>{const q=targetSearch.value.toLocaleLowerCase();return targets.value.filter(t=>!q||t.name.toLocaleLowerCase().includes(q));});
@@ -63,6 +76,7 @@ onMounted(loadReactions);
 
 <style scoped>
 .message-actions{position:relative;display:flex;align-items:center;gap:.25rem;min-height:22px;margin-top:.15rem}.message-actions__toggle{width:26px;height:26px;display:grid;place-items:center;margin-left:auto;border:0;border-radius:50%;background:transparent;color:var(--ui-text-subtle);cursor:pointer;opacity:.2}.message-actions:hover .message-actions__toggle,.message-actions__toggle:focus-visible{opacity:.9;background:color-mix(in srgb,currentColor 8%,transparent)}
+.report-outcome{font-size:.72rem;color:var(--ui-success)}
 .reaction-summary{display:flex;gap:.2rem;flex-wrap:wrap}.reaction-summary button{display:inline-flex;align-items:center;gap:.18rem;min-height:24px;padding:.1rem .38rem;border:1px solid var(--ui-border);border-radius:999px;background:var(--ui-surface);color:var(--ui-text);font-size:.72rem;cursor:pointer}.reaction-summary button.selected{border-color:var(--ui-primary);background:var(--ui-primary-soft)}.reaction-summary small{font-size:.62rem;color:var(--ui-text-muted)}
 .message-actions__menu{position:absolute;right:0;bottom:28px;z-index:40;width:190px;display:grid;padding:.35rem;border:1px solid var(--ui-border);border-radius:12px;background:var(--ui-surface-raised);box-shadow:var(--ui-shadow-lg)}.message-actions__menu>button{display:flex;align-items:center;gap:.55rem;min-height:36px;padding:0 .55rem;border:0;border-radius:8px;background:transparent;color:var(--ui-text);text-align:left;cursor:pointer}.message-actions__menu>button:hover{background:var(--ui-surface-muted)}.message-actions__menu>button.danger{color:var(--ui-danger)}.message-actions__menu i{width:18px;text-align:center}.quick-reactions{display:grid;grid-template-columns:repeat(6,1fr);gap:1px;padding:.15rem .1rem .35rem;border-bottom:1px solid var(--ui-border);margin-bottom:.2rem}.quick-reactions button{padding:.18rem 0;border:0;border-radius:6px;background:transparent;cursor:pointer}.quick-reactions button:hover{background:var(--ui-surface-muted)}
 .message-dialog-backdrop{position:fixed;inset:0;z-index:2700;display:grid;place-items:center;padding:1rem;background:rgba(0,0,0,.55);backdrop-filter:blur(5px)}.message-dialog{width:min(94vw,480px);display:grid;gap:.8rem;padding:1rem;border:1px solid var(--ui-border);border-radius:18px;background:var(--ui-surface-raised);color:var(--ui-text);box-shadow:var(--ui-shadow-lg)}.message-dialog h3,.message-dialog p{margin:0}.message-dialog textarea,.message-dialog input{width:100%;padding:.65rem .75rem;border:1px solid var(--ui-border-strong);border-radius:10px;background:var(--ui-surface);color:var(--ui-text);font:inherit}.reply-context{display:grid;gap:.15rem;padding:.5rem .6rem;border-left:3px solid var(--ui-primary);border-radius:0 8px 8px 0;background:var(--ui-surface-muted)}.reply-context strong{font-size:.72rem;color:var(--ui-primary)}.reply-context span{font-size:.78rem;color:var(--ui-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dialog-actions{display:flex;justify-content:flex-end;gap:.5rem}.dialog-actions>button:not(.ui-button){border:0;background:transparent;color:var(--ui-text-muted);cursor:pointer}.dialog-error{color:var(--ui-danger);font-size:.75rem}
