@@ -22,6 +22,7 @@ from components.message.e2ee_model import PrivateMessageEnvelope
 from components.message.e2ee_attachment_model import EncryptedPrivateAttachment
 from components.message.encryption_policy_model import PrivateConversationEncryption
 from components.transcription.model import MediaTranscriptionJob
+from components.media.quota_model import AccountMediaQuota, MediaQuotaPolicy, MediaUploadReservation
 from components.reputation.model import AccountReputationAssessment
 from components.social.availability_model import PersonaSocialAvailability
 from components.device.model import UserDevice

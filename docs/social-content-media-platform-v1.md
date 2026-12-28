@@ -61,6 +61,11 @@ PubChat должен предоставлять личную стену/микр
 
 **Предлагаемые, ещё не реализованные контрактные состояния:** `pending_upload → uploaded_unverified → quarantined/scanning → processing → ready | rejected | failed | deleted`. Нельзя пытаться показать asset публично до `ready`. Перевыпуск URLs, разблокировка квоты и удаление объектов должны быть идемпотентны.
 
+**Срез #135.2:** внутренний PostgreSQL [Account quota ledger](media-account-quota-v1.md)
+проверяет admission и reservation lifecycle без HTTP-upload, S3, админки или
+подключения существующих вложений. Квоты первоначально не настроены, новый
+медиаконтент не включён. #135 и последующие задачи открыты.
+
 ## 4. Stories и Reels — самостоятельные домены над общими MediaService/Feed
 
 ### Stories

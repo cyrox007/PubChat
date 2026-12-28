@@ -520,3 +520,7 @@ Beta назначается только когда launch-critical journeys р�
 
 Открыто после checkpoint: накопление реальной human-reviewed shadow выборки, operational approval decision и проверка, что заявленные backup/snapshot сроки реально настроены у storage provider.
 
+
+### Social Content #135.2 — учёт квот Account
+
+Кандидат внутреннего PostgreSQL ledger описан в [media-account-quota-v1.md](media-account-quota-v1.md). Не подключает upload API, S3 или существующие вложения. Последующие #135–#142 остаются открыты до полной сквозной реализации.

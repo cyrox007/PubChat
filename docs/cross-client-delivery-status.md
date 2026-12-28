@@ -109,3 +109,7 @@ Admin/server: [PR #154](https://github.com/cyrox007/PubChat/pull/154), merge [`8
 ## R25 — единый контракт
 
 Backend/Web #188, Android #102, iOS #29 остаются предметными PR без слияния. Retry-After: ASCII целые неотрицательные seconds или canonical IMF-fixdate GMT; прошедшая дата даёт 0; отсутствующий, malformed/overflow (> 2^31−1 ms) — 2s. Интервал преобразуется по system wall clock один раз для даты, далее только monotonic (performance.now/elapsedRealtime/systemUptime). Предел обусловлен переносимым интервалом интерфейса; server rate limit остаётся окончательным барьером. Cooldown в памяти переживает обычную recreation/mode switch, не вводится сложное восстановление после завершения процесса; пароли никогда не сериализуются. Политика advisory: поколение запроса / cancellation / authoritative 422 исключают stale policy; manual refresh, manual retry. Порядок будущего принятия Backend/Web → Android → iOS, только решение владельца; physical devices, R09, #187, #189 отдельно.
+
+## Дополнительный инфраструктурный шаг #135.2
+
+Внутренние таблицы Account quota и резервы байтов: [спецификация и ограничения](media-account-quota-v1.md). Нет изменения пользовательских сценариев Web/Android/iOS. Не считать #135 реализованной: API, S3, asset/lifecycle, admin RBAC/audit и миграция legacy требуют отдельных срезов. Production не активирован.
