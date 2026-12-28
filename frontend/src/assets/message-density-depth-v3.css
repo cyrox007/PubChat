@@ -16,6 +16,8 @@
   transition: box-shadow 180ms ease, border-color 180ms ease;
 }
 .app-shell .message-stream > .message.sender {
+  /* The real stream is a block scroller, not a flex column. */
+  margin-left: auto;
   border-radius: 16px 16px 5px 16px;
 }
 .app-shell .message-stream > .message .message-header {

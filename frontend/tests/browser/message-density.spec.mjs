@@ -19,7 +19,7 @@ test('Space message text stays content-sized while reply controls retain 44px ta
         * { box-sizing: border-box }
         html, body { margin: 0 }
         .app-shell, .message-stream { width: 100%; }
-        .message-stream { display: flex; flex-direction: column; padding: 10px; }
+        .message-stream { padding: 10px; }
       </style>
       <main class="app-shell">
         <div class="message-stream">

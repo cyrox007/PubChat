@@ -55,18 +55,19 @@ test('Space and encrypted DM report only the selected source and explicit commen
   const own = 'Own synthetic message';
   await addMessage('room', own, true);
   let row = await openActions(own);
-  await expect(row.getByRole('button', { name: 'Пожаловаться' })).toHaveCount(0);
+  await expect(page.locator('.message-actions__menu')).toBeVisible();
+  await expect(page.locator('.message-actions__menu').getByRole('button', { name: 'Пожаловаться' })).toHaveCount(0);
   await row.getByRole('button', { name: 'Действия с сообщением' }).click();
 
   const roomUid = await addMessage('room', 'Space synthetic message', false);
   row = await openActions('Space synthetic message');
-  await row.getByRole('button', { name: 'Пожаловаться' }).click();
+  await page.locator('.message-actions__menu').getByRole('button', { name: 'Пожаловаться' }).click();
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Отмена' }).click();
   await expect(dialog).toHaveCount(0);
   expect(requests).toHaveLength(0);
   await row.getByRole('button', { name: 'Действия с сообщением' }).click();
-  await row.getByRole('button', { name: 'Пожаловаться' }).click();
+  await page.locator('.message-actions__menu').getByRole('button', { name: 'Пожаловаться' }).click();
   await dialog.getByLabel('Причина').selectOption('privacy');
   await dialog.getByLabel('Комментарий (необязательно)').fill('Explicit fixture comment');
   await dialog.getByRole('button', { name: 'Отправить' }).click();
@@ -83,7 +84,7 @@ test('Space and encrypted DM report only the selected source and explicit commen
   await expect(page.locator('.dm-shell')).toBeVisible();
   const dmUid = await addMessage('dm', 'DECRYPTED-CANARY', false, true);
   row = await openActions('DECRYPTED-CANARY');
-  await row.getByRole('button', { name: 'Пожаловаться' }).click();
+  await page.locator('.message-actions__menu').getByRole('button', { name: 'Пожаловаться' }).click();
   await expect(dialog).toContainText('Расшифрованный текст и ключи не отправляются');
   await expect(dialog).not.toContainText('DECRYPTED-CANARY');
   await dialog.getByRole('button', { name: 'Отправить' }).click();
