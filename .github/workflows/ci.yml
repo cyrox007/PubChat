@@ -300,8 +300,9 @@ jobs:
         run: npm run check:pwa
       - name: App lifecycle regression guard
         run: npm run check:lifecycle
-      - name: Web notification foreground and PWA regression guard
-        run: npm run check:notifications
+      - name: Web notifications, message identity and draft isolation guards
+        run: |
+          npm run check:notifications
           npm run check:messages
           node scripts/check-conversation-drafts.mjs
       - name: Registration live validation regression guard
