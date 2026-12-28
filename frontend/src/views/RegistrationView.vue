@@ -93,14 +93,14 @@
 						class="ui-input"
 						type="password"
 						minlength="8"
-						maxlength="128"
 						autocomplete="new-password"
 						placeholder="От 8 до 128 символов"
                         aria-label="Пароль"
                         aria-describedby="registration-password-requirements"
 						required
 					/>
-                    <span id="registration-password-requirements" class="field__hint">От 8 до 128 символов. Оценка надёжности приблизительная.</span>
+                    <span id="registration-password-requirements" :class="passwordPolicyViolation ? 'field__error' : 'field__hint'" aria-live="polite">{{ passwordPolicyHint }}</span>
+                    <button v-if="passwordPolicyViolation" type="button" class="ui-button ui-button--secondary" @click="loadRegistrationPolicy">Обновить требования сервера</button>
                     <div class="field-feedback-slot">
                         <Transition name="field-feedback" mode="out-in">
                             <div v-if="form.password" key="password-strength" class="password-strength" aria-live="polite">
@@ -170,6 +170,7 @@
 					<button class="ui-button ui-button--secondary" type="button" :disabled="isSubmitting" @click="step = 1">Назад</button>
 					<button class="ui-button ui-button--primary" type="submit" :disabled="!canComplete" :aria-busy="isSubmitting ? 'true' : 'false'">
 						<span v-if="isSubmitting" class="button-pending"><span class="ui-spinner" aria-hidden="true"></span>Создаём…</span>
+						<span v-else-if="retrySeconds > 0">Повторить через {{ retrySeconds }} с</span>
 						<span v-else>Войти в PubChat</span>
 					</button>
 				</div>
@@ -191,7 +192,9 @@ import { useStore } from 'vuex';
 
 import AuthService from '@/API/AuthService';
 import CSRFService from '@/API/CSRFService';
-import { isValidRegistrationHandle, isValidOptionalRegistrationEmail, parseHandleAvailability } from '@/utils/registrationValidation';
+import { isValidRegistrationHandle, isValidOptionalRegistrationEmail, parseHandleAvailability, parseRegistrationPolicy, registrationPasswordLength, registrationPasswordBytes, violatesRegistrationPolicy } from '@/utils/registrationValidation';
+
+import { useAuthRetryCooldown } from '@/utils/authRetryCooldown';
 
 const router = useRouter();
 const store = useStore();
@@ -211,6 +214,29 @@ const errorMessage = ref('');
 const handleError = ref('');
 const passwordError = ref('');
 const isSubmitting = ref(false);
+const registrationPolicy = ref(null);
+const { retrySeconds, startRetryCooldown, isRetryBlocked } = useAuthRetryCooldown();
+let policyController = null;
+const passwordPolicyViolation = computed(() => violatesRegistrationPolicy(form.password, registrationPolicy.value));
+const passwordPolicyHint = computed(() => {
+    if (registrationPolicy.value?.maxBytes === 72) {
+        return `Во время обновления сервера: до 72 байт UTF-8 (кириллица и emoji занимают несколько байтов), без нулевого символа. Сейчас ${registrationPasswordBytes(form.password)} байт.`;
+    }
+    if (registrationPolicy.value) return 'От 8 до 128 символов. Оценка надёжности приблизительная.';
+    return 'От 8 до 128 символов. Требование сервера пока не подтверждено; окончательная проверка при регистрации.';
+});
+const loadRegistrationPolicy = async () => {
+    policyController?.abort();
+    const controller = new AbortController();
+    policyController = controller;
+    try {
+        const response = await AuthService.registrationPolicy(controller.signal);
+        if (!controller.signal.aborted) registrationPolicy.value = parseRegistrationPolicy(response.data);
+    } catch {
+        if (!controller.signal.aborted) registrationPolicy.value = null;
+    }
+};
+onUnmounted(() => policyController?.abort());
 const handleAvailability = ref('idle');
 const handleCheckFailure = ref('');
 let handleCheckTimer = null;
@@ -306,8 +332,8 @@ const emailHint = computed(() => {
     return { key: 'valid', className: 'field__hint', text: 'Формат email корректен.' };
 });
 const canComplete = computed(() => emailValid.value &&
-    form.password.length >= 8 && form.password.length <= 128 &&
-    passwordsMatch.value && !isSubmitting.value);
+    registrationPasswordLength(form.password) >= 8 && registrationPasswordLength(form.password) <= 128 &&
+    passwordsMatch.value && !isSubmitting.value && !passwordPolicyViolation.value && retrySeconds.value === 0);
 
 const intents = [
 	{ value: 'open', label: 'Хочу пообщаться', description: 'Открыт разговорам без конкретной цели' },
@@ -334,8 +360,8 @@ const register = async () => {
 	errorMessage.value = '';
 	passwordError.value = '';
 
-	if (isSubmitting.value) return;
-	if (form.password.length < 8 || form.password.length > 128) {
+	if (isSubmitting.value || isRetryBlocked() || passwordPolicyViolation.value) return;
+	if (registrationPasswordLength(form.password) < 8 || registrationPasswordLength(form.password) > 128) {
 		passwordError.value = 'Пароль должен содержать от 8 до 128 символов.';
 		return;
 	}
@@ -371,6 +397,13 @@ const register = async () => {
 			handleError.value = 'Такой адрес уже занят. Попробуйте другой.';
 		} else if (error.response?.status === 409) {
 			errorMessage.value = 'Не удалось создать аккаунт с указанными данными. Проверьте данные и попробуйте снова.';
+		} else if (errorType === 'password_policy_temporarily_unavailable') {
+            policyController?.abort();
+            registrationPolicy.value = { maxBytes: 72 };
+			errorMessage.value = 'Во время обновления сервера пароль ограничен 72 байтами UTF-8, включая кириллицу и emoji; нулевой символ недопустим. Сократите пароль или обновите требования сервера.';
+		} else if (error.response?.status === 429 || error.response?.status === 503) {
+            startRetryCooldown(error.response?.headers?.['retry-after']);
+			errorMessage.value = 'Регистрация временно недоступна. Попробуйте немного позже.';
 		} else if (error.response?.status === 422) {
 			errorMessage.value = 'Проверьте введённые данные.';
 		} else {
@@ -382,6 +415,7 @@ const register = async () => {
 };
 
 onMounted(async () => {
+    void loadRegistrationPolicy();
 	try {
 		await CSRFService.getCSRF();
 	} catch {

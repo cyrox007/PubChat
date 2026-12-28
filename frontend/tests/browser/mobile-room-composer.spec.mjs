@@ -14,7 +14,7 @@ test('mobile Space composer gets full width, 44px controls and independent prese
       <style>* { box-sizing: border-box } html, body { margin: 0 } .app-shell { width: 100%; }</style>
       <div class="app-shell">
         <div class="conversation-area" style="width:100%;height:600px">
-          <section class="message-stream">Разговор</section>
+          <div class="message-viewport"><section class="message-stream">Разговор</section></div>
           <section class="live-presence">
             <span class="live-presence__copy">
               <span class="live-presence__status"><span class="live-presence__label">

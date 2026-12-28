@@ -18,12 +18,12 @@ UI показывает спокойный install prompt только когд�
 
 ## Offline contract
 
-Offline поддержка означает **application shell**, а не offline-доступ к приватным данным.
+Offline поддержка означает **нейтральный экран без подключения**, а не offline-доступ к приватным данным.
 
 Service worker может кэшировать:
 
-- navigation shell (`/`, `/index.html`);
-- manifest и icons;
+- отдельный статический `/offline.html`, не HTML навигации;
+- manifest и icons обслуживаются публичным HTTPS вне кэша worker;
 - same-origin static assets Vite;
 - static image/font/style/script destinations.
 
@@ -37,7 +37,7 @@ Service worker намеренно не кэширует:
 - realtime/WebSocket data;
 - access/refresh credentials.
 
-Navigation использует network-first strategy с fallback на cached shell. Static assets используют bounded runtime cache semantics.
+Известные маршруты SPA используют network-first с нейтральным HTTP 503 при сетевой ошибке; ответы навигации, включая index, не сохраняются. Ответы API и неизвестные маршруты не перехватываются. Static assets используют bounded runtime cache semantics.
 
 Если сеть пропала после загрузки приложения, текущий уже отрисованный экран остаётся открыт. Это не означает, что данные этого экрана гарантированно восстановятся после закрытия/перезапуска браузера без сети.
 

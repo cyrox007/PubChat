@@ -194,6 +194,30 @@ class ModerationPreflightShadowTests(unittest.IsolatedAsyncioTestCase):
             await inspect_plaintext_write(db, "message", surface="messenger_plaintext", operation="edit")
         db.get.assert_not_awaited()
 
+    async def test_caption_shadow_is_scoped_and_never_logs_caption(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import components.moderation.lexicon_service as service
+
+        scoped = rule("спам", "token")
+        scoped["surfaces"] = ["media_caption"]
+        revision = SimpleNamespace(rules=[scoped])
+        db = SimpleNamespace(get=AsyncMock(return_value=revision))
+        with patch.object(service, "_state", AsyncMock(return_value=SimpleNamespace(mode="shadow", active_revision=5))):
+            with self.assertNoLogs(service.__name__, level="INFO"):
+                await service.inspect_plaintext_write(db, "спам", surface="space_chat", operation="send")
+            with self.assertLogs(service.__name__, level="INFO") as captured:
+                await service.inspect_plaintext_write(db, "спам", surface="media_caption", operation="send")
+        self.assertEqual(len(captured.output), 1)
+        self.assertIn("surface=media_caption", captured.output[0])
+        self.assertNotIn("спам", captured.output[0])
+        self.assertNotIn("спам", str(db.get.call_args))
+
+        db.get.reset_mock()
+        with patch.object(service, "_state", AsyncMock(return_value=SimpleNamespace(mode="off", active_revision=5))):
+            await service.inspect_plaintext_write(db, "спам", surface="media_caption", operation="send")
+        db.get.assert_not_awaited()
+
     async def test_rejects_unsupported_surface_without_database_access(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock

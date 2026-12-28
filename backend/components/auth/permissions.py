@@ -140,9 +140,8 @@ async def validate_profile_update(request: Request):
     target_user_uid = str(payload.get("user_uid") or "")
     if target_user_uid != str(user_data["user_uid"]):
         logger.warning(
-            "Отклонена попытка обновления чужого профиля: actor=%s target=%s",
+            "Отклонена попытка обновления чужого профиля: actor=%s",
             user_data["user_uid"],
-            target_user_uid,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -159,9 +158,9 @@ async def validate_profile_update(request: Request):
     forbidden_fields = sorted(set(update_data) - SAFE_PROFILE_UPDATE_FIELDS)
     if forbidden_fields:
         logger.warning(
-            "Отклонены запрещенные поля legacy-профиля для пользователя %s: %s",
+            "Отклонены запрещенные поля legacy-профиля: actor=%s count=%s",
             user_data["user_uid"],
-            forbidden_fields,
+            len(forbidden_fields),
         )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
