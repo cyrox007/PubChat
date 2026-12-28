@@ -319,7 +319,8 @@ for (const from of ['login','registration']) {
       await fill(from);
       await button(from).click();
       await expect.poll(()=>entered).toBe(true);
-      await page.getByRole('link',{name:from==='login'?'Создать образ':'Войти',exact:true}).click();
+      const leavingForm=page.getByLabel(from==='login'?'С возвращением':'Создайте свой образ',{exact:true});
+      await leavingForm.getByRole('link',{name:from==='login'?'Создать образ':'Войти',exact:true}).click();
       await expect(page).toHaveURL(new RegExp(`/${to}$`));
       await fill(to);
       await expect(button(to)).toBeEnabled();
