@@ -1,11 +1,6 @@
-const SHELL_CACHE = 'pubchat-shell-v2';
-const RUNTIME_CACHE = 'pubchat-runtime-v2';
+const SHELL_CACHE = 'pubchat-shell-v3';
+const RUNTIME_CACHE = 'pubchat-runtime-v3';
 const OFFLINE_URL = '/offline.html';
-const ICONS = [
-  '/favicons/site.webmanifest', '/favicons/favicon-32x32.png',
-  '/favicons/apple-touch-icon.png',
-  '/favicons/android-chrome-192x192.png', '/favicons/android-chrome-512x512.png',
-];
 const STATIC_DESTINATIONS = new Set(['script', 'style', 'font', 'image']);
 const isStaticAsset = (request, url) => (
   STATIC_DESTINATIONS.has(request.destination)
@@ -22,9 +17,24 @@ const safePushUrl = (value) => {
   return value;
 };
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(SHELL_CACHE)
-    .then(cache => cache.addAll([OFFLINE_URL, ...ICONS]))
-    .then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    // A misconfigured static server may return the SPA index for a missing
+    // file. Never cache that response as the neutral offline screen.
+    const response = await fetch(new URL(OFFLINE_URL, self.location.origin), {
+      credentials: 'omit', cache: 'no-store', redirect: 'error',
+    });
+    const text = await response.text();
+    if (!response.ok || response.redirected
+      || !response.headers.get('content-type')?.includes('text/html')
+      || !text.includes('data-pubchat-offline="v1"')) {
+      throw new Error('Public offline document is unavailable');
+    }
+    const cache = await caches.open(SHELL_CACHE);
+    await cache.put(OFFLINE_URL, new Response(text, {
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    }));
+    await self.skipWaiting();
+  })());
 });
 self.addEventListener('activate', (event) => {
   event.waitUntil(caches.keys().then(keys => Promise.all(keys

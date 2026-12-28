@@ -23,7 +23,7 @@ Offline поддержка означает **нейтральный экран 
 Service worker может кэшировать:
 
 - отдельный статический `/offline.html`, не HTML навигации;
-- manifest и icons;
+- manifest и icons обслуживаются публичным HTTPS вне кэша worker;
 - same-origin static assets Vite;
 - static image/font/style/script destinations.
 

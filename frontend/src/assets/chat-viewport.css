@@ -5,6 +5,9 @@
 .message-viewport > .message-stream, .message-viewport > .dm-stream {
   scroll-behavior: auto; overscroll-behavior: contain;
 }
+/* Native anchoring would fight the bottom-follow policy during reflow.
+   Readers who move up retain native anchoring. */
+.message-viewport > .message-stream--pinned { overflow-anchor: none; }
 .jump-latest {
   position: absolute; inset-inline-end: .6rem; bottom: .6rem; z-index: 3;
   color: var(--ui-primary); background: var(--ui-surface-raised);

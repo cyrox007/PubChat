@@ -107,3 +107,38 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
     await exercise('dm', '.dm-stream');
   } finally { await context.close(); }
 });
+
+test('actual service worker offline navigation contains no private HTML', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', 'Browser service-worker offline acceptance');
+  const context = await browser.newContext({
+    baseURL: process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',
+    serviceWorkers: 'allow',
+  });
+  const page = await context.newPage();
+  try {
+    await page.goto('/login');
+    await expect(page.getByRole('heading', { name: 'С возвращением' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
+    const cachedPaths = await page.evaluate(async () => {
+      const paths = [];
+      for (const name of await caches.keys()) {
+        for (const request of await (await caches.open(name)).keys()) paths.push(new URL(request.url).pathname);
+      }
+      return paths;
+    });
+    expect(cachedPaths).toContain('/offline.html');
+    expect(cachedPaths).not.toContain('/index.html');
+    expect(cachedPaths).not.toContain('/login');
+    expect(cachedPaths.every(path => path === '/offline.html' || path.startsWith('/assets/'))).toBe(true);
+    await context.setOffline(true);
+    const response = await page.goto('/messenger');
+    expect(response.status()).toBe(503);
+    await expect(page.getByRole('heading', { name: 'Нет соединения с PubChat' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Повторить' })).toBeVisible();
+    expect(await page.evaluate(() => fetch('/api/identity/v2/me').then(() => false, () => true))).toBe(true);
+    await context.setOffline(false);
+    await page.getByRole('link', { name: 'Повторить' }).click();
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.locator('.auth-screen')).toBeVisible();
+  } finally { await context.close(); }
+});

@@ -95,7 +95,7 @@
 				</header>
 
 				<div class="message-viewport">
-				<div ref="messagesContainer" @scroll.passive="onScroll" class="dm-stream" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
+				<div ref="messagesContainer" @scroll.passive="onScroll" class="dm-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
 					<div v-if="conversationLoadingUid === activeDialog" class="dm-stream__loading" role="status" aria-live="polite">
 						<span>Загружаем историю…</span>
 						<div class="message-skeleton message-skeleton--left ui-skeleton" aria-hidden="true"></div>

@@ -7,20 +7,34 @@ export function useConversationScroll(stream, conversationKey, messages) {
   let observer;
   let contentObserver;
   let observed;
+  let geometry;
+  const measure = el => [el.clientWidth, el.clientHeight, el.scrollHeight];
+  const followResize = () => {
+    const el = stream.value;
+    if (!el) return;
+    geometry = measure(el);
+    if (pinned.value) el.scrollTop = el.scrollHeight;
+  };
   const scrollToLatest = async () => {
     pinned.value = true;
     hasNew.value = false;
     await nextTick();
-    if (stream.value) stream.value.scrollTop = stream.value.scrollHeight;
+    followResize();
   };
   const onScroll = () => {
     const el = stream.value;
     if (!el) return;
+    const current = measure(el);
+    // Browser reflow/rotation changes the scroll range and may dispatch scroll
+    // before ResizeObserver. That is not a user choosing older messages.
+    const reflow = !geometry || current.some((value, i) => value !== geometry[i]);
+    geometry = current;
+    if (pinned.value && reflow) {
+      followResize();
+      return;
+    }
     pinned.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
     if (pinned.value) hasNew.value = false;
-  };
-  const followResize = () => {
-    if (pinned.value && stream.value) stream.value.scrollTop = stream.value.scrollHeight;
   };
   const observeContent = () => {
     observer?.disconnect();
@@ -46,6 +60,7 @@ export function useConversationScroll(stream, conversationKey, messages) {
     observer?.disconnect();
     contentObserver?.disconnect();
     observed = el;
+    geometry = el ? measure(el) : undefined;
     el?.addEventListener('load', followResize, true);
     observeContent();
     if (el && typeof MutationObserver !== 'undefined') {

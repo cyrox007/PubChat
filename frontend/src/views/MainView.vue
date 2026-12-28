@@ -89,7 +89,7 @@
 
 			<div v-else-if="currentRoom?.uid" class="conversation-area">
 				<div class="message-viewport">
-				<section ref="messagesContainer" @scroll.passive="onScroll" id="chat-messages" class="message-stream" aria-label="Сообщения пространства">
+				<section ref="messagesContainer" @scroll.passive="onScroll" id="chat-messages" class="message-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="Сообщения пространства">
 					<div v-if="messages.length === 0" class="stream-empty">
 						<div class="stream-empty__icon" aria-hidden="true"><i class="fas fa-mug-hot"></i></div>
 						<strong>Здесь пока тихо</strong>
