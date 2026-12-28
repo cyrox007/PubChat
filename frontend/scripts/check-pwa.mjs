@@ -14,7 +14,7 @@ const fail = (message) => {
 if (manifest.name !== 'PubChat' || manifest.short_name !== 'PubChat') {
   fail('manifest must identify PubChat');
 }
-if (manifest.start_url !== '/' || manifest.scope !== '/') {
+if (manifest.id !== '/' || manifest.start_url !== '/' || manifest.scope !== '/' || manifest.display !== 'standalone') {
   fail('manifest start_url/scope must remain app-root relative');
 }
 if (!Array.isArray(manifest.icons) || !manifest.icons.some((icon) => icon.sizes === '192x192') || !manifest.icons.some((icon) => icon.sizes === '512x512')) {
@@ -56,3 +56,5 @@ if (webPush.includes('WEB_PUSH_VAPID_PRIVATE_KEY')) {
 
 if (process.exitCode) process.exit(process.exitCode);
 console.log('PWA manifest/service-worker/Web Push guard passed');
+
+await import('./check-pwa-offline.mjs');

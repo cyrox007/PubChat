@@ -88,7 +88,8 @@
 			</section>
 
 			<div v-else-if="currentRoom?.uid" class="conversation-area">
-				<section id="chat-messages" class="message-stream" aria-label="Сообщения пространства">
+				<div class="message-viewport">
+				<section ref="messagesContainer" @scroll.passive="onScroll" id="chat-messages" class="message-stream" aria-label="Сообщения пространства">
 					<div v-if="messages.length === 0" class="stream-empty">
 						<div class="stream-empty__icon" aria-hidden="true"><i class="fas fa-mug-hot"></i></div>
 						<strong>Здесь пока тихо</strong>
@@ -103,6 +104,8 @@
                         @retry="handleRetryMessage"
 					/>
 				</section>
+				<button v-if="!pinned" class="jump-latest" type="button" @click="scrollToLatest">{{ hasNew ? 'Новые сообщения ↓' : 'К последним ↓' }}</button>
+				</div>
 
 				<div v-if="!isRealtimeReady" class="composer-state" role="status">
 					<span v-if="connectionState === 'restricted'">Отправка сообщений недоступна в этом пространстве.</span>
@@ -146,6 +149,7 @@ import { useStore } from 'vuex';
 import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
 
+import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
 import LeftSidebar from '@/components/LeftSidebar/index.vue';
 import RightSidebar from '@/components/RightSidebar/index.vue';
@@ -167,6 +171,8 @@ let loadGeneration = 0;
 
 const currentRoom = computed(() => store.getters['chat/getCurrentRoom']);
 const messages = computed(() => store.getters['chat/getMessages']);
+const messagesContainer = ref(null);
+const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messagesContainer, () => route.params.uid, () => messages.value);
 const connectedUsers = computed(() => store.getters['chat/getConnectedUsers']);
 const connectionState = computed(() => store.getters['chat/getConnectionState']);
 const realtimeNotice = computed(() => store.getters['chat/getRealtimeNotice']);
@@ -311,7 +317,6 @@ const requestMembership = async () => {
 const handleMessageReply = (message) => {
     if (!message.uid) return; // An uncommitted optimistic row cannot be quoted.
 	messageComposer.value?.setReply(message);
-	scrollToBottom();
 };
 const handleRetryMessage = async (frontId) => {
     try {
@@ -325,6 +330,7 @@ const handleRetryMessage = async (frontId) => {
 
 const handleSendMessage = async (messageData) => {
 	if (isComposerDisabled.value) return;
+	scrollToLatest();
 	const sanitizedContent = DOMPurify.sanitize(messageData.content || '');
 	try {
         await store.dispatch('chat/sendMessage', {
@@ -402,23 +408,12 @@ const closeRightSidebar = () => {
 	if (route.name !== 'space') router.push({ name: 'space', params: { uid: route.params.uid } });
 };
 
-const scrollToBottom = async () => {
-	await nextTick();
-	const container = document.getElementById('chat-messages');
-	if (container) container.scrollTop = container.scrollHeight;
-};
-
 watch(
 	() => route.params.uid,
 	(spaceUid) => {
 		if (spaceUid) loadRouteSpace(String(spaceUid));
 	},
 	{ immediate: true },
-);
-
-watch(
-	() => messages.value.length,
-	() => scrollToBottom(),
 );
 
 onBeforeUnmount(() => {

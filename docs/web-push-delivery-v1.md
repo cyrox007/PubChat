@@ -138,7 +138,7 @@ Private key не должен попадать в frontend build, repository, lo
 
 `frontend/public/service-worker.js` сохраняет прежнюю cache boundary:
 
-- navigation — network-first с cached app shell fallback;
+- navigation — network-first, без кэширования HTML; известные маршруты SPA при сетевом сбое показывают нейтральный offline.html (HTTP 503);
 - runtime cache — только static destinations/assets;
 - API/auth/private fetch/XHR не кэшируются;
 - `push` показывает privacy-safe notification;

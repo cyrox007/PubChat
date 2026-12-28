@@ -346,6 +346,15 @@ jobs:
       - name: Run Chromium Firefox WebKit and mobile auth/session smoke
         working-directory: frontend
         run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.config.mjs
+      - name: Upload mobile PWA viewport screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-pwa-viewport
+          path: |
+            frontend/test-results/**/space-*.png
+            frontend/test-results/**/dm-*.png
+          if-no-files-found: warn
       - name: Print browser stack logs on failure
         if: failure()
         run: |

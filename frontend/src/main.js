@@ -17,6 +17,7 @@ import "@/assets/messenger-security.css";
 import "@/assets/composer-single-line.css";
 import "@/assets/mobile-room-v2.css";
 import "@/assets/message-density-depth-v3.css";
+import "@/assets/chat-viewport.css";
 
 const avatarContainerSelector = [
 	'[class*="avatar"]',

@@ -1,0 +1,109 @@
+import { devices, expect, test } from '@playwright/test';
+
+test('installed-app guidance and bounded real chat views preserve the latest messages', async ({ browser }, testInfo) => {
+  test.skip(!['webkit', 'mobile-chromium'].includes(testInfo.project.name), 'Mobile browser engines');
+  const context = await browser.newContext({
+    ...devices[testInfo.project.name === 'webkit' ? 'iPhone 13' : 'Pixel 5'],
+    baseURL: process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',
+  });
+  const page = await context.newPage();
+  try {
+    await page.goto('/registration');
+    if (testInfo.project.name === 'webkit') {
+      await page.getByRole('button', { name: 'Как установить' }).click();
+      await expect(page.getByText('В Safari нажмите «Поделиться» → «На экран Домой» → «Добавить».')).toBeVisible();
+      await page.getByRole('button', { name: 'Не сейчас' }).click();
+      await page.reload();
+      await expect(page.locator('.install-prompt')).toHaveCount(0);
+    }
+    const handle = 'pwpwa' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    await page.getByLabel('Как вас называть?').fill('PWA browser fixture');
+    await page.getByLabel('Уникальный адрес').fill(handle);
+    await page.getByRole('button', { name: 'Продолжить' }).click();
+    await page.getByLabel('Пароль', { exact: true }).fill('BrowserGate-2026!');
+    await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+    await page.getByRole('button', { name: 'Войти в PubChat' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByRole('button', { name: 'Создать пространство' }).first().click();
+    await page.getByLabel('Название').fill('PWA viewport fixture ' + handle);
+    await page.getByRole('dialog', { name: 'Создать пространство' }).getByRole('button', { name: 'Создать пространство' }).click();
+    await expect(page).toHaveURL(/\/spaces\/[^/]+$/);
+    await expect(page.getByPlaceholder('Сообщение', { exact: true })).toBeEnabled();
+
+    // Inject only synthetic message state into the real mounted Vue views.
+    // The test uses no production data, no actual delivery or message writes.
+    const addRows = async (surface, start, count) => page.evaluate(({surface,start,count}) => {
+      const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+      if (surface === 'dm') store.commit('messenger/SET_ACTIVE_DIALOG', 'fixture-peer');
+      for (let n=start; n<start+count; n++) {
+        const message = {
+          frontId: surface + '-fixture-' + n, content: 'Проверка сообщения ' + n + ' — ' + 'текст '.repeat(18),
+          content_type: 'text', status: 'sent', isCurrentUser: true, is_read: true,
+          sender: { uid: store.getters.getUser.uid, name: 'PWA fixture' },
+          created_at: new Date(1700000000000 + n * 1000).toISOString(),
+        };
+        if (surface === 'dm') store.commit('messenger/ADD_MESSAGE', { userId: 'fixture-peer', message });
+        else store.commit('chat/addMessage', message);
+      }
+    }, {surface,start,count});
+    const exercise = async (surface, streamSelector) => {
+      const stream = page.locator(streamSelector);
+      await addRows(surface, 1, 25);
+      await expect(stream.locator('.message')).toHaveCount(25);
+      const distance = () => stream.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      await expect.poll(distance).toBeLessThanOrEqual(64);
+      for (const width of [320,390]) {
+        await page.setViewportSize({ width, height: 760 });
+        await expect.poll(distance).toBeLessThanOrEqual(64);
+        const box = await page.evaluate(() => ({
+          document: document.documentElement.scrollHeight,
+          height: innerHeight,
+          composer: document.querySelector('.composer').getBoundingClientRect().bottom,
+          nav: document.querySelector('.mobile-nav').getBoundingClientRect().top,
+          topbar: document.querySelector('.app-topbar').getBoundingClientRect().top,
+        }));
+        expect(box.document).toBeLessThanOrEqual(box.height + 2);
+        expect(box.composer).toBeLessThanOrEqual(box.nav + 2);
+        expect(box.topbar).toBeGreaterThanOrEqual(-1);
+        await page.screenshot({path: testInfo.outputPath(surface + '-' + width + '.png')});
+      }
+      await stream.evaluate(el => { el.scrollTop=0; });
+      await expect(page.getByRole('button', {name:'К последним ↓'})).toBeVisible();
+      const before = await stream.evaluate(el => el.scrollTop);
+      await addRows(surface,26,1);
+      await expect(page.getByRole('button', {name:'Новые сообщения ↓'})).toBeVisible();
+      expect(await stream.evaluate(el => el.scrollTop)).toBeCloseTo(before, 0);
+      await page.getByRole('button', {name:'Новые сообщения ↓'}).click();
+      await expect.poll(distance).toBeLessThanOrEqual(64);
+      await addRows(surface,27,1);
+      await expect.poll(distance).toBeLessThanOrEqual(64);
+      const input = page.getByPlaceholder('Сообщение', {exact:true});
+      await input.focus();
+      // Reduced visual viewport simulates the keyboard; not a physical iOS keyboard.
+      await page.evaluate(() => {
+        const vv = window.visualViewport;
+        window.__viewportOriginal = Object.getOwnPropertyDescriptor(vv, 'height');
+        Object.defineProperty(vv, 'height', {configurable:true, value: 430});
+        vv.dispatchEvent(new Event('resize'));
+      });
+      await expect(page.locator('html')).toHaveClass(/pubchat-chat-keyboard/);
+      await expect(page.locator('.mobile-nav')).toBeHidden();
+      await expect.poll(distance).toBeLessThanOrEqual(64);
+      expect(await page.locator('.composer').evaluate(el=>el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(432);
+      await page.screenshot({path:testInfo.outputPath(surface+'-keyboard-simulation.png')});
+      await page.evaluate(() => {
+        const vv = window.visualViewport;
+        if (window.__viewportOriginal) Object.defineProperty(vv,'height',window.__viewportOriginal);
+        else delete vv.height;
+        document.activeElement?.blur();
+        vv.dispatchEvent(new Event('resize'));
+      });
+      await expect(page.locator('.mobile-nav')).toBeVisible();
+    };
+    await exercise('space', '.message-stream');
+    await page.locator('a[href="/messenger"]:visible').first().click();
+    await expect(page).toHaveURL(/\/messenger$/);
+    await expect(page.locator('.dm-shell')).toBeVisible();
+    await exercise('dm', '.dm-stream');
+  } finally { await context.close(); }
+});
