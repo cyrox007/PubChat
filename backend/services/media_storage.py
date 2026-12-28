@@ -1,0 +1,139 @@
+"""Provider-neutral byte storage for future social-media assets.
+
+Internal storage only: the caller owns authorization, quota reservations,
+scanning, lifecycle and the mapping from asset IDs to storage keys.
+No existing upload or moderation path is redirected to this provider.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+import stat
+from tempfile import NamedTemporaryFile
+from typing import BinaryIO, Protocol
+from uuid import UUID
+
+_CHUNK_BYTES = 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class ObjectMetadata:
+    size: int
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.size) is not int or not 0 < self.size <= 2**63 - 1:
+            raise ValueError("invalid expected size")
+        if not isinstance(self.sha256, str) or not _SHA256.fullmatch(self.sha256):
+            raise ValueError("invalid expected SHA-256")
+
+
+class StorageIntegrityError(ValueError):
+    """The supplied bytes do not match the declared metadata."""
+
+
+class StorageConflictError(FileExistsError):
+    """The immutable object key already holds different bytes."""
+
+
+class MediaStorage(Protocol):
+    """Private object storage; no credentials or public URL in the contract."""
+
+    def put(self, key: UUID, source: BinaryIO, expected: ObjectMetadata) -> ObjectMetadata: ...
+    def head(self, key: UUID) -> ObjectMetadata | None: ...
+    def open_reader(self, key: UUID) -> BinaryIO: ...
+    def delete(self, key: UUID) -> bool: ...
+
+
+class LocalMediaStorage:
+    """Real filesystem adapter for dev/tests.
+
+    The operator must supply an existing private root on a single filesystem,
+    outside static mounts, public uploads and moderation evidence. Each key is
+    server-generated and opaque; filenames and URLs never become paths here.
+    """
+
+    def __init__(self, root: Path) -> None:
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("private storage root must be a real directory")
+        self._root = root.resolve(strict=True)
+        if os.name == "posix" and self._root.stat().st_mode & 0o077:
+            raise ValueError("private storage root permissions must exclude group/other")
+
+    def _path(self, key: UUID) -> Path:
+        if not isinstance(key, UUID):
+            raise TypeError("storage key must be a UUID")
+        return self._root / key.hex
+
+    def open_reader(self, key: UUID) -> BinaryIO:
+        path = self._path(key)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("storage object is not a regular file")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("storage object is not a regular file")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def head(self, key: UUID) -> ObjectMetadata | None:
+        # HEAD semantics: verified by hashing bytes, not trusting a sidecar.
+        # A future S3 adapter must verify independent provider metadata.
+        try:
+            stream = self.open_reader(key)
+        except FileNotFoundError:
+            return None
+        with stream:
+            digest = sha256()
+            count = 0
+            while chunk := stream.read(_CHUNK_BYTES):
+                count += len(chunk)
+                digest.update(chunk)
+            return ObjectMetadata(count, digest.hexdigest())
+
+    def put(self, key: UUID, source: BinaryIO, expected: ObjectMetadata) -> ObjectMetadata:
+        destination = self._path(key)
+        temporary: Path | None = None
+        try:
+            # Stage on the same filesystem. The final object is absent until
+            # all bytes and their metadata have been verified.
+            with NamedTemporaryFile(dir=self._root, prefix=".pending-", delete=False) as stage:
+                temporary = Path(stage.name)
+                count = 0
+                digest = sha256()
+                while chunk := source.read(min(_CHUNK_BYTES, expected.size - count + 1)):
+                    count += len(chunk)
+                    if count > expected.size:
+                        raise StorageIntegrityError("object size mismatch")
+                    digest.update(chunk)
+                    stage.write(chunk)
+                if count != expected.size or digest.hexdigest() != expected.sha256:
+                    raise StorageIntegrityError("object metadata mismatch")
+                stage.flush()
+                os.fsync(stage.fileno())
+            try:
+                # Create without replacing an earlier object at this key.
+                os.link(temporary, destination)
+            except FileExistsError:
+                if self.head(key) != expected:
+                    raise StorageConflictError("immutable object conflict")
+            return expected
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def delete(self, key: UUID) -> bool:
+        path = self._path(key)
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise OSError("storage object is not a regular file")
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        return True

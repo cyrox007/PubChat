@@ -38,7 +38,7 @@
 
 | Будущий сценарий | Backend/Web | Android | iOS | Условие готовности |
 | --- | --- | --- | --- | --- |
-| S3-compatible MediaService и Account storage quotas | **Запланировано [#135](https://github.com/cyrox007/PubChat/issues/135)**; действующий media security baseline не равен S3 | Нет нового API-клиента | Нет нового API-клиента | Atomic quota / multipart / reconcile / rights / privacy и реальный S3-compatible integration gate |
+| S3-compatible MediaService и Account storage quotas | **Частичный технический срез [#135](https://github.com/cyrox007/PubChat/issues/135):** локальный адаптер закрытых объектов; Account quota, S3, API и lifecycle ещё не реализованы; действующий media security baseline не равен S3 | Нет нового API-клиента | Нет нового API-клиента | Atomic quota / multipart / reconcile / rights / privacy и реальный S3-compatible integration gate |
 | Персональная стена, посты с текстом/фото/смешанными каруселями | **Запланировано [#136](https://github.com/cyrox007/PubChat/issues/136)** | Запланировано | Запланировано | Публикация и действия с серверно проверяемой приватностью |
 | Лента подписок/друзей/«Для вас» | **Запланировано [#137](https://github.com/cyrox007/PubChat/issues/137)** | Запланировано | Запланировано | Block/privacy до ranking, cursor paging, серверные реакции |
 | Граффити с рисовалкой | **Запланировано [#138](https://github.com/cyrox007/PubChat/issues/138)** | Запланировано | Запланировано | Touch/stylus/mouse, undo/redo, безопасная публикация |
