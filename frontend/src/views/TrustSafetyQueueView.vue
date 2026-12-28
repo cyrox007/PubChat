@@ -121,7 +121,7 @@
 						<button v-if="ownsSelected" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="loadEvidence">Показать evidence</button>
 					</div>
 
-					<section v-if="evidence" class="evidence">
+					<section v-if="ownsSelected && evidence" class="evidence">
 						<header><strong>Пожалованный объект</strong><span>{{ evidence.available ? 'Доступен' : 'Больше недоступен' }}</span></header>
 						<template v-if="evidence.persona"><strong>{{ evidence.persona.display_name || evidence.persona.handle }}</strong><p>@{{ evidence.persona.handle }}</p><p>{{ evidence.persona.bio || 'Описание отсутствует.' }}</p></template>
 						<template v-else-if="evidence.message">
@@ -230,7 +230,7 @@
 						<button class="ui-button" type="submit" :disabled="busy || decision.public_explanation.length < 3">Сохранить решение</button>
 					</form>
 
-					<section v-if="audit.length" class="audit"><h3>Аудит</h3><div v-for="event in audit" :key="event.uid" class="audit-row"><span>{{ auditLabel(event.event_type) }}</span><small>{{ formatDate(event.created_at) }}</small></div></section>
+					<section v-if="ownsSelected && audit.length" class="audit"><h3>Аудит</h3><div v-for="event in audit" :key="event.uid" class="audit-row"><span>{{ auditLabel(event.event_type) }}</span><small>{{ formatDate(event.created_at) }}</small></div></section>
 				</template>
 			</section>
 		</div>
@@ -238,10 +238,11 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useStore } from 'vuex';
 
 import ModerationService from '@/API/ModerationService';
+import { createModerationCaseScope } from '@/utils/moderationCaseScope';
 import ModerationLexiconPanel from '@/components/AdminComponents/ModerationLexiconPanel.vue';
 
 const store = useStore();
@@ -275,8 +276,10 @@ const decision = reactive({ status: 'resolved', resolution_code: 'handled', publ
 const restriction = reactive({ capability: '', scope_type: 'platform', duration: '1440', reason_code: '', public_explanation: '' });
 const appealDecision = reactive({ decision: 'uphold', resolution: '' });
 
+const releasingUid = ref(null);
+const canModerate = computed(() => ['moderator','admin','superadmin'].includes(store.getters.getUser?.global_role));
 const currentAccountUid = computed(() => store.getters.getAccount?.uid || store.getters.getUser?.uid || null);
-const ownsSelected = computed(() => Boolean(selected.value?.assigned_to_account_uid && selected.value.assigned_to_account_uid === currentAccountUid.value));
+const ownsSelected = computed(() => Boolean(selected.value?.assigned_to_account_uid && selected.value.assigned_to_account_uid === currentAccountUid.value && ['in_review', 'escalated'].includes(selected.value.status) && selected.value.uid !== releasingUid.value && canModerate.value));
 const ownsSelectedAppeal = computed(() => Boolean(selectedAppeal.value?.reviewer_account_uid && selectedAppeal.value.reviewer_account_uid === currentAccountUid.value));
 const evidenceMediaFiles = computed(() => Array.isArray(evidence.value?.message?.media_metadata?.files) ? evidence.value.message.media_metadata.files : []);
 const mediaRecordFor = (index) => mediaRecords.value.find((item) => item.attachment_index === index) || null;
@@ -286,6 +289,42 @@ const flash = (message, type = 'success') => {
 	window.setTimeout(() => { if (notice.value?.message === message) notice.value = null; }, 3500);
 };
 
+const caseScope = createModerationCaseScope();
+const caseKey = computed(() => selected.value?.uid ? JSON.stringify([selected.value.uid, currentAccountUid.value, store.getters.getUser?.global_role, selected.value.assigned_to_account_uid, selected.value.status, selected.value.target?.account_uid]) : null);
+const captureCase = (requireClaim = true) => {
+  const token = canModerate.value ? caseScope.capture(requireClaim) : null;
+  return token ? { ...token, uid: selected.value.uid, targetUid: selected.value?.target?.account_uid } : null;
+};
+const isCurrentCase = token => caseScope.accepts(token);
+const clearCaseData = () => {
+  evidence.value = null;
+  audit.value = [];
+  targetRestrictions.value = [];
+  aiAssessments.value = [];
+  mediaRecords.value = [];
+  decision.status = 'resolved';
+  decision.resolution_code = 'handled';
+  decision.public_explanation = '';
+  mediaReason.value = 'Reported attachment requires moderator review.';
+  cancelRevoke();
+  resetRestrictionDraft();
+};
+const loseCase = token => {
+  if (!isCurrentCase(token)) return;
+  selected.value = null;
+};
+const handleCaseError = (token, error) => {
+  if (!isCurrentCase(token)) return false;
+  const type = error.response?.data?.detail?.error_type;
+  if (error.response?.status === 401 || ['trust_safety_claim_required', 'trust_safety_report_not_found'].includes(type)) {
+    loseCase(token);
+    flash('Дело больше недоступно для текущего разбора. Обновите очередь.', 'error');
+    return false;
+  }
+  return true;
+};
+let queueGeneration = 0;
+let scopeMounted = true;
 const queueParams = () => Object.fromEntries(Object.entries(filters).filter(([, value]) => value));
 const loadCapabilities = async () => {
 	try {
@@ -295,14 +334,19 @@ const loadCapabilities = async () => {
 	} catch { restrictionCapabilities.value = []; }
 };
 const loadQueue = async () => {
+  if (!scopeMounted || !canModerate.value) return;
+  const generation = ++queueGeneration;
 	loading.value = true;
 	try {
 		const response = await ModerationService.trustSafetyQueue({ ...queueParams(), limit: 100 });
+    if (generation !== queueGeneration) return;
 		reports.value = response.data.reports || [];
 		if (selected.value) selected.value = reports.value.find((item) => item.uid === selected.value.uid) || null;
 	} catch (error) {
+    if (generation !== queueGeneration) return;
+    if ([401,403].includes(error.response?.status)) { reports.value = []; selected.value = null; }
 		flash(error.response?.status === 403 ? 'Нет platform Trust & Safety permission.' : 'Не удалось загрузить очередь.', 'error');
-	} finally { loading.value = false; }
+	} finally { if (generation === queueGeneration) loading.value = false; }
 };
 const loadRestrictionAppeals = async () => {
 	appealsLoading.value = true;
@@ -350,15 +394,15 @@ const loadMetrics = async () => {
 	} finally { metricsLoading.value = false; }
 };
 const refreshAll = async () => { await Promise.all([loadQueue(), loadRestrictionAppeals(), loadAbuseSignals(), loadMetrics()]); };
-const loadMediaRecords = async () => {
-	mediaRecords.value = [];
-	if (!selected.value || !ownsSelected.value || !evidence.value?.message) return;
-	try {
-		const response = await ModerationService.moderationMediaRecords(selected.value.uid);
-		mediaRecords.value = response.data.media_records || [];
-	} catch (error) {
-		if (error.response?.status !== 403) flash('Не удалось загрузить состояние moderation media.', 'error');
-	}
+const loadMediaRecords = async (token = captureCase()) => {
+  if (!isCurrentCase(token) || !evidence.value?.message) return;
+  mediaRecords.value = [];
+  try {
+    const response = await ModerationService.moderationMediaRecords(token.uid);
+    if (isCurrentCase(token)) mediaRecords.value = response.data.media_records || [];
+  } catch (error) {
+    if (handleCaseError(token, error) && error.response?.status !== 403) flash('Не удалось загрузить состояние moderation media.', 'error');
+  }
 };
 const setEvidenceMediaStatus = (index, value) => {
 	const file = evidence.value?.message?.media_metadata?.files?.[index];
@@ -367,38 +411,49 @@ const setEvidenceMediaStatus = (index, value) => {
 	else delete file.moderation_status;
 };
 const quarantineMedia = async (index) => {
-	if (!selected.value || mediaReason.value.trim().length < 3) return;
-	mediaBusy.value = true;
+  const token = captureCase();
+  if (!token || mediaBusy.value || !evidenceMediaFiles.value[index] || mediaReason.value.trim().length < 3) return;
+  mediaBusy.value = true;
 	try {
-		await ModerationService.quarantineModerationMedia(selected.value.uid, index, { reason: mediaReason.value.trim() });
+		await ModerationService.quarantineModerationMedia(token.uid, index, { reason: mediaReason.value.trim() });
+    if (!isCurrentCase(token)) return;
 		setEvidenceMediaStatus(index, 'quarantined');
-		await Promise.all([loadMediaRecords(), loadAudit()]);
+		await Promise.all([loadMediaRecords(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash('Вложение помещено в приватный quarantine storage.');
 	} catch (error) {
+    if (!handleCaseError(token, error)) return;
 		const type = error.response?.data?.detail?.error_type;
 		const messages = { moderation_media_not_local_upload: 'Можно карантинить только локальные /uploads вложения.', moderation_media_file_missing: 'Исходный файл уже недоступен.', moderation_authority_insufficient: 'Недостаточно authority для действия над этим Account.' };
 		flash(messages[type] || 'Не удалось поместить вложение в карантин.', 'error');
 	} finally { mediaBusy.value = false; }
 };
 const restoreMedia = async (record) => {
-	mediaBusy.value = true;
+  const token = captureCase();
+  if (!token || mediaBusy.value || !mediaRecords.value.some(item => item.uid === record.uid)) return;
+  mediaBusy.value = true;
 	try {
-		await ModerationService.restoreModerationMedia(selected.value.uid, record.uid);
+		await ModerationService.restoreModerationMedia(token.uid, record.uid);
+    if (!isCurrentCase(token)) return;
 		setEvidenceMediaStatus(record.attachment_index, null);
-		await Promise.all([loadMediaRecords(), loadAudit()]);
+		await Promise.all([loadMediaRecords(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash('Вложение восстановлено в публичное хранилище.');
-	} catch { flash('Не удалось восстановить вложение.', 'error'); }
+	} catch (error) { if (handleCaseError(token, error)) flash('Не удалось восстановить вложение.', 'error'); }
 	finally { mediaBusy.value = false; }
 };
 const removeMedia = async (record) => {
-	if (mediaReason.value.trim().length < 3) return;
-	mediaBusy.value = true;
+  const token = captureCase();
+  if (!token || mediaBusy.value || !mediaRecords.value.some(item => item.uid === record.uid) || mediaReason.value.trim().length < 3) return;
+  mediaBusy.value = true;
 	try {
-		await ModerationService.removeModerationMedia(selected.value.uid, record.uid, { reason: mediaReason.value.trim() });
+		await ModerationService.removeModerationMedia(token.uid, record.uid, { reason: mediaReason.value.trim() });
+    if (!isCurrentCase(token)) return;
 		setEvidenceMediaStatus(record.attachment_index, 'removed');
-		await Promise.all([loadMediaRecords(), loadAudit()]);
+		await Promise.all([loadMediaRecords(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash('Вложение удалено из публичной выдачи; evidence copy сохранена по retention policy.');
-	} catch { flash('Не удалось удалить вложение из публичной выдачи.', 'error'); }
+	} catch (error) { if (handleCaseError(token, error)) flash('Не удалось удалить вложение из публичной выдачи.', 'error'); }
 	finally { mediaBusy.value = false; }
 };
 
@@ -412,24 +467,28 @@ const loadAIConfig = async () => {
 		if (error.response?.status !== 403) flash('Не удалось получить конфигурацию AI-copilot.', 'error');
 	}
 };
-const loadAIAssessments = async () => {
-	aiAssessments.value = [];
-	if (!selected.value || !ownsSelected.value || !aiVisible.value) return;
-	try {
-		const response = await ModerationService.moderationAIAssessments(selected.value.uid, { limit: 10 });
-		aiAssessments.value = response.data.assessments || [];
-	} catch (error) {
-		if (error.response?.status !== 403) flash('Не удалось загрузить историю AI-рекомендаций.', 'error');
-	}
+const loadAIAssessments = async (token = captureCase()) => {
+  if (!isCurrentCase(token) || !aiVisible.value) return;
+  aiAssessments.value = [];
+  try {
+    const response = await ModerationService.moderationAIAssessments(token.uid, { limit: 10 });
+    if (isCurrentCase(token)) aiAssessments.value = response.data.assessments || [];
+  } catch (error) {
+    if (handleCaseError(token, error) && error.response?.status !== 403) flash('Не удалось загрузить историю AI-рекомендаций.', 'error');
+  }
 };
 const requestAIAssessment = async () => {
-	if (!selected.value || !ownsSelected.value) return;
-	aiBusy.value = true;
+  const token = captureCase();
+  if (!token || aiBusy.value) return;
+  aiBusy.value = true;
 	try {
-		await ModerationService.createModerationAIAssessment(selected.value.uid);
-		await Promise.all([loadAIAssessments(), loadAudit()]);
+		await ModerationService.createModerationAIAssessment(token.uid);
+    if (!isCurrentCase(token)) return;
+		await Promise.all([loadAIAssessments(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash('AI-рекомендация готова. Решение остаётся за модератором.');
 	} catch (error) {
+    if (!handleCaseError(token, error)) return;
 		const type = error.response?.data?.detail?.error_type;
 		const messages = {
 			moderation_ai_not_configured: 'AI-провайдер не настроен.',
@@ -441,15 +500,21 @@ const requestAIAssessment = async () => {
 	} finally { aiBusy.value = false; }
 };
 const recordAIOutcome = async (item, outcome) => {
-	aiBusy.value = true;
+  const token = captureCase();
+  if (!token || aiBusy.value || !aiAssessments.value.some(assessment => assessment.uid === item.uid)) return;
+  aiBusy.value = true;
 	try {
-		await ModerationService.setModerationAIOutcome(selected.value.uid, item.uid, { outcome });
-		await Promise.all([loadAIAssessments(), loadAudit()]);
+		await ModerationService.setModerationAIOutcome(token.uid, item.uid, { outcome });
+    if (!isCurrentCase(token)) return;
+		await Promise.all([loadAIAssessments(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash(outcome === 'rejected' ? 'AI-рекомендация отклонена.' : 'Результат AI-рекомендации сохранён.');
-	} catch { flash('Не удалось сохранить результат AI-рекомендации.', 'error'); }
+	} catch (error) { if (handleCaseError(token, error)) flash('Не удалось сохранить результат AI-рекомендации.', 'error'); }
 	finally { aiBusy.value = false; }
 };
 const useAISuggestion = async (item, outcome) => {
+  const token = captureCase();
+  if (!token || aiBusy.value || !aiAssessments.value.some(assessment => assessment.uid === item.uid)) return;
 	if (!item.suggested_capability || !item.suggested_duration_minutes) return;
 	if (!restrictionCapabilities.value.includes(item.suggested_capability)) {
 		flash('Предложенную AI возможность нельзя применить с вашими текущими полномочиями.', 'error');
@@ -461,6 +526,7 @@ const useAISuggestion = async (item, outcome) => {
 	restriction.reason_code = selected.value?.category ? `${selected.value.category}_abuse` : 'policy_violation';
 	restriction.public_explanation = item.summary;
 	await recordAIOutcome(item, outcome);
+  if (!isCurrentCase(token)) return;
 	flash(outcome === 'accepted' ? 'AI-предложение перенесено в черновик санкции. Проверьте его перед применением.' : 'AI-предложение взято за основу. Отредактируйте черновик перед применением.');
 };
 const resetRestrictionDraft = () => {
@@ -470,32 +536,30 @@ const resetRestrictionDraft = () => {
 	restriction.reason_code = selected.value?.category ? `${selected.value.category}_abuse` : '';
 	restriction.public_explanation = '';
 };
-const loadTargetRestrictions = async () => {
-	targetRestrictions.value = [];
-	const targetUid = selected.value?.target?.account_uid;
-	if (!targetUid || !ownsSelected.value) return;
-	try {
-		const response = await ModerationService.targetRestrictions(targetUid, { include_inactive: true, limit: 50 });
-		targetRestrictions.value = response.data.restrictions || [];
-	} catch { targetRestrictions.value = []; }
+const loadTargetRestrictions = async (token = captureCase()) => {
+  if (!isCurrentCase(token) || !token.targetUid) return;
+  targetRestrictions.value = [];
+  try {
+    const response = await ModerationService.targetRestrictions(token.targetUid, { include_inactive: true, limit: 50 });
+    if (isCurrentCase(token)) targetRestrictions.value = response.data.restrictions || [];
+  } catch (error) { if (handleCaseError(token, error)) targetRestrictions.value = []; }
 };
-const selectReport = (report) => {
-	selected.value = report;
-	evidence.value = null;
-	audit.value = [];
-	targetRestrictions.value = [];
-	aiAssessments.value = [];
-	mediaRecords.value = [];
-	decision.public_explanation = '';
-	cancelRevoke();
-	resetRestrictionDraft();
-	if (report.assigned_to_account_uid === currentAccountUid.value) {
-		loadAudit();
-		loadTargetRestrictions();
-		loadAIAssessments();
-	}
+const selectReport = report => {
+  selected.value = report;
+  const token = captureCase();
+  if (token) {
+    loadAudit(token);
+    loadTargetRestrictions(token);
+    loadAIAssessments(token);
+  }
 };
-const replaceSelected = (report) => { selected.value = report; const index = reports.value.findIndex((item) => item.uid === report.uid); if (index >= 0) reports.value[index] = report; };
+const replaceSelected = (report, token) => {
+  if (!isCurrentCase(token) || report.uid !== token.uid) return false;
+  selected.value = report;
+  const index = reports.value.findIndex(item => item.uid === report.uid);
+  if (index >= 0) reports.value[index] = report;
+  return true;
+};
 
 const selectAppeal = (appeal) => {
 	selectedAppeal.value = appeal;
@@ -552,46 +616,83 @@ const resolveRestrictionAppeal = async () => {
 };
 
 const claim = async () => {
-	busy.value = true;
-	try { const response = await ModerationService.claimTrustSafetyReport(selected.value.uid); replaceSelected(response.data.report); await Promise.all([loadAudit(), loadTargetRestrictions(), loadAIAssessments()]); flash('Жалоба закреплена за вами.'); }
-	catch (error) { flash(error.response?.data?.detail?.error_type === 'trust_safety_report_already_claimed' ? 'Жалобу уже взял другой модератор.' : 'Не удалось взять жалобу.', 'error'); await loadQueue(); }
-	finally { busy.value = false; }
+  const token = captureCase(false);
+  if (!token || busy.value || selected.value.assigned_to_account_uid) return;
+  busy.value = true;
+  try {
+    const response = await ModerationService.claimTrustSafetyReport(token.uid);
+    if (!replaceSelected(response.data.report, token)) { await loadQueue(); return; }
+    const claimed = captureCase();
+    if (claimed) await Promise.all([loadAudit(claimed), loadTargetRestrictions(claimed), loadAIAssessments(claimed)]);
+    if (isCurrentCase(claimed)) flash('Жалоба закреплена за вами.');
+  } catch (error) {
+    if (handleCaseError(token, error)) flash(error.response?.data?.detail?.error_type === 'trust_safety_report_already_claimed' ? 'Жалобу уже взял другой модератор.' : 'Не удалось взять жалобу.', 'error');
+    await loadQueue();
+  } finally { busy.value = false; }
 };
 const release = async () => {
-	busy.value = true;
-	try { const response = await ModerationService.releaseTrustSafetyReport(selected.value.uid); replaceSelected(response.data.report); evidence.value = null; audit.value = []; targetRestrictions.value = []; aiAssessments.value = []; mediaRecords.value = []; flash('Жалоба возвращена в общую очередь.'); }
-	catch { flash('Не удалось освободить жалобу.', 'error'); }
-	finally { busy.value = false; }
+  const token = captureCase();
+  if (!token || busy.value) return;
+  busy.value = true;
+  // Hide data immediately, without cancelling a write that may already reach the server.
+  releasingUid.value = token.uid;
+  const releaseToken = captureCase(false);
+  try {
+    const response = await ModerationService.releaseTrustSafetyReport(token.uid);
+    if (replaceSelected(response.data.report, releaseToken)) flash('Жалоба возвращена в общую очередь.');
+    else await loadQueue();
+  } catch (error) {
+    if (handleCaseError(releaseToken, error)) { loseCase(releaseToken); flash('Не удалось освободить жалобу.', 'error'); }
+    await loadQueue();
+  } finally { releasingUid.value = null; busy.value = false; }
 };
 const loadEvidence = async () => {
-	busy.value = true;
-	try { const response = await ModerationService.trustSafetyEvidence(selected.value.uid); evidence.value = response.data.evidence; await Promise.all([loadAudit(), loadMediaRecords()]); }
-	catch { flash('Evidence доступен только владельцу claim.', 'error'); }
-	finally { busy.value = false; }
+  const token = captureCase();
+  if (!token || busy.value) return;
+  busy.value = true;
+  try {
+    const response = await ModerationService.trustSafetyEvidence(token.uid);
+    if (!isCurrentCase(token)) return;
+    evidence.value = response.data.evidence;
+    await Promise.all([loadAudit(token), loadMediaRecords(token)]);
+  } catch (error) {
+    if (isCurrentCase(token) && [401,403,404].includes(error.response?.status)) {
+      loseCase(token);
+      flash('Evidence доступен только владельцу claim.', 'error');
+      await loadQueue();
+    } else if (handleCaseError(token, error)) flash('Не удалось загрузить evidence.', 'error');
+  } finally { busy.value = false; }
 };
-const loadAudit = async () => {
-	if (!selected.value) return;
-	try { const response = await ModerationService.trustSafetyAudit(selected.value.uid); audit.value = response.data.events || []; } catch { audit.value = []; }
+const loadAudit = async (token = captureCase()) => {
+  if (!isCurrentCase(token)) return;
+  try {
+    const response = await ModerationService.trustSafetyAudit(token.uid);
+    if (isCurrentCase(token)) audit.value = response.data.events || [];
+  } catch (error) { if (handleCaseError(token, error)) audit.value = []; }
 };
 const createRestriction = async () => {
-	if (!selected.value?.target?.account_uid) return;
+	const token = captureCase();
+  if (!token || !token.targetUid || busy.value) return;
 	busy.value = true;
 	try {
 		const payload = {
-			target_account_uid: selected.value.target.account_uid,
+			target_account_uid: token.targetUid,
 			capability: restriction.capability,
 			scope_type: restriction.scope_type,
 			scope_uid: restriction.scope_type === 'space' ? selected.value.source_space_uid : null,
 			reason_code: restriction.reason_code,
 			public_explanation: restriction.public_explanation,
 			duration_minutes: restriction.duration === 'permanent' ? null : Number(restriction.duration),
-			report_uid: selected.value.uid,
+			report_uid: token.uid,
 		};
 		await ModerationService.createRestriction(payload);
+    if (!isCurrentCase(token)) return;
 		resetRestrictionDraft();
-		await Promise.all([loadTargetRestrictions(), loadAudit()]);
+		await Promise.all([loadTargetRestrictions(token), loadAudit(token)]);
+    if (!isCurrentCase(token)) return;
 		flash('Ограничение применено. Жалоба остаётся открытой до явного решения.');
 	} catch (error) {
+    if (!handleCaseError(token, error)) return;
 		const type = error.response?.data?.detail?.error_type;
 		const messages = {
 			moderation_authority_insufficient: 'Нельзя ограничить Account с равным или более высоким уровнем полномочий.',
@@ -606,24 +707,41 @@ const createRestriction = async () => {
 const startRevoke = (uid) => { revokeUid.value = uid; revokeReason.value = ''; };
 const cancelRevoke = () => { revokeUid.value = null; revokeReason.value = ''; };
 const revokeRestriction = async () => {
-	if (!revokeUid.value) return;
+	const token = captureCase();
+  const uid = revokeUid.value;
+  if (!token || busy.value || !uid || !targetRestrictions.value.some(item => item.uid === uid)) return;
 	busy.value = true;
 	try {
-		await ModerationService.revokeRestriction(revokeUid.value, revokeReason.value);
+		await ModerationService.revokeRestriction(uid, revokeReason.value);
+    if (!isCurrentCase(token)) return;
 		cancelRevoke();
-		await loadTargetRestrictions();
+		await loadTargetRestrictions(token);
+    if (!isCurrentCase(token)) return;
 		flash('Ограничение снято; история решения сохранена.');
 	} catch (error) {
+    if (!handleCaseError(token, error)) return;
 		const type = error.response?.data?.detail?.error_type;
 		flash(type === 'moderation_authority_insufficient' ? 'Недостаточный уровень полномочий для снятия этой санкции.' : 'Не удалось снять ограничение.', 'error');
 	} finally { busy.value = false; }
 };
 const decide = async () => {
-	busy.value = true;
-	try { const response = await ModerationService.decideTrustSafetyReport(selected.value.uid, { ...decision }); replaceSelected(response.data.report); await loadAudit(); flash(decision.status === 'escalated' ? 'Жалоба эскалирована.' : 'Решение сохранено.'); await loadQueue(); }
-	catch (error) { const type = error.response?.data?.detail?.error_type; flash(type === 'trust_safety_claim_required' ? 'Claim больше не принадлежит вам.' : 'Не удалось сохранить решение.', 'error'); }
-	finally { busy.value = false; }
+  const token = captureCase();
+  if (!token || busy.value) return;
+  busy.value = true;
+  const payload = { ...decision };
+  try {
+    const response = await ModerationService.decideTrustSafetyReport(token.uid, payload);
+    if (replaceSelected(response.data.report, token)) flash(payload.status === 'escalated' ? 'Жалоба эскалирована.' : 'Решение сохранено.');
+    await loadQueue();
+  } catch (error) {
+    if (handleCaseError(token, error)) flash('Не удалось сохранить решение.', 'error');
+  } finally { busy.value = false; }
 };
+watch([caseKey, ownsSelected], ([key, claimed]) => {
+  if (caseScope.select(key, claimed)) clearCaseData();
+}, { flush: 'sync' });
+watch(canModerate, allowed => { if (!allowed) { queueGeneration++; reports.value = []; selected.value = null; } }, { flush: 'sync' });
+onBeforeUnmount(() => { scopeMounted = false; caseScope.select(null, false); queueGeneration++; });
 
 watch(() => decision.status, (value) => { if (value === 'escalated') decision.resolution_code = 'needs_platform_action'; else if (decision.resolution_code === 'needs_platform_action') decision.resolution_code = value === 'dismissed' ? 'no_violation' : 'handled'; });
 watch(() => selected.value?.source_space_uid, (value) => { if (!value && restriction.scope_type === 'space') restriction.scope_type = 'platform'; });
