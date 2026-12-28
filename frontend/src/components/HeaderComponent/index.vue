@@ -20,7 +20,13 @@
 			</div>
 		</div>
 	</header>
-	<nav v-if="isAuthenticated" class="mobile-nav" aria-label="Мобильная навигация"><RouterLink :to="{ name: 'chats' }"><i class="fas fa-comments"></i><span>Пространства</span></RouterLink><RouterLink :to="{ name: 'people' }"><i class="fas fa-user-group"></i><span>Люди</span></RouterLink><RouterLink :to="{ name: 'messenger' }"><i class="fas fa-envelope"></i><span>Чаты</span></RouterLink><RouterLink :to="{ name: 'notifications' }"><i class="far fa-bell"></i><span>Активность</span></RouterLink><RouterLink :to="profileRoute"><i class="fas fa-user-circle"></i><span>Профиль</span></RouterLink></nav>
+	<nav v-if="isAuthenticated" class="mobile-nav" aria-label="Мобильная навигация">
+		<RouterLink :to="{ name: 'chats' }" aria-label="Пространства"><i class="fas fa-comments" aria-hidden="true"></i><span class="nav-label-full" aria-hidden="true">Пространства</span><span class="nav-label-short" aria-hidden="true">Места</span></RouterLink>
+		<RouterLink :to="{ name: 'people' }" aria-label="Люди"><i class="fas fa-user-group" aria-hidden="true"></i><span>Люди</span></RouterLink>
+		<RouterLink :to="{ name: 'messenger' }" aria-label="Чаты"><i class="fas fa-envelope" aria-hidden="true"></i><span>Чаты</span></RouterLink>
+		<RouterLink :to="{ name: 'notifications' }" aria-label="Активность"><i class="far fa-bell" aria-hidden="true"></i><span class="nav-label-full" aria-hidden="true">Активность</span><span class="nav-label-short" aria-hidden="true">Актив.</span></RouterLink>
+		<RouterLink :to="profileRoute" aria-label="Профиль"><i class="fas fa-user-circle" aria-hidden="true"></i><span>Профиль</span></RouterLink>
+	</nav>
 </template>
 <script setup>
 import { computed, onMounted, ref } from 'vue';

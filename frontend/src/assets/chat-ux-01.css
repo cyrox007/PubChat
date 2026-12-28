@@ -3,7 +3,7 @@
 .app-shell--conversation .app-content.container {max-width:none;padding-inline:0;margin-top:0}
 .app-shell--conversation :is(.dm-shell,.space-shell) {height:calc(100dvh - 3.75rem);min-height:0;border:0;border-radius:0;box-shadow:none}
 .app-shell--conversation .dm-shell {grid-template-columns: minmax(17rem, 20rem) minmax(0, 1fr)}
-.app-shell--conversation .dm-list h1 {font-size:1.45rem;font-weight:750}
+.app-shell--conversation .dm-list h1 {font-size:1.45rem;font-weight:750;color:var(--ui-text)}
 .app-shell--conversation .dm-list__header {min-height:64px;align-items:center;gap:8px;flex-wrap:wrap}
 .app-shell--conversation .dm-search {min-height:44px;border-radius:12px}
 .dm-search:focus-within {outline:2px solid var(--ui-primary);outline-offset:1px}
@@ -68,7 +68,7 @@
   .app-shell--conversation .space-header h1 {max-width:100%;font-size:1rem}
   .app-shell--conversation .space-header .connection-chip {max-width:100%;min-height:18px;font-size:.75rem}
   .app-shell--conversation .space-nav:not(.active) {visibility:hidden;pointer-events:none}
-  .app-shell .mobile-nav a {color:var(--ui-text-muted);font-size:.72rem;white-space:normal;overflow-wrap:anywhere;min-height:48px}
+  .app-shell .mobile-nav a {color:var(--ui-text-muted);font-size:.72rem;white-space:nowrap;min-height:48px;min-width:0}
   .app-shell--conversation:not(.app-shell--detail) .brand .brand-name {display:inline;font-size:1rem}
   .app-shell .mobile-nav a.router-link-active {color:var(--ui-primary)}
   html.pubchat-chat-viewport .app-shell--detail > .app-topbar,
@@ -79,4 +79,11 @@
   .app-shell--conversation .dm-privacy {max-height: min(30vh,180px)}
   .app-shell--conversation .dm-privacy .conversation-encryption__summary {padding:2px 6px;gap:4px}
   .app-shell--conversation .dm-privacy .conversation-encryption__copy strong {overflow-wrap:anywhere}
+}
+
+.app-shell .mobile-nav .nav-label-short {display:none}
+.app-shell .mobile-nav a > span {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width:430px) {
+  .app-shell .mobile-nav .nav-label-full {display:none}
+  .app-shell .mobile-nav .nav-label-short {display:block}
 }

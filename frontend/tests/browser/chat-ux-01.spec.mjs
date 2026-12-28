@@ -118,6 +118,18 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     }
     await page.getByRole('button',{name:'Включить тёмную тему'}).click();
     await page.setViewportSize({width:1440,height:900});
+    if (!baseline) {
+      // The dark detail view used to inherit a light-theme heading colour.
+      const contrast = await page.locator('.dm-list h1').evaluate(el => {
+        const luminance = value => value.match(/[\d.]+/g).slice(0,3).map(Number)
+          .map(v => v/255).map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4)
+          .reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+        const fg=luminance(getComputedStyle(el).color);
+        const bg=luminance(getComputedStyle(el.closest('.dm-list')).backgroundColor);
+        return (Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05);
+      });
+      expect(contrast).toBeGreaterThanOrEqual(4.5);
+    }
     await shot('dm-desktop-dark-1440');
     for (const width of [320,344,390,430]) { await page.setViewportSize({width,height:844}); await expect(page.locator('.dm-conversation')).toBeVisible(); await shot(`dm-mobile-${width}`); }
     await page.setViewportSize({width:390,height:844});
@@ -127,7 +139,19 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
     await expect(page.locator('.conversation-card').first()).toBeFocused();
     await page.getByRole('button',{name:'Непрочитанные'}).click();
-    await shot('dm-list-390');
+    for (const width of [320,344,390,430]) {
+      await page.setViewportSize({width,height:844});
+      const nav=page.getByRole('navigation',{name:'Мобильная навигация'});
+      for (const name of ['Пространства','Люди','Чаты','Активность','Профиль']) {
+        const link=nav.getByRole('link',{name,exact:true});
+        await expect(link).toBeVisible();
+        const label=await link.locator('span:visible').evaluate(el=>({width:el.clientWidth,scroll:el.scrollWidth,height:el.getBoundingClientRect().height,line:Number.parseFloat(getComputedStyle(el).lineHeight)}));
+        expect(label.scroll).toBeLessThanOrEqual(label.width+1);
+        expect(label.height).toBeLessThanOrEqual(label.line+1);
+      }
+      await shot(`dm-list-${width}`);
+    }
+    await page.setViewportSize({width:390,height:844});
     await page.locator('.conversation-card').first().click();
     await expect(input).toHaveValue('Не отправленный текст А');
     await page.getByRole('button',{name:'Назад к разговорам'}).click();
