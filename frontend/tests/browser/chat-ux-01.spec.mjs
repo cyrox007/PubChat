@@ -33,7 +33,11 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     for (const [width,height] of [[1280,720],[1366,768],[1440,900],[1920,1080]]) {
       await page.setViewportSize({width,height});
       await expect(page.locator('.desktop-nav')).toBeVisible();
-      if (!baseline) await expect(page.locator('.space-panel')).toBeHidden();
+      if (!baseline) {
+        await expect(page.locator('.space-panel')).toBeHidden();
+        await expect(page.getByRole('button',{name:'Назад к пространствам'})).toBeHidden();
+      }
+      await expect(page.getByRole('heading',{name:'Дизайн PubChat — тест'})).toBeVisible();
       await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1);
       await shot(`space-desktop-${width}`);
     }
