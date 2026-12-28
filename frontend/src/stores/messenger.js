@@ -1,3 +1,4 @@
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import RealtimeService from '@/API/RealtimeService';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
 import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
@@ -457,7 +458,7 @@ export default {
 						type: data.error_type === 'dm_not_allowed' ? 'privacy' : 'error',
 						message: data.error_type === 'dm_not_allowed'
 							? 'Этот человек принимает личные сообщения только в выбранном им режиме общения.'
-							: 'Не удалось выполнить действие.',
+							: uploadErrorNotice(data.error_type) || 'Не удалось выполнить действие.',
 					});
 					break;
 				default:
@@ -503,7 +504,7 @@ export default {
 					cryptoCapable = await hasPeerCryptoDevices(messageData.receiver_uid);
 				} catch (error) {
 					commit('SET_REALTIME_NOTICE', { type: 'error', message: 'Не удалось проверить защищённую доставку вложения.' });
-					throw error;
+					throw new Error('e2ee_attachment_check_failed');
 				}
 				if (cryptoCapable) {
 					try {
@@ -525,7 +526,7 @@ export default {
 							type: 'error',
 							message: 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.',
 						});
-						throw error;
+						throw new Error('e2ee_attachment_send_failed');
 					}
 				}
 			}

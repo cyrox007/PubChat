@@ -15,6 +15,8 @@
       </div>
     </div>
 
+    <p v-if="attachmentError" role="alert" class="composer__disabled">{{ attachmentError }}</p>
+    <p v-if="preparingFiles" role="status">Подготовка файлов…</p>
     <div v-if="isRecording" class="recorder">
       <span class="recorder__dot"></span>
       <strong>{{ recordingKind === 'voice' ? 'Голосовое' : 'Видео' }}</strong>
@@ -29,16 +31,16 @@
       <VideoMessage v-else :src="recordedMedia.url" :duration="recordedMedia.duration" />
       <div class="recorded-preview__actions">
         <button type="button" class="icon-btn danger" aria-label="Удалить запись" @click="clearRecording"><i class="fas fa-trash"></i></button>
-        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending || preparingFiles" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </div>
     </div>
 
     <div v-else class="composer__bar">
       <button type="button" class="icon-btn" aria-label="Эмодзи" @click="toggleEmojiPicker"><i class="fas fa-smile"></i></button>
-      <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled || sending" @keydown.enter.prevent="prepareMessage" />
-      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending" @click="selectFile"><i class="fas fa-paperclip"></i></button>
+      <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled || sending || preparingFiles" @keydown.enter.prevent="prepareMessage" />
+      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || preparingFiles" @click="selectFile"><i class="fas fa-paperclip"></i></button>
       <template v-if="hasOutgoingContent">
-        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || preparingFiles" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </template>
       <template v-else>
         <button type="button" class="icon-btn" :class="{ active: recordingKind === 'voice' }" aria-label="Записать голосовое" @click="startRecording('voice')"><i class="fas fa-microphone"></i></button>
@@ -46,7 +48,7 @@
       </template>
     </div>
 
-    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
+    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.heic,.heif,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
     <EmojiPicker @emoji-selected="insertEmoji" :is-show="isEmojiPickerVisible" />
     <p v-if="isDisabled" class="composer__disabled">Отправка сообщений ограничена.</p>
   </section>
@@ -55,6 +57,7 @@
 <script setup>
 import { computed, nextTick, onUnmounted, ref } from 'vue';
 import imageCompression from 'browser-image-compression';
+import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage } from '@/utils/chatAttachmentImages';
 import EmojiPicker from './EmojiPicker.vue';
 import VoiceMessage from '@/components/Message/VoiceMessage.vue';
 import VideoMessage from '@/components/Message/VideoMessage.vue';
@@ -86,9 +89,12 @@ const analyser = ref(null);
 const audioLevel = ref(0);
 const waveformSamples = ref([]);
 const sending = ref(false);
+const attachmentError = ref('');
+const preparingFiles = ref(false);
+let disposed = false;
 
 const allowedMimeTypes = [
-  'image/jpeg','image/png','image/gif','image/webp','video/mp4','video/webm','video/ogg',
+  'image/jpeg','image/png','image/gif','image/webp',...HEIF_TYPES,'video/mp4','video/webm','video/ogg',
   'audio/mpeg','audio/wav','audio/ogg','audio/webm','application/pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -102,16 +108,33 @@ const getFileIcon = (type = '') => type.startsWith('video/') ? 'fas fa-file-vide
 const truncate = (text,length) => String(text || '').length > length ? `${String(text).slice(0,length)}…` : String(text || '');
 const formatTime = (seconds) => { const value = Math.max(0,Math.floor(Number(seconds)||0)); return `${Math.floor(value/60)}:${String(value%60).padStart(2,'0')}`; };
 
-const compressImage = async (file) => {
-  try {
-    const result = await imageCompression(file,{ maxSizeMB:1,maxWidthOrHeight:1600,useWebWorker:true,fileType:'image/webp' });
-    return new File([result],file.name.replace(/\.[^.]+$/,'.webp'),{ type:'image/webp' });
-  } catch (_) { return file; }
-};
+const compressImage = file => imageCompression(file,{ maxSizeMB:1,maxWidthOrHeight:1600,useWebWorker:true,fileType:'image/webp' });
 const handleFileUpload = async (event) => {
-  const incoming = Array.from(event.target.files || []).filter((file) => allowedMimeTypes.includes(file.type) && file.size <= 10*1024*1024);
-  for (const file of incoming) selectedFiles.value.push(isImage(file) ? await compressImage(file) : file);
-  event.target.value = '';
+  const target = event.target;
+  const incoming = Array.from(target.files || []);
+  target.value = '';
+  if (disposed || preparingFiles.value || props.isDisabled) return;
+  attachmentError.value = '';
+  preparingFiles.value = true;
+  const errors = new Set();
+  try {
+    for (const file of incoming) {
+      if (disposed) break;
+      if (!file.size || file.size > MAX_CHAT_FILE_BYTES) { errors.add('Файл превышает допустимый размер 10 МБ или пуст.'); continue; }
+      if (!allowedMimeTypes.includes(file.type)) { errors.add('Этот тип файла не поддерживается. Для фото выберите JPEG или PNG.'); continue; }
+      if (selectedFiles.value.length >= MAX_CHAT_FILES) { errors.add('Слишком много файлов в одном сообщении.'); break; }
+      try {
+        const prepared = isImage(file) ? await prepareChatImage(file, compressImage) : file;
+        if (disposed) break;
+        if (selectedFiles.value.reduce((sum, item) => sum + item.size, 0) + prepared.size > MAX_CHAT_TOTAL_BYTES) { errors.add('Общий размер файлов в сообщении превышает 25 МБ.'); continue; }
+        selectedFiles.value.push(prepared);
+      } catch (error) {
+        errors.add(HEIF_TYPES.includes(file.type) ? 'Не удалось преобразовать HEIC/HEIF. Выберите JPEG или PNG.' : 'Не удалось прочитать файл. Выберите другой файл.');
+      }
+    }
+  } finally {
+    if (!disposed) { attachmentError.value = [...errors].join(' '); preparingFiles.value = false; }
+  }
 };
 const removeFile = (index) => selectedFiles.value.splice(index,1);
 
@@ -205,7 +228,7 @@ const determineContentType = () => {
   return 'text';
 };
 const prepareMessage = async () => {
-  if (props.isDisabled || sending.value || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
+  if (props.isDisabled || sending || preparingFiles.value || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   sending.value = true;
   try {
     const type = determineContentType();
@@ -227,10 +250,10 @@ const prepareMessage = async () => {
     selectedFiles.value = [];
     clearRecording();
     clearReply();
-  } finally { sending.value = false; }
+  } catch { attachmentError.value = 'Не удалось подготовить файл к отправке. Повторите попытку.'; } finally { sending.value = false; }
 };
 
-onUnmounted(() => { if (isRecording.value) cancelRecording(); else teardownCapture(); clearRecording(); });
+onUnmounted(() => { disposed = true; if (isRecording.value) cancelRecording(); else teardownCapture(); clearRecording(); });
 </script>
 
 <style scoped>

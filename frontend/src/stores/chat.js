@@ -1,3 +1,4 @@
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import UsersService from '@/API/UsersService';
 import RealtimeService from '@/API/RealtimeService';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
@@ -401,7 +402,7 @@ export default {
                     if (data.frontId) commit('SET_MESSAGE_STATUS', { frontId: data.frontId, status: 'error' });
 					commit('setRealtimeNotice', {
 						type: 'error',
-						message: 'Действие не выполнено. Попробуйте ещё раз.',
+						message: uploadErrorNotice(data.error_type) || 'Действие не выполнено. Попробуйте ещё раз.',
 					});
 					break;
 				default:

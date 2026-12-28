@@ -301,9 +301,12 @@ const handleSendMessage = async (messageData) => {
 		status: 'sending',
 	    });
     } catch (error) {
-        store.commit('messenger/SET_REALTIME_NOTICE', {
-            type: 'warning', message: error.message || 'Сообщение не отправлено.',
-        });
+        // The encrypted-media action already supplied a safe, explicit notice.
+        if (!['e2ee_attachment_check_failed', 'e2ee_attachment_send_failed'].includes(error?.message)) {
+            store.commit('messenger/SET_REALTIME_NOTICE', {
+                type: 'warning', message: 'Сообщение не отправлено. Повторите попытку.',
+            });
+        }
     }
 	await nextTick();
 	scrollToLatest();
