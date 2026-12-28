@@ -493,8 +493,16 @@ async def run_web_push_delivery_worker(
 
             delivered = 0
             retryable_failure = False
+            reply_cancelled = False
             last_failure = "push_delivery_failed"
             for target in targets:
+                if is_reply:
+                    async with session_factory() as db:
+                        preference = await db.get(MessageNotificationPreference, claim.account_uid)
+                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                        reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
+                    if reply_cancelled:
+                        break
                 try:
                     await provider.send(target, payload_for_claim)
                     delivered += 1
@@ -508,8 +516,13 @@ async def run_web_push_delivery_worker(
 
             if delivered:
                 async with session_factory() as db:
-                    await _finish_claim(db, claim, status="delivered", now=current)
+                    await _finish_claim(db, claim, status="delivered", now=current,
+                                        failure="space_reply_no_longer_eligible" if reply_cancelled else None)
                 stats.delivered += 1
+            elif reply_cancelled:
+                async with session_factory() as db:
+                    await _finish_claim(db, claim, status="suppressed", now=current, failure="space_reply_no_longer_eligible")
+                stats.suppressed += 1
             elif retryable_failure:
                 async with session_factory() as db:
                     retrying = await _retry_claim(db, claim, now=current, failure=last_failure)

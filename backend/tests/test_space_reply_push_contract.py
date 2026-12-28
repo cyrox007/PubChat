@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 from components.notification.model import UserNotification
@@ -55,21 +55,25 @@ class SpaceReplyPushContractTests(unittest.TestCase):
             session.execute.assert_not_awaited()
         asyncio.run(go())
 
-    def test_cross_room_or_self_reply_never_routes_to_an_account(self):
+    def test_noncanonical_reply_pair_never_writes_or_notifies(self):
         async def go():
-            room, sender = uuid4(), uuid4()
-            async def check(parent):
-                session = SimpleNamespace(get=AsyncMock(return_value=parent), execute=AsyncMock())
-                result = await queue_space_reply(
-                    session, room_uid=room, sender_legacy_uid=sender,
-                    formatted_message={
-                        "uid": str(uuid4()), "reply_to": {"uid": str(uuid4())},
-                    },
-                )
-                self.assertIsNone(result)
-                session.execute.assert_not_awaited()
-            await check(SimpleNamespace(room_uid=uuid4(), author_uid=uuid4()))
-            await check(SimpleNamespace(room_uid=room, author_uid=sender))
+            room, sender, parent, message = uuid4(), uuid4(), uuid4(), uuid4()
+            result = MagicMock()
+            result.one_or_none.return_value = None
+            session = SimpleNamespace(execute=AsyncMock(return_value=result), commit=AsyncMock())
+            self.assertIsNone(await queue_space_reply(
+                session, room_uid=room, sender_legacy_uid=sender,
+                formatted_message={"uid": str(message), "reply_to": {"uid": str(parent)}},
+            ))
+            session.execute.assert_awaited_once()
+            query = session.execute.await_args.args[0]
+            self.assertIn("reply_parent", str(query))
+            self.assertIn("reply_sender", str(query))
+            self.assertIn("reply_recipient", str(query))
+            self.assertIn(message, query.compile().params.values())
+            self.assertIn(parent, query.compile().params.values())
+            self.assertIn(sender, query.compile().params.values())
+            session.commit.assert_not_awaited()
         asyncio.run(go())
 
     def test_unbound_claim_never_reads_private_notifications(self):

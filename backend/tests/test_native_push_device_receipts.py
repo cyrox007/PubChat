@@ -59,8 +59,8 @@ class NativePushReceiptContractTests(unittest.TestCase):
         self.assertIn("_receipt_status(db, claim.uid, target.uid)", source)
         self.assertIn("if already in {\"delivered\", \"terminal\"}", source)
         self.assertLess(source.index("_mark_receipt(db, claim, target.uid, status=\"delivered\""),
-                        source.index("if retryable_failure:"))
-        self.assertLess(source.index("if retryable_failure:"), source.index("if completed:"))
+                        source.index("if retryable_failure and not reply_cancelled:"))
+        self.assertLess(source.index("if retryable_failure and not reply_cancelled:"), source.index("if completed:"))
 
 
 if __name__ == "__main__":
