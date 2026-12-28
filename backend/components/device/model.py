@@ -37,7 +37,7 @@ class UserDevice(Database.Base):
     @staticmethod
     def _log_token(token: str) -> str:
         """Логирование части токена для безопасности."""
-        return f"{token}..." if token else "empty_token"
+        return "[redacted_token]" if token else "empty_token"
 
     @classmethod
     async def _execute_scalar(cls, db_session: AsyncSession, query) -> Optional['UserDevice']:
@@ -81,7 +81,7 @@ class UserDevice(Database.Base):
             await db_session.rollback()
             raise ValueError("Токен уже существует") from e
         except Exception as e:
-            logger.error(f"Ошибка создания устройства: {str(e)}")
+            logger.error(f"Ошибка создания устройства: {type(e).__name__}")
             await db_session.rollback()
             raise
 
@@ -119,10 +119,10 @@ class UserDevice(Database.Base):
             )
 
         except InterfaceError as e:
-            logger.error(f"Ошибка соединения: {str(e)}")
+            logger.error(f"Ошибка соединения: {type(e).__name__}")
             raise ValueError("Database connection error") from e
         except Exception as e:
-            logger.error(f"Ошибка обновления: {str(e)}")
+            logger.error(f"Ошибка обновления: {type(e).__name__}")
             raise
 
     @classmethod
@@ -145,7 +145,7 @@ class UserDevice(Database.Base):
             logger.info(f"Устройство {device.id} деактивировано")
             return device
         except Exception as e:
-            logger.error(f"Ошибка деактивации: {str(e)}")
+            logger.error(f"Ошибка деактивации: {type(e).__name__}")
             await db_session.rollback()
             raise
 

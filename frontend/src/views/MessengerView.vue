@@ -94,7 +94,8 @@
 					</RouterLink>
 				</header>
 
-				<div ref="messagesContainer" class="dm-stream" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
+				<div class="message-viewport">
+				<div ref="messagesContainer" tabindex="0" @scroll.passive="onScroll" class="dm-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
 					<div v-if="conversationLoadingUid === activeDialog" class="dm-stream__loading" role="status" aria-live="polite">
 						<span>Загружаем историю…</span>
 						<div class="message-skeleton message-skeleton--left ui-skeleton" aria-hidden="true"></div>
@@ -125,6 +126,8 @@
 						/>
 					</template>
 				</div>
+				<button v-if="!pinned" class="jump-latest" type="button" @click="scrollToLatest">{{ hasNew ? 'Новые сообщения ↓' : 'К последним ↓' }}</button>
+				</div>
 
 				<div v-if="!isRealtimeReady" class="composer-state" role="status">
 					<span v-if="connectionState === 'offline'">Нет сети. История останется на экране, связь восстановится автоматически.</span>
@@ -154,6 +157,7 @@ import { useStore } from 'vuex';
 import DOMPurify from 'dompurify';
 import { v4 as uuidv4 } from 'uuid';
 
+import { useConversationScroll } from '@/composables/useConversationScroll';
 import MessengerService from '@/API/MessengerService';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
@@ -209,6 +213,7 @@ const avatarFallback = (name = '?') => String(name || '?').slice(0, 1).toUpperCa
 const isOnline = (userId) => store.getters['messenger/isUserOnline'](userId);
 const isActiveDialog = (userId) => activeDialog.value === userId;
 const getConversation = (userId) => store.getters['messenger/getConversation'](userId);
+const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messagesContainer, () => activeDialog.value, () => getConversation(activeDialog.value));
 
 const openConversation = async (userId) => {
 	if (!userId) return;
@@ -301,11 +306,7 @@ const handleSendMessage = async (messageData) => {
         });
     }
 	await nextTick();
-	scrollToBottom();
-};
-
-const scrollToBottom = () => {
-	if (messagesContainer.value) messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight;
+	scrollToLatest();
 };
 
 const hydrateDialogs = async () => {
@@ -330,7 +331,6 @@ watch(
 	async () => {
 		observerTargets.value = [];
 		await nextTick();
-		scrollToBottom();
 		setupIntersectionObserver();
 	},
 );

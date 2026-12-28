@@ -1,6 +1,6 @@
 from fastapi import APIRouter, FastAPI, WebSocket, status
 
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 from views.calls.ws_handlers import handle_call_connection
 from views.realtime.ws_auth import authenticate_websocket
 
@@ -19,7 +19,7 @@ def install(app: FastAPI):
         try:
             await handle_call_connection(websocket, user)
         except Exception as exc:
-            logger.exception("Call WebSocket error: %s", exc)
+            safe_exception(logger, "Call WebSocket error")
             try:
                 await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="Realtime call error")
             except Exception:

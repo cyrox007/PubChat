@@ -5,7 +5,7 @@ from uuid import UUID
 
 from components.realtime.service import realtime_service
 from settings import config
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 
 logger = setup_logger(__name__)
 
@@ -53,7 +53,7 @@ class ActiveContextService:
             except Exception:
                 # Notification suppression is best-effort UX state. A Redis
                 # failover must not disconnect an otherwise valid conversation.
-                logger.warning("Could not refresh Messenger active context", exc_info=True)
+                safe_exception(logger, "Could not refresh Messenger active context")
             return
 
         if config.DEBUG:
@@ -72,7 +72,7 @@ class ActiveContextService:
             try:
                 await client.zrem(self._messenger_key(account_uid, dialog_uid), connection_id)
             except Exception:
-                logger.warning("Could not clear Messenger active context", exc_info=True)
+                safe_exception(logger, "Could not clear Messenger active context")
             return
 
         self._fallback.pop(
@@ -90,7 +90,7 @@ class ActiveContextService:
             try:
                 return str(account_uid) in await realtime_service.room_users(resource_uid)
             except Exception:
-                logger.warning("Could not resolve Space active context", exc_info=True)
+                safe_exception(logger, "Could not resolve Space active context")
                 return False
 
         if surface != "messenger":
@@ -104,7 +104,7 @@ class ActiveContextService:
                 await client.zremrangebyscore(key, "-inf", now)
                 return bool(await client.zcount(key, now, "+inf"))
             except Exception:
-                logger.warning("Could not resolve Messenger active context", exc_info=True)
+                safe_exception(logger, "Could not resolve Messenger active context")
                 return False
 
         expired = [key for key, expires_at in self._fallback.items() if expires_at <= now]

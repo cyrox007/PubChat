@@ -101,6 +101,22 @@ async def check_handle_budget(request: Request) -> None:
     await _check_availability_budget(request, "handle")
 
 
+async def check_registration_budget(request: Request) -> None:
+    await _check_availability_budget(request, "registration")
+
+
+async def check_login_budget(request: Request) -> None:
+    await _check_availability_budget(request, "login")
+
+
+async def lazy_identity_session():
+    db = Database.sessionmaker()()
+    try:
+        yield db
+    finally:
+        await Database.close_session(db)
+
+
 async def lookup_handle_availability(handle: str, request: Request) -> bool:
     normalized = handle.strip()
     if not re.fullmatch(r"[A-Za-z0-9_.]{3,32}", normalized):
@@ -202,8 +218,9 @@ def install(app: FastAPI):
         payload: RegisterRequest,
         request: Request,
         response: Response,
-        db: AsyncSession = Depends(Database.session_generator),
+        db: AsyncSession = Depends(lazy_identity_session),
     ):
+        await check_registration_budget(request)
         account, tokens = await register_account(db, payload, request)
         _set_refresh_cookie(response, tokens["refresh"])
         return await _identity_response(db, account, tokens)
@@ -213,8 +230,9 @@ def install(app: FastAPI):
         payload: LoginRequest,
         request: Request,
         response: Response,
-        db: AsyncSession = Depends(Database.session_generator),
+        db: AsyncSession = Depends(lazy_identity_session),
     ):
+        await check_login_budget(request)
         account, tokens = await authenticate_account(db, payload.identifier, payload.password, request)
         _set_refresh_cookie(response, tokens["refresh"])
         return await _identity_response(db, account, tokens)

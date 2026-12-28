@@ -4,6 +4,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 
+from utils.logger import safe_exception
 from utils.csrf import validate_csrf_token
 from utils.http_metrics import http_runtime_metrics, should_observe_http_path
 
@@ -60,7 +61,7 @@ def csrf_middleware(app):
         except HTTPException as exc:
             return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
         except Exception:
-            logger.exception("CSRF validation failed")
+            safe_exception(logger, "CSRF validation failed")
             return JSONResponse(status_code=400, content={"detail": "CSRF validation error"})
 
         # Keep downstream application execution outside the CSRF validator's
@@ -75,8 +76,8 @@ def error_handling_middleware(app):
         try:
             return await call_next(request)
         except OperationalError as exc:
-            logger.error(f"Database connection error: {str(exc)}")
+            safe_exception(logger, "Database connection error")
             return JSONResponse(status_code=503, content={"detail": "Database is temporarily unavailable."})
         except Exception:
-            logger.exception("Unexpected error occurred")
+            safe_exception(logger, "Unexpected error occurred")
             return JSONResponse(status_code=500, content={"detail": "An unexpected error occurred."})

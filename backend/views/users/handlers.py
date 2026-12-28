@@ -3,14 +3,15 @@ from datetime import datetime
 from json import JSONDecodeError
 import re
 from uuid import UUID
+from functools import partial
 
 # Внешние зависимости
 from fastapi import Depends, Request, HTTPException, Response, UploadFile, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError, EmailStr, TypeAdapter
 from components.identity.schemas import RegisterRequest
-from components.identity.service import register_account
-from views.identity.routers import lookup_handle_availability
+from components.identity.service import register_account, capture_legacy_login_binding, check_legacy_login_binding
+from views.identity.routers import lookup_handle_availability, check_registration_budget, check_login_budget
 
 # Локальные модули
 from components.user.exceptions import UserValidationError
@@ -19,7 +20,7 @@ from components.decorators.db import get_session
 from components.device.model import UserDevice
 from components.user.model import User
 from utils.logger import setup_logger
-from utils.password import hash_password, verify_password
+from utils.password import verify_password_async
 from utils.user_agents import parse_user_agent
 from utils.file_handler import IMAGE_MIME_TYPES, save_file
 from components.auth.middleware import auth_middle, authorize_user
@@ -53,7 +54,7 @@ def extract_client_metadata(request: Request):
     ip_address = request.client.host
     user_agent = request.headers.get("User-Agent", "")
     parsed_user_agent = parse_user_agent(user_agent)
-    logger.info(f"Метаданные клиента извлечены: IP={ip_address}, User-Agent={parsed_user_agent}")
+    logger.info("Метаданные клиента извлечены")
     return {
         "ip_address": ip_address,
         "user_agent": user_agent,
@@ -62,7 +63,7 @@ def extract_client_metadata(request: Request):
 
 
 # Handlers
-@get_session
+@partial(get_session, lazy=True)
 async def register(request: Request, response: Response, db_session=None):
     """Регистрация нового пользователя с полной валидацией."""
     logger.info("Начало обработки запроса на регистрацию")
@@ -96,6 +97,8 @@ async def register(request: Request, response: Response, db_session=None):
             response.status_code = 400
             return {"status": "error", "message": "Проверьте данные регистрации"}
 
+        await check_registration_budget(request)
+
         # Обработка даты рождения
         dob = None
         if dob_str := data.get('date_of_birth'):
@@ -125,7 +128,7 @@ async def register(request: Request, response: Response, db_session=None):
             try:
                 avatar_url = save_file(avatar_data, allowed_mime_types=IMAGE_MIME_TYPES)
             except Exception as e:
-                logger.error(f"Ошибка загрузки аватара: {e}")
+                logger.error("Ошибка загрузки аватара: %s", type(e).__name__)
                 response.status_code = 400
                 return {"status": "error", "message": "Не удалось загрузить аватар"}
 
@@ -139,12 +142,13 @@ async def register(request: Request, response: Response, db_session=None):
 
     except HTTPException as error:
         response.status_code = error.status_code
+        response.headers.update(error.headers or {})
         return {"status": "error", "message": "Не удалось создать аккаунт с указанными данными"}
     except UserValidationError as e:
         response.status_code = 400
         return {"status": "error", "message": str(e)}
     except Exception as e:
-        logger.exception("Ошибка при регистрации")
+        logger.error("Ошибка при регистрации: %s", type(e).__name__)
         response.status_code = 500
         return {"status": "error", "message": "Внутренняя ошибка сервера"}
         
@@ -174,7 +178,7 @@ async def check_phone(request: Request):
     return {"isUnique": None, "status": "format_valid"}
 
 
-@get_session
+@partial(get_session, lazy=True)
 async def login(request: Request, response: Response, db_session=None):
     """
     Авторизация пользователя.
@@ -191,11 +195,29 @@ async def login(request: Request, response: Response, db_session=None):
             return {'status': 'error', 'message': f"Отсутствуют обязательные поля: {', '.join(missing_fields)}"}
 
         
+        await check_login_budget(request)
         user = await User.get_user_by_credentials(db_session, data["identifier"])
-        if not user or not verify_password(data["password"], user.hashed_password):
-            logger.warning(f"Неверные учетные данные для пользователя: {data['identifier']}")
-            response.status_code = status.HTTP_403_FORBIDDEN
-            return {'status': 'error', 'message': f"Неверные учетные данные для пользователя: {data['identifier']}"}
+        if not user or not user.hashed_password:
+            await db_session.rollback()
+            await verify_password_async(data['password'], None)
+            response.status_code = 403
+            return {'status': 'error', 'message': 'Неверные учетные данные'}
+        uid, secret_hash = user.uid, user.hashed_password
+        snapshot = await capture_legacy_login_binding(db_session, uid, data['identifier'], secret_hash)
+        await db_session.rollback()
+        verified = await verify_password_async(data["password"], secret_hash)
+        user = None
+        if verified and await check_legacy_login_binding(db_session, uid, data['identifier'], secret_hash, snapshot):
+            # Lock only the original legacy User with its original identifier
+            # predicate, then re-resolve ambiguity before issuing a session.
+            user = await User.get_user_by_credentials(db_session, data["identifier"], lock_uid=uid)
+            if user:
+                resolved = await User.get_user_by_credentials(db_session, data["identifier"])
+                if not resolved or resolved.uid != uid:
+                    user = None
+        if not user or user.hashed_password != secret_hash or user.deleted_at is not None or user.is_active is False:
+            response.status_code = 403
+            return {'status': 'error', 'message': 'Неверные учетные данные'}
     
         tokens = generate_tokens(str(user.uid))
 
@@ -218,7 +240,7 @@ async def login(request: Request, response: Response, db_session=None):
             max_age=30 * 86400,
         )
 
-        logger.info(f"Пользователь успешно авторизован: {data['identifier']}")
+        logger.info('Пользователь успешно авторизован')
         return {
             "status": "ok",
             "access_token": tokens["access"],
@@ -247,8 +269,12 @@ async def login(request: Request, response: Response, db_session=None):
             },
         }
 
+    except HTTPException as error:
+        response.status_code = error.status_code
+        response.headers.update(error.headers or {})
+        return {'status': 'error', 'message': 'Не удалось выполнить авторизацию'}
     except Exception as e:
-        logger.exception("Произошла ошибка при авторизации пользователя")
+        logger.error("Произошла ошибка при авторизации пользователя: %s", type(e).__name__)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return {'status': 'error', 'message': f"Internal server error"}
 
@@ -276,7 +302,7 @@ async def logout(request: Request, response: Response, db_session=None):
         return {"status": "ok", "message": "Logged out successfully"}
 
     except Exception as e:
-        logger.exception("Произошла ошибка при выходе пользователя")
+        logger.error("Произошла ошибка при выходе пользователя: %s", type(e).__name__)
         response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
         return {'status': 'error', 'message': f"Internal server error"}
 

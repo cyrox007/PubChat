@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 
 from components.realtime.redis_client import RedisClientHandle, create_redis_client
 from settings import config
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 
 logger = setup_logger(__name__)
 
@@ -89,7 +89,7 @@ class RealtimeService:
                 try:
                     prepare(event)
                 except Exception:
-                    logger.exception("Realtime callback preparation failed")
+                    safe_exception(logger, "Realtime callback preparation failed")
 
     async def _enqueue_dispatch(self, event: dict) -> None:
         self._prepare_dispatch(event)
@@ -132,7 +132,7 @@ class RealtimeService:
             except asyncio.TimeoutError:
                 logger.warning("Realtime callback timed out: lane=%s", lane)
             except Exception:
-                logger.exception("Realtime callback failed: lane=%s", lane)
+                safe_exception(logger, "Realtime callback failed: lane=%s", lane)
             finally:
                 queue.task_done()
 
@@ -156,7 +156,7 @@ class RealtimeService:
                     "Redis не настроен: realtime v2 работает в process-local DEBUG fallback"
                 )
                 return
-            logger.error("Некорректная Redis/realtime конфигурация: %s", exc)
+            logger.error("Некорректная Redis/realtime конфигурация: %s", type(exc).__name__)
             return
 
         if not config.redis_configured():
@@ -183,7 +183,7 @@ class RealtimeService:
                 except Exception:
                     pass
             await self._reset_redis()
-            logger.exception("Не удалось подключить realtime v2 к Redis: %s", exc)
+            safe_exception(logger, "Не удалось подключить realtime v2 к Redis")
             if not config.DEBUG:
                 logger.error("Production realtime операции будут отклоняться до восстановления Redis")
 
@@ -252,7 +252,7 @@ class RealtimeService:
             await self._pubsub.subscribe(self.CHANNEL)
             return True
         except Exception:
-            logger.exception("Не удалось восстановить Redis PubSub subscription")
+            safe_exception(logger, "Не удалось восстановить Redis PubSub subscription")
             self._pubsub = None
             return False
 
@@ -276,7 +276,7 @@ class RealtimeService:
                         if isinstance(event, dict):
                             await self._enqueue_dispatch(event)
                     except Exception:
-                        logger.exception("Ошибка обработки Redis realtime event")
+                        safe_exception(logger, "Ошибка обработки Redis realtime event")
 
                 logger.warning("Redis realtime PubSub iterator завершился; восстанавливаем подписку")
                 if self._pubsub:
@@ -288,7 +288,7 @@ class RealtimeService:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Redis realtime listener потерял соединение; восстанавливаем подписку")
+                safe_exception(logger, "Redis realtime listener потерял соединение; восстанавливаем подписку")
                 if self._pubsub:
                     try:
                         await self._pubsub.aclose()
@@ -311,7 +311,7 @@ class RealtimeService:
         )
         for result in results:
             if isinstance(result, Exception):
-                logger.error("Realtime callback завершился ошибкой: %s", result)
+                logger.error("Realtime callback завершился ошибкой: %s", type(result).__name__)
 
     async def publish(self, event: dict) -> None:
         event.setdefault("protocol", 2)
@@ -320,7 +320,7 @@ class RealtimeService:
                 await self._redis.publish(self.CHANNEL, json.dumps(event, default=str))
                 return
             except Exception as exc:
-                logger.exception("Redis publish failed: %s", exc)
+                safe_exception(logger, "Redis publish failed")
                 if not config.DEBUG:
                     raise RealtimeUnavailable("Redis realtime delivery is unavailable") from exc
         if not config.DEBUG:
