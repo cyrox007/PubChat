@@ -125,6 +125,10 @@ export default class ModerationService {
 		return $api.post('/trust-safety/v1/lexicon/simulate', body);
 	}
 
+	static compareLexiconBatch(body) {
+		return $api.post('/trust-safety/v1/lexicon/compare-batch', body);
+	}
+
 	static lexiconAudit(params = {}) {
 		return $api.get('/trust-safety/v1/lexicon/audit', { params });
 	}

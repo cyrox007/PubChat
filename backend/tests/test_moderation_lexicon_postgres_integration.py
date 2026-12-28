@@ -10,10 +10,10 @@ from components.moderation.lexicon_model import (
     ModerationLexiconState, ModerationLexiconRevision, ModerationLexiconAudit,
 )
 from components.moderation.lexicon_schemas import (
-    LexiconActivate, LexiconRevisionCreate, LexiconRuleInput,
+    LexiconActivate, LexiconBatchCompare, LexiconRevisionCreate, LexiconRuleInput,
 )
 from components.moderation.lexicon_service import (
-    activate_revision, create_revision, list_policy, get_revision,
+    activate_revision, compare_batch_policy, create_revision, list_policy, get_revision,
     simulate_policy, policy_audit,
 )
 from database import Database
@@ -82,6 +82,19 @@ class ModerationLexiconPostgresIntegration(unittest.TestCase):
                     self.assertEqual(value["active_rules"][0]["term"], "фраза")
                     events = await policy_audit(db)
                     self.assertIn("activated", {e["action"] for e in events})
+                    # The same immutable active revision is compared with a draft
+                    # without changing policy, audit, or stored revision data.
+                    batch = await compare_batch_policy(db, LexiconBatchCompare(
+                        expected_active_revision=second["revision"],
+                        rules=[LexiconRuleInput(term="пример", match_mode="token")],
+                        samples=[{"text": "фраза", "expected": "no_match"}, {"text": "пример", "expected": "match"}],
+                    ))
+                    self.assertEqual(batch["changed"], 2)
+                    self.assertEqual(batch["active"]["false_positive"], 1)
+                    self.assertEqual(batch["draft"]["false_positive"], 0)
+                    self.assertEqual(await list_policy(db), value)
+                    self.assertEqual(await policy_audit(db), events)
+
                 async with Database.sessionmaker()() as db:
                     state = await activate_revision(
                         db, None, LexiconActivate(

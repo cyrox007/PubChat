@@ -15,7 +15,7 @@ from components.moderation.lexicon_matcher import simulate_rules
 from components.moderation.lexicon_model import (
     ModerationLexiconAudit, ModerationLexiconRevision, ModerationLexiconState,
 )
-from components.moderation.lexicon_schemas import LexiconActivate, LexiconRevisionCreate
+from components.moderation.lexicon_schemas import LexiconActivate, LexiconBatchCompare, LexiconRevisionCreate
 
 
 def _missing_revision() -> HTTPException:
@@ -165,3 +165,72 @@ async def inspect_plaintext_write(db: AsyncSession, text: str, *, surface: str, 
             surface, operation, state.active_revision, len(result["matches"]),
             result["would_block"],
         )
+
+
+MAX_BATCH_WORK_UNITS = 1_500_000
+
+
+def _compare_batch(samples, baseline_rules: list[dict], draft_rules: list[dict], *, revision: int, mode: str, surface: str) -> dict:
+    """Pure aggregate QA preview; never return sample text, spans or rule IDs."""
+    def counts():
+        return dict(matched=0, display_changed=0, would_block=0, false_positive=0, false_negative=0)
+
+    baseline, draft = counts(), counts()
+    changed = labeled = 0
+    for sample in samples:
+        expected = sample.expected
+        if expected != "unmarked":
+            labeled += 1
+        effects = []
+        for rules, totals in ((baseline_rules, baseline), (draft_rules, draft)):
+            result = simulate_rules(sample.text, rules, revision=revision, mode=mode, surface=surface)
+            matched = bool(result["matches"])
+            display_changed = result["preview"] != sample.text
+            would_block = result["would_block"]
+            totals["matched"] += int(matched)
+            totals["display_changed"] += int(display_changed)
+            totals["would_block"] += int(would_block)
+            totals["false_positive"] += int(expected == "no_match" and matched)
+            totals["false_negative"] += int(expected == "match" and not matched)
+            effects.append((matched, display_changed, would_block))
+        changed += int(effects[0] != effects[1])
+
+    return {
+        "active_revision": revision,
+        "active_mode": mode,
+        "surface": surface,
+        "enforced": False,
+        "total": len(samples),
+        "labeled": labeled,
+        "changed": changed,
+        "unchanged": len(samples) - changed,
+        "active": baseline,
+        "draft": draft,
+    }
+
+
+async def compare_batch_policy(db: AsyncSession, payload: LexiconBatchCompare) -> dict:
+    """Compare one immutable active revision with an explicit unsaved draft."""
+    from starlette.concurrency import run_in_threadpool
+
+    state = await _state(db)
+    revision, mode = state.active_revision, state.mode
+    if payload.expected_active_revision != revision:
+        raise HTTPException(status_code=409, detail={"error_type": "lexicon_active_revision_changed"})
+    baseline = await db.get(ModerationLexiconRevision, revision) if revision else None
+    if revision and baseline is None:
+        raise HTTPException(status_code=503, detail={"error_type": "lexicon_revision_not_found"})
+    draft_rules = [rule.model_dump(mode="json") for rule in payload.rules]
+    baseline_rules = baseline.rules if baseline else []
+    # Bound multiplied work across the two dictionaries, not only input size.
+    # Large dictionaries remain usable with smaller explicitly entered batches.
+    terms = sum(1 + len(rule.get("variants", [])) + len(rule.get("exceptions", []))
+                for rule in baseline_rules + draft_rules)
+    if sum(len(sample.text) for sample in payload.samples) * max(1, terms) > MAX_BATCH_WORK_UNITS:
+        raise HTTPException(status_code=422, detail={"error_type": "lexicon_batch_work_budget_exceeded"})
+    # The same bounded matcher as the individual preview; no DB writes and no
+    # access to user content. Keep synchronous CPU work off the ASGI loop.
+    return await run_in_threadpool(
+        _compare_batch, payload.samples, baseline_rules, draft_rules,
+        revision=revision, mode=mode, surface=payload.surface,
+    )
