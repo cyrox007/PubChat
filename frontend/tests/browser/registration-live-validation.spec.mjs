@@ -276,5 +276,66 @@ test('late policy response cannot override authoritative 422', async ({page,cont
   expect(posts).toBe(1);
 });
 
+for (const from of ['login','registration']) {
+  test(`held 429 after leaving ${from} updates the active auth form and never resubmits`, async ({page,context}) => {
+    await context.addInitScript(() => {
+      if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Controlled test transport'));
+    });
+    const to = from==='login'?'registration':'login';
+    const calls = { login:0, registration:0 };
+    let release, entered=false;
+    const wait = new Promise(resolve => { release=resolve; });
+    await context.route(url=>url.pathname.endsWith('/service/version'), route=>route.fulfill({json:{registration_policy:{max_characters:128,max_utf8_bytes:72}}}));
+    await context.route(url=>url.pathname.endsWith('/identity/v2/handle-availability'), route=>route.fulfill({json:{available:true}}));
+    for (const [view,endpoint] of [['login','login'],['registration','register']]) {
+      await context.route(url=>url.pathname.endsWith(`/identity/v2/${endpoint}`),async route=>{
+        calls[view]++;
+        if(view===from){
+          entered=true;
+          await wait;
+          await route.fulfill({status:429,headers:{'Retry-After':'3'},json:{detail:{error_type:'rate_limited'}}});
+        }else{
+          expect(route.request().postDataJSON().password).toBe('BrowserGate-2026!');
+          await route.fulfill({status:view==='login'?401:409,json:{detail:{error_type:view==='login'?'invalid_credentials':'registration_conflict'}}});
+        }
+      });
+    }
+    const fill = async view => {
+      if(view==='login'){
+        await page.getByLabel('Логин или email').fill('route-fixture');
+        await page.locator('input[autocomplete="current-password"]').fill('BrowserGate-2026!');
+      }else{
+        await page.getByLabel('Как вас называть?').fill('Route fixture');
+        await page.getByLabel('Уникальный адрес').fill('routefixture');
+        await expect(page.getByText('✓ Username предварительно свободен')).toBeVisible();
+        await page.getByRole('button',{name:'Продолжить'}).click();
+        await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+        await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+      }
+    };
+    const button = view=>page.getByRole('button',{name:view==='login'?'Войти':'Войти в PubChat',exact:true});
+    try {
+      await page.goto(`/${from}`);
+      await fill(from);
+      await button(from).click();
+      await expect.poll(()=>entered).toBe(true);
+      await page.getByRole('link',{name:from==='login'?'Создать образ':'Войти',exact:true}).click();
+      await expect(page).toHaveURL(new RegExp(`/${to}$`));
+      await fill(to);
+      await expect(button(to)).toBeEnabled();
+    } finally { release(); }
+    await expect(page.getByRole('button',{name:/Повторить через/})).toBeDisabled();
+    const activePassword=to==='login'?page.locator('input[autocomplete="current-password"]'):page.getByLabel('Пароль',{exact:true});
+    await expect(activePassword).toHaveValue('BrowserGate-2026!');
+    await expect(button(to)).toBeEnabled({timeout:6000});
+    expect(calls[from]).toBe(1);
+    expect(calls[to]).toBe(0);
+    await button(to).click();
+    await expect(page.getByRole('alert')).toContainText(to==='login'?'Проверьте логин и пароль':'Не удалось создать аккаунт');
+    expect(calls[from]).toBe(1);
+    expect(calls[to]).toBe(1);
+  });
+}
+
 
 });

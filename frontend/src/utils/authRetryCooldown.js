@@ -1,9 +1,9 @@
-import { onUnmounted, ref } from 'vue';
+import { onUnmounted, ref, watch } from 'vue';
 import { retryAfterMilliseconds } from './registrationValidation';
 
 // In-memory across Login / Registration route recreation; no password storage.
-let retryDeadline = 0;
-const remainingMillis = () => Math.max(0, retryDeadline - performance.now());
+const retryDeadline = ref(0);
+const remainingMillis = () => Math.max(0, retryDeadline.value - performance.now());
 
 export const useAuthRetryCooldown = () => {
     const retrySeconds = ref(Math.ceil(remainingMillis() / 1000));
@@ -21,10 +21,15 @@ export const useAuthRetryCooldown = () => {
         refresh();
     };
     const startRetryCooldown = header => {
-        retryDeadline = Math.max(retryDeadline, performance.now() + retryAfterMilliseconds(header));
-        ensureTimer();
+        // A request may finish after its form was unmounted. Publish only the
+        // deadline; the currently mounted form owns its own display timer.
+        retryDeadline.value = Math.max(retryDeadline.value, performance.now() + retryAfterMilliseconds(header));
     };
     ensureTimer();
-    onUnmounted(stop);
+    const stopWatching = watch(retryDeadline, ensureTimer, { flush: 'sync' });
+    onUnmounted(() => {
+        stopWatching();
+        stop();
+    });
     return { retrySeconds, startRetryCooldown, isRetryBlocked: () => remainingMillis() > 0 };
 };
