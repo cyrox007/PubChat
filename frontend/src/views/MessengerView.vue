@@ -3,7 +3,6 @@
 		<aside class="dm-list" aria-label="Личные разговоры">
 			<header class="dm-list__header">
 				<div>
-					<span class="dm-eyebrow">Личные разговоры</span>
 					<h1>Сообщения</h1>
 				</div>
 				<span class="connection-chip" :class="`connection-chip--${connectionState}`" role="status">
@@ -14,15 +13,20 @@
 
 			<label class="dm-search">
 				<i class="fas fa-magnifying-glass" aria-hidden="true"></i>
-				<input v-model.trim="searchQuery" type="search" placeholder="Найти среди разговоров" :disabled="dialogsLoading" />
+				<input v-model.trim="searchQuery" type="search" aria-label="Поиск по чатам" placeholder="Поиск по чатам" :disabled="dialogsLoading" />
 			</label>
+
+			<div class="dialog-filter" role="group" aria-label="Фильтр разговоров">
+				<button type="button" :aria-pressed="!unreadOnly" @click="unreadOnly = false">Все</button>
+				<button type="button" :aria-pressed="unreadOnly" @click="unreadOnly = true">Непрочитанные</button>
+			</div>
 
 			<div v-if="realtimeNotice" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
 				<i class="fas fa-circle-info" aria-hidden="true"></i>
 				<span>{{ realtimeNotice.message }}</span>
 			</div>
 
-			<div class="conversation-list" :aria-busy="dialogsLoading ? 'true' : 'false'">
+			<div ref="conversationList" class="conversation-list" :aria-busy="dialogsLoading ? 'true' : 'false'">
 				<Transition name="ui-state" mode="out-in">
 					<div v-if="dialogsLoading" key="loading" class="conversation-skeleton" role="status" aria-live="polite">
 						<span class="conversation-skeleton__label">Загружаем разговоры…</span>
@@ -48,6 +52,7 @@
 							:key="dialog.partner_id"
 							type="button"
 							class="conversation-card"
+							:data-peer="dialog.partner_id" :aria-current="isActiveDialog(dialog.partner_id) ? 'true' : undefined"
 							:class="{ 'conversation-card--active': isActiveDialog(dialog.partner_id) }"
 							@click="openConversation(dialog.partner_id)"
 						>
@@ -67,8 +72,8 @@
 
 						<div v-if="!filteredDialogs.length" class="conversation-empty">
 							<div class="conversation-empty__icon" aria-hidden="true"><i class="fas fa-message"></i></div>
-							<strong>{{ searchQuery ? 'Ничего не найдено' : 'Здесь появятся ваши разговоры' }}</strong>
-							<span v-if="!searchQuery">Личное общение в PubChat начинается из профиля или общего пространства.</span>
+							<strong>{{ searchQuery ? 'Ничего не найдено' : unreadOnly ? 'Нет непрочитанных разговоров' : 'Здесь появятся ваши разговоры' }}</strong>
+							<span v-if="!searchQuery && !unreadOnly">Личное общение в PubChat начинается из профиля или общего пространства.</span>
 						</div>
 					</div>
 				</Transition>
@@ -93,6 +98,11 @@
 						</span>
 					</RouterLink>
 				</header>
+
+				<div class="dm-privacy" aria-label="Защита разговора">
+					<ConversationEncryptionControl />
+					<MessengerSecurityPanel />
+				</div>
 
 				<div class="message-viewport">
 				<div ref="messagesContainer" tabindex="0" @scroll.passive="onScroll" class="dm-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
@@ -135,7 +145,7 @@
 				</div>
 
 				<MessageComposer
-					ref="messageComposer"
+					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
 					@send-message="handleSendMessage"
 					:isDisabled="!isRealtimeReady"
 				/>
@@ -159,11 +169,17 @@ import { v4 as uuidv4 } from 'uuid';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import MessengerService from '@/API/MessengerService';
+import ConversationEncryptionControl from '@/components/Messenger/ConversationEncryptionControl.vue';
+import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
+import { conversationDraftKey } from '@/utils/conversationDrafts';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
 const store = useStore();
 const searchQuery = ref('');
+const unreadOnly = ref(false);
+const conversationList = ref(null);
+let listScrollTop = 0;
 const messagesContainer = ref(null);
 const observerTargets = ref([]);
 const dialogs = ref([]);
@@ -177,6 +193,7 @@ let intersectionObserver = null;
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
 const currentUser = computed(() => store.getters.getUser || {});
 const activeDialog = computed(() => store.getters['messenger/getActiveDialog']);
+const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'dm', activeDialog.value));
 const connectionState = computed(() => store.getters['messenger/getConnectionState']);
 const realtimeNotice = computed(() => store.getters['messenger/getRealtimeNotice']);
 const isRealtimeReady = computed(() => connectionState.value === 'connected');
@@ -188,8 +205,9 @@ const activeDialogUser = computed(() => {
 
 const filteredDialogs = computed(() => {
 	const query = searchQuery.value.toLocaleLowerCase();
-	if (!query) return dialogs.value;
 	return dialogs.value.filter((dialog) => {
+		if (unreadOnly.value && !Number(dialog.unread_count || 0)) return false;
+		if (!query) return true;
 		const name = dialog.partner?.display_name || dialog.partner?.username || '';
 		return name.toLocaleLowerCase().includes(query);
 	});
@@ -217,6 +235,7 @@ const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messa
 
 const openConversation = async (userId) => {
 	if (!userId) return;
+	if (!activeDialog.value && conversationList.value) listScrollTop = conversationList.value.scrollTop;
 	conversationLoadingUid.value = userId;
 	conversationError.value = '';
 	await store.dispatch('messenger/setActiveDialog', userId);
@@ -235,10 +254,17 @@ const openConversation = async (userId) => {
 	}
 };
 
-const closeConversation = () => {
+const closeConversation = async () => {
+	const peer = activeDialog.value;
 	conversationLoadingUid.value = null;
 	conversationError.value = '';
-	store.dispatch('messenger/setActiveDialog', null);
+	await store.dispatch('messenger/setActiveDialog', null);
+	await nextTick();
+	if (conversationList.value) {
+		conversationList.value.scrollTop = listScrollTop;
+		const card = [...conversationList.value.querySelectorAll('[data-peer]')].find(el => el.dataset.peer === peer);
+		(card || conversationList.value.closest('.dm-list')?.querySelector('.dm-search input'))?.focus({ preventScroll: true });
+	}
 };
 
 const markMessageAsRead = (messageId) => store.dispatch('messenger/markMessageAsRead', messageId);

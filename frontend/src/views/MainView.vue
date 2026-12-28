@@ -11,10 +11,11 @@
 
 		<section class="space-main">
 			<header class="space-header">
+				<button type="button" class="space-header__icon space-back" aria-label="Назад к пространствам" @click="goToDiscovery"><i class="fas fa-arrow-left" aria-hidden="true"></i></button>
 				<button
-					class="space-header__icon"
+					class="space-header__icon space-switch"
 					type="button"
-					aria-label="Открыть список пространств"
+					aria-label="Открыть список пространств" :aria-expanded="isLeftSidebarActive"
 					@click="toggleLeftSidebar"
 				>
 					<i class="fas fa-layer-group" aria-hidden="true"></i>
@@ -39,7 +40,7 @@
 				<button
 					class="space-header__icon"
 					type="button"
-					aria-label="Открыть информацию о пространстве"
+					aria-label="Открыть информацию о пространстве" :aria-expanded="isRightSidebarActive"
 					:disabled="!currentRoom?.uid || Boolean(accessGate)"
 					@click="toggleRightSidebar"
 				>
@@ -114,7 +115,7 @@
 				</div>
 
 				<MessageComposer
-					ref="messageComposer"
+					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
 					@send-message="handleSendMessage"
 					:isDisabled="isComposerDisabled"
 				/>
@@ -148,6 +149,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
+import { conversationDraftKey } from '@/utils/conversationDrafts';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -180,6 +182,7 @@ const isUserMuted = computed(() => store.getters['chat/isUserMuted']);
 const isRealtimeReady = computed(() => connectionState.value === 'connected');
 const isComposerDisabled = computed(() => isUserMuted.value || !isRealtimeReady.value);
 const currentUser = computed(() => store.getters.getUser || {});
+const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'space', currentRoom.value?.uid));
 const loadingTitle = computed(() => isLoading.value ? 'Открываем пространство…' : 'Пространство');
 
 const connectionLabel = computed(() => ({
@@ -254,7 +257,7 @@ const openRealtimeSpace = async (space) => {
 		return;
 	}
 	await store.dispatch('chat/switchRoom', { room: space, roomId: space.uid });
-	isRightSidebarActive.value = window.innerWidth >= 1100;
+	isRightSidebarActive.value = false;
 };
 
 const loadRouteSpace = async (spaceUid) => {
@@ -416,7 +419,14 @@ watch(
 	{ immediate: true },
 );
 
+const handlePanelEscape = (event) => {
+	if (event.key !== 'Escape') return;
+	if (isRightSidebarActive.value || route.name !== 'space') { closeRightSidebar(); document.querySelector('.space-header__icon[aria-label="Открыть информацию о пространстве"]')?.focus(); }
+	else if (isLeftSidebarActive.value) { closeLeftSidebar(); document.querySelector('.space-switch')?.focus(); }
+};
+window.addEventListener('keydown', handlePanelEscape);
 onBeforeUnmount(() => {
+	window.removeEventListener('keydown', handlePanelEscape);
 	loadGeneration += 1;
 	store.dispatch('chat/disconnectSocket');
 });

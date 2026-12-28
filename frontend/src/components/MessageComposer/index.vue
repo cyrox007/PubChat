@@ -53,7 +53,8 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { readConversationDraft, writeConversationDraft } from '@/utils/conversationDrafts';
 import imageCompression from 'browser-image-compression';
 import EmojiPicker from './EmojiPicker.vue';
 import VoiceMessage from '@/components/Message/VoiceMessage.vue';
@@ -62,11 +63,13 @@ import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 
 const emit = defineEmits(['send-message']);
 const props = defineProps({
+  draftKey: { type: String, default: '' },
   replyTo: { type: Object, default: null },
   isDisabled: { type: Boolean, default: false },
 });
 
-const messageInput = ref('');
+const messageInput = ref(readConversationDraft(props.draftKey));
+watch(messageInput, value => writeConversationDraft(props.draftKey, value), { flush: 'sync' });
 const replyTo = ref(props.replyTo || null);
 const selectedFiles = ref([]);
 const isEmojiPickerVisible = ref(false);

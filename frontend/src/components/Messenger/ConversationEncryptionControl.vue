@@ -154,14 +154,17 @@ const publishState = () => {
 
 const load = async () => {
 	const peerUid = activeDialog.value;
+	const generation = ++requestGeneration;
+	policy.value = null;
+	expanded.value = false;
 	if (!visible.value || !peerUid) {
 		policy.value = null;
 		expanded.value = false;
 		publishState();
 		return;
 	}
-	const generation = ++requestGeneration;
 	loading.value = true;
+	publishState();
 	try {
 		const response = await MessengerService.getConversationEncryption(peerUid);
 		if (generation === requestGeneration) {

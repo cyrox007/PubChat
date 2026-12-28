@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
+import { clearConversationDrafts } from '@/utils/conversationDrafts';
 import { useMobileChatViewport } from '@/composables/useMobileChatViewport';
 import HeaderComponent from './components/HeaderComponent/index.vue';
 import CallOverlay from '@/components/Calls/CallOverlay.vue';
@@ -36,7 +37,9 @@ const TRANSIENT_BOOTSTRAP_STATUSES = new Set([502, 503, 504]);
 // is intentionally constrained for authenticated routes only.
 const isGuestAuthPage = computed(() => route.name === 'login' || route.name === 'registration');
 const conversationMode = computed(() => SPACE_CONTEXT_ROUTES.has(String(route.name || '')) || route.name === 'messenger');
+const conversationDetail = computed(() => route.name === 'space' || (route.name === 'messenger' && Boolean(store.getters['messenger/getActiveDialog'])));
 useMobileChatViewport(conversationMode);
+watch(() => store.getters.isAuth ? store.getters.getAccount?.uid : null, (next, previous) => { if (next !== previous) clearConversationDrafts(); }, { flush: 'sync' });
 const spaceContextUid = computed(() => {
 	if (!SPACE_CONTEXT_ROUTES.has(String(route.name || ''))) return '';
 	return String(route.params.uid || '');
@@ -308,7 +311,7 @@ watch(() => store.getters.isAuth, (isAuthenticated, wasAuthenticated) => {
 </script>
 
 <template>
-	<div class="app-shell" :class="{ 'app-shell--auth': isGuestAuthPage, 'app-shell--conversation': conversationMode }">
+	<div class="app-shell" :class="{ 'app-shell--auth': isGuestAuthPage, 'app-shell--conversation': conversationMode, 'app-shell--detail': conversationDetail }">
 		<MessageNotifications />
 		<CallOverlay />
 		<HeaderComponent />

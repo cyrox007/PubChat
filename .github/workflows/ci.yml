@@ -303,6 +303,7 @@ jobs:
       - name: Web notification foreground and PWA regression guard
         run: npm run check:notifications
           npm run check:messages
+          node scripts/check-conversation-drafts.mjs
       - name: Registration live validation regression guard
         run: npm run check:registration
       - name: Build frontend
@@ -412,6 +413,23 @@ jobs:
       - name: Run Chromium Firefox WebKit and mobile auth/session smoke
         working-directory: frontend
         run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.config.mjs
+      - name: Capture the exact prior UI for UX-01 review (temporary branch only)
+        if: github.event_name == 'pull_request' && github.head_ref == 'feature/ux-01-chat-layout'
+        run: |
+          set -euo pipefail
+          BASE=7abf442030ca62285a77208f0d5566ac378e7e54
+          git fetch --no-tags --depth=1 origin "$BASE"
+          BEFORE="$(mktemp -d)"
+          git archive "$BASE" frontend | tar -x -C "$BEFORE"
+          cmp frontend/package-lock.json "$BEFORE/frontend/package-lock.json"
+          ln -s "$PWD/frontend/node_modules" "$BEFORE/frontend/node_modules"
+          (cd "$BEFORE/frontend" && npm run build)
+          (cd "$BEFORE/frontend" && npm run preview -- --host 127.0.0.1 --port 4174) >/tmp/pubchat-ux-before.log 2>&1 &
+          BEFORE_PID=$!
+          trap 'kill "$BEFORE_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do curl --fail --silent http://127.0.0.1:4174/registration >/dev/null && break; sleep 1; done
+          cd frontend
+          PUBCHAT_UX_BASELINE=1 PUBCHAT_BROWSER_BASE_URL=http://127.0.0.1:4174 /tmp/pubchat-playwright/node_modules/.bin/playwright test tests/browser/chat-ux-01.spec.mjs --project=chromium --output=ux-before-results
       - name: Upload mobile PWA viewport screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -420,6 +438,8 @@ jobs:
           path: |
             frontend/test-results/**/space-*.png
             frontend/test-results/**/dm-*.png
+            frontend/test-results/**/after-*.png
+            frontend/ux-before-results/**/before-*.png
           if-no-files-found: warn
       - name: Print browser stack logs on failure
         if: failure()
