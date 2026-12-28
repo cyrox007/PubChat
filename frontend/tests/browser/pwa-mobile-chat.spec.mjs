@@ -1,4 +1,6 @@
 import { devices, expect, test } from '@playwright/test';
+import { createServer, request as httpRequest } from 'node:http';
+import { once } from 'node:events';
 
 test('installed-app guidance and bounded real chat views preserve the latest messages', async ({ browser }, testInfo) => {
   test.skip(!['webkit', 'mobile-chromium'].includes(testInfo.project.name), 'Mobile browser engines');
@@ -62,10 +64,12 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
           composer: document.querySelector('.composer').getBoundingClientRect().bottom,
           nav: document.querySelector('.mobile-nav').getBoundingClientRect().top,
           topbar: document.querySelector('.app-topbar').getBoundingClientRect().top,
+          routeMoved: (() => { const transform = getComputedStyle(document.querySelector('.route-view-frame')).transform; return transform !== 'none' && !new DOMMatrix(transform).isIdentity; })(),
         }));
         expect(box.document).toBeLessThanOrEqual(box.height + 2);
         expect(box.composer).toBeLessThanOrEqual(box.nav + 2);
         expect(box.topbar).toBeGreaterThanOrEqual(-1);
+        expect(box.routeMoved).toBe(false);
         await page.screenshot({path: testInfo.outputPath(surface + '-' + width + '.png')});
       }
       await stream.evaluate(el => { el.scrollTop=0; });
@@ -111,12 +115,41 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
 
 test('actual service worker offline navigation contains no private HTML', async ({ browser }, testInfo) => {
   test.skip(testInfo.project.name !== 'chromium', 'Browser service-worker offline acceptance');
-  const context = await browser.newContext({
-    baseURL: process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',
-    serviceWorkers: 'allow',
+  // Give this test a dedicated origin/proxy to the actual CI-built SPA. Drop
+  // its real sockets rather than relying on page network emulation, which
+  // did not affect the service worker's own navigation target in Chromium.
+  const upstream = new URL(process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173');
+  expect(['127.0.0.1', 'localhost']).toContain(upstream.hostname);
+  expect(upstream.protocol).toBe('http:');
+  let accepting = true;
+  let droppedNavigation = 0;
+  const proxy = createServer((incoming, outgoing) => {
+    const path = new URL(incoming.url, 'http://fixture.invalid');
+    if (!accepting) {
+      if (path.pathname === '/messenger') droppedNavigation++;
+      incoming.socket.destroy();
+      return;
+    }
+    const relay = httpRequest({
+      hostname: upstream.hostname, port: upstream.port,
+      path: path.pathname + path.search, method: incoming.method,
+      headers: { ...incoming.headers, host: upstream.host },
+    }, result => {
+      outgoing.writeHead(result.statusCode, result.headers);
+      result.pipe(outgoing);
+    });
+    relay.on('error', () => outgoing.destroy());
+    incoming.pipe(relay);
   });
-  const page = await context.newPage();
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  let context;
   try {
+    context = await browser.newContext({
+      baseURL: 'http://127.0.0.1:' + proxy.address().port,
+      serviceWorkers: 'allow',
+    });
+    const page = await context.newPage();
     await page.goto('/login');
     await expect(page.getByRole('heading', { name: 'С возвращением' })).toBeVisible();
     await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
@@ -131,31 +164,21 @@ test('actual service worker offline navigation contains no private HTML', async 
     expect(cachedPaths).not.toContain('/index.html');
     expect(cachedPaths).not.toContain('/login');
     expect(cachedPaths.every(path => path === '/offline.html' || path.startsWith('/assets/'))).toBe(true);
-    // Playwright's page offline emulation does not necessarily disable the
-    // service worker's own network target. Explicitly abort that real request
-    // (not the frame response) to exercise actual worker fallback.
-    let blockedWorkerRequest = false;
-    const matcher = '**/messenger';
-    await context.route(matcher, async route => {
-      if (route.request().serviceWorker()) {
-        blockedWorkerRequest = true;
-        await route.abort('internetdisconnected');
-      } else {
-        await route.continue();
-      }
-    });
+    accepting = false;
     const response = await page.goto('/messenger');
     expect(response.fromServiceWorker()).toBe(true);
     expect(response.status()).toBe(503);
-    expect(blockedWorkerRequest).toBe(true);
+    expect(droppedNavigation).toBeGreaterThan(0);
     await expect(page.getByRole('heading', { name: 'Нет соединения с PubChat' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Повторить' })).toBeVisible();
-    await context.setOffline(true);
     expect(await page.evaluate(() => fetch('/api/identity/v2/me', { cache: 'no-store' }).then(() => false, () => true))).toBe(true);
-    await context.setOffline(false);
-    await context.unroute(matcher);
+    accepting = true;
     await page.getByRole('link', { name: 'Повторить' }).click();
     await expect(page).toHaveURL(/\/login/);
     await expect(page.locator('.auth-screen')).toBeVisible();
-  } finally { await context.close(); }
+  } finally {
+    await context?.close();
+    proxy.closeAllConnections();
+    await new Promise(resolve => proxy.close(resolve));
+  }
 });

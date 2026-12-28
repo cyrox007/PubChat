@@ -33,6 +33,12 @@
     display: flex; flex: 1 1 0%; flex-direction: column; min-height: 0;
     width: 100%; max-width: none; margin: 0; padding: 0; overflow: hidden;
   }
+  /* Route animation previously translated the entire chat by 7px while
+     bottom navigation stayed fixed. Retain opacity but never move a chat. */
+  .app-shell--conversation .route-view-frame.ui-route-enter-from,
+  .app-shell--conversation .route-view-frame.ui-route-leave-to {
+    transform: none;
+  }
   html.pubchat-chat-viewport .app-shell--conversation > .app-content > .route-view-frame > :is(.space-shell, .dm-shell) {
     flex: 1 1 0%; min-height: 0; width: 100%; height: auto !important; margin: 0;
     max-height: 100%; box-sizing: border-box; overflow: hidden;
