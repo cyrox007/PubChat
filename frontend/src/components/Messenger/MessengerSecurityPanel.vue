@@ -253,7 +253,7 @@ const shortDevice = (value) => String(value || '').slice(0, 8);
 const refresh = (event) => { if (!event.detail?.peerUid || String(event.detail.peerUid) === peerAccountUid.value) loadPolicyAndSecurity(); };
 watch(peerAccountUid, () => { closeScanner(); shownQrDevice.value = ''; expanded.value = false; loadPolicyAndSecurity(); });
 onMounted(() => { window.addEventListener('pubchat:conversation-encryption-changed', refresh); window.addEventListener('pubchat:conversation-encryption-refresh', refresh); loadPolicyAndSecurity(); });
-onBeforeUnmount(() => { stopScannerStream(); window.removeEventListener('pubchat:conversation-encryption-changed', refresh); window.removeEventListener('pubchat:conversation-encryption-refresh', refresh); if (copyTimer) window.clearTimeout(copyTimer); });
+onBeforeUnmount(() => { requestGeneration++; stopScannerStream(); window.removeEventListener('pubchat:conversation-encryption-changed', refresh); window.removeEventListener('pubchat:conversation-encryption-refresh', refresh); if (copyTimer) window.clearTimeout(copyTimer); });
 </script>
 
 <style scoped>

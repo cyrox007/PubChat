@@ -86,6 +86,8 @@ const loading = ref(false);
 const saving = ref(false);
 const expanded = ref(false);
 let requestGeneration = 0;
+let disposed = false;
+let requestPeer = null;
 
 const activeDialog = computed(() => store.getters['messenger/getActiveDialog']);
 const visible = computed(() => route.name === 'messenger' && Boolean(activeDialog.value));
@@ -95,11 +97,11 @@ const activationBlocked = computed(() => policy.value?.system_policy === 'option
 	&& policy.value?.can_change
 	&& policy.value?.can_enable_e2ee === false);
 const compactTitle = computed(() => {
-	if (!policy.value) return 'Защита…';
+	if (!policy.value) return loading.value ? 'Защита…' : 'Режим неизвестен';
 	if (sendBlocked.value) return 'E2EE не готово';
 	return policy.value.effective_mode === 'e2ee' ? 'E2EE' : 'Обычный';
 });
-const modeLabel = computed(() => policy.value?.effective_mode === 'e2ee' ? 'E2EE' : 'Обычный');
+const modeLabel = computed(() => !policy.value ? 'Неизвестен' : policy.value.effective_mode === 'e2ee' ? 'E2EE' : 'Обычный');
 const reputationLabel = computed(() => ({
 	unknown: 'не оценена',
 	developing: 'формируется',
@@ -113,7 +115,7 @@ const statusIcon = computed(() => {
 	return policy.value.effective_mode === 'e2ee' ? 'fas fa-lock' : 'fas fa-lock-open';
 });
 const sourceLabel = computed(() => {
-	if (!policy.value) return 'проверяем режим';
+	if (!policy.value) return loading.value ? 'проверяем режим' : 'нет подтверждения';
 	if (policy.value.system_policy === 'required') return 'обязательно системой';
 	if (policy.value.system_policy === 'disabled') return 'отключено системой';
 	if (policy.value.configured_mode) return 'выбрано для диалога';
@@ -121,13 +123,13 @@ const sourceLabel = computed(() => {
 	return 'обычный режим по умолчанию';
 });
 const title = computed(() => {
-	if (!policy.value) return 'Проверяем защиту';
+	if (!policy.value) return loading.value ? 'Проверяем защиту' : 'Режим защиты неизвестен';
 	if (policy.value.system_policy === 'disabled') return 'Сквозное шифрование отключено системой';
 	if (policy.value.system_policy === 'required') return 'Сквозное шифрование обязательно';
 	return policy.value.effective_mode === 'e2ee' ? 'Сквозное шифрование включено' : 'Обычный диалог';
 });
 const detail = computed(() => {
-	if (!policy.value) return 'Загружаем режим разговора…';
+	if (!policy.value) return loading.value ? 'Загружаем режим разговора…' : 'Не удалось получить подтверждение режима защиты.';
 	if (policy.value.effective_mode === 'e2ee') {
 		return policy.value.crypto_ready
 			? 'Текст и вложения новых сообщений отправляются как зашифрованные данные для устройств участников.'
@@ -155,8 +157,7 @@ const publishState = () => {
 const load = async () => {
 	const peerUid = activeDialog.value;
 	const generation = ++requestGeneration;
-	policy.value = null;
-	expanded.value = false;
+	if (requestPeer !== peerUid) { policy.value = null; expanded.value = false; requestPeer = peerUid; }
 	if (!visible.value || !peerUid) {
 		policy.value = null;
 		expanded.value = false;
@@ -167,17 +168,18 @@ const load = async () => {
 	publishState();
 	try {
 		const response = await MessengerService.getConversationEncryption(peerUid);
-		if (generation === requestGeneration) {
+		if (!disposed && generation === requestGeneration && activeDialog.value === peerUid) {
 			policy.value = response.data?.encryption || null;
 			if (sendBlocked.value || activationBlocked.value) expanded.value = true;
 			publishState();
 		}
 	} catch (error) {
-		if (generation === requestGeneration) policy.value = null;
+		if (disposed || generation !== requestGeneration || activeDialog.value !== peerUid) return;
+		policy.value = null;
 		console.warn('Не удалось загрузить режим шифрования разговора', error);
 		publishState();
 	} finally {
-		if (generation === requestGeneration) loading.value = false;
+		if (!disposed && generation === requestGeneration) loading.value = false;
 	}
 };
 
@@ -187,9 +189,11 @@ const setMode = async (mode) => {
 		expanded.value = true;
 		return;
 	}
+	const peerUid = activeDialog.value;
 	saving.value = true;
 	try {
-		const response = await MessengerService.setConversationEncryption(activeDialog.value, mode);
+		const response = await MessengerService.setConversationEncryption(peerUid, mode);
+		if (disposed || activeDialog.value !== peerUid || !visible.value) return;
 		policy.value = response.data?.encryption || policy.value;
 		if (sendBlocked.value || activationBlocked.value) expanded.value = true;
 		publishState();
@@ -197,7 +201,7 @@ const setMode = async (mode) => {
 			detail: { peerUid: activeDialog.value, encryption: policy.value },
 		}));
 	} catch (error) {
-		if (error.response?.data?.detail?.error_type === 'e2ee_privilege_required') expanded.value = true;
+		if (!disposed && activeDialog.value === peerUid && error.response?.data?.detail?.error_type === 'e2ee_privilege_required') expanded.value = true;
 		console.error('Не удалось изменить режим шифрования разговора', error);
 	} finally {
 		saving.value = false;
@@ -209,7 +213,7 @@ const refresh = (event) => {
 	if (!event.detail?.peerUid || String(event.detail.peerUid) === String(activeDialog.value)) load();
 };
 window.addEventListener('pubchat:conversation-encryption-refresh', refresh);
-onBeforeUnmount(() => window.removeEventListener('pubchat:conversation-encryption-refresh', refresh));
+onBeforeUnmount(() => { disposed = true; requestGeneration++; window.removeEventListener('pubchat:conversation-encryption-refresh', refresh); });
 </script>
 
 <style scoped>

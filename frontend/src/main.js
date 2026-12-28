@@ -2,7 +2,6 @@ import { createApp } from 'vue';
 import App from './App.vue';
 import router from './router';
 import store from './stores';
-import CallOverlay from '@/components/Calls/CallOverlay.vue';
 import { registerPubChatServiceWorker } from '@/pwa/registerServiceWorker';
 import { avatarFallbackDataUrl, publicAssetUrl } from '@/utils/publicAssetUrl';
 
@@ -73,14 +72,6 @@ const bootstrap = async () => {
 	app.use(router);
 	await router.isReady();
 	app.mount('#app');
-
-	const callRoot = document.createElement('div');
-	callRoot.id = 'pubchat-call-root';
-	document.body.appendChild(callRoot);
-	const callApp = createApp(CallOverlay);
-	callApp.use(store);
-	callApp.use(router);
-	callApp.mount(callRoot);
 
 
 	window.addEventListener('pubchat:account-access-restricted', () => {

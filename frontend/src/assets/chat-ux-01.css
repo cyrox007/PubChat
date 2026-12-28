@@ -13,11 +13,18 @@
 .app-shell--conversation .conversation-card {min-height:60px;border-radius:12px;box-shadow:none;transform:none!important}
 .app-shell--conversation .conversation-card:hover {box-shadow:none}
 .app-shell--conversation .conversation-copy small {color:var(--ui-text-muted);font-size:.82rem}
-.app-shell--conversation .active-persona {min-height:44px}
+.app-shell--conversation .active-persona {min-height:44px;flex:1;min-width:0}
+.app-shell--conversation .active-persona__avatar {flex:0 0 2.55rem}
+.app-shell--conversation .active-persona__copy {min-width:0}
 .app-shell--conversation .dm-conversation__header {min-height:64px}
 .app-shell--conversation .active-persona__copy strong {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .app-shell--conversation .active-persona__copy small {color:var(--ui-text-muted);font-size:.8rem}
-.app-shell--conversation :is(.dm-stream,.message-stream) {padding-inline:clamp(12px,4vw,48px);background:var(--ui-bg)}
+.app-shell--conversation :is(.dm-stream,.message-stream) {padding-inline:clamp(12px,4vw,48px);background:var(--ui-bg);display:flex;flex-direction:column}
+.app-shell--conversation :is(.dm-stream,.message-stream) > .message {flex-shrink:0}
+.app-shell--conversation :is(.dm-stream,.message-stream) > .message:first-child {margin-block-start:auto}
+.app-shell--conversation .message-stream > .message.sender {align-self:flex-end}
+.app-shell--conversation .dm-stream > .message.sent {align-self:flex-end}
+.app-shell--conversation :is(.message-stream,.dm-stream) > .message:not(.sender):not(.sent) {align-self:flex-start}
 .app-shell--conversation :is(.message-stream,.dm-stream) .message-text {font-size:1rem;line-height:1.45}
 .app-shell--conversation :is(.message-stream,.dm-stream) :is(.timestamp,.message-time,.transport-label,.edited-label) {font-size:.75rem;color:var(--ui-text-muted)}
 .app-shell--conversation :is(.message-stream,.dm-stream) .message {box-shadow:none}

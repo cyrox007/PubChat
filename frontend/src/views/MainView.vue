@@ -114,6 +114,7 @@
 					<span v-else>Восстанавливаем связь с пространством…</span>
 				</div>
 
+				<SpaceLivePresence />
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
 					@send-message="handleSendMessage"
@@ -149,6 +150,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
+import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';

@@ -8,6 +8,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
   test.setTimeout(120000);
   const context = await browser.newContext({ baseURL:process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173', viewport:{width:1440,height:900} });
   const page = await context.newPage();
+  let releaseMode = () => {};
   const baseline = process.env.PUBCHAT_UX_BASELINE === '1';
   const shot = name => page.screenshot({path:testInfo.outputPath(`${baseline?'before':'after'}-${name}.png`)});
   try {
@@ -27,7 +28,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await expect(page.getByPlaceholder('Сообщение',{exact:true})).toBeEnabled();
     await page.evaluate(() => {
       const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
-      for(let n=0;n<9;n++) store.commit('chat/addMessage',{frontId:'ux-space-'+n,content:'Тест сообщения пространства '+n,content_type:'text',isCurrentUser:n%2===0,status:'sent',sender:{uid:'fixture',name:'Участник'},created_at:new Date(1700000000000+n*1000).toISOString()});
+      for(let n=0;n<9;n++) store.commit('chat/addMessage',{frontId:'ux-space-'+n,content:'Тест сообщения пространства '+n,content_type:'text',isCurrentUser:n%2===0,status:'sent',sender:{uid:n%2===0?store.getters.getUser.uid:'fixture',name:n%2===0?'Вы':'Участник'},created_at:new Date(1700000000000+n*1000).toISOString()});
     });
     await expect(page.locator('.message-stream .message')).toHaveCount(9);
     for (const [width,height] of [[1280,720],[1366,768],[1440,900],[1920,1080]]) {
@@ -52,7 +53,18 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     }
     const peers = ['00000000-0000-4000-8000-000000000111','00000000-0000-4000-8000-000000000222'];
     await page.route('**/api/messenger/dialogs', route=>route.fulfill({json:{status:'ok',dialogs:[{partner_id:peers[0],partner:{display_name:'Анна — тест',username:'anna'},last_message:'Макеты готовы',unread_count:2},{partner_id:peers[1],partner:{display_name:'Дмитрий — тест',username:'dmitry'},last_message:'Спасибо',unread_count:0}]}}));
-    await page.route('**/api/messenger/conversations/*/encryption', route=>route.fulfill({json:{encryption:{effective_mode:'plaintext',system_policy:'disabled',can_change:false,crypto_ready:false}}}));
+    let modeStarted = false;
+    const modeHold = new Promise(resolve => { releaseMode = resolve; });
+    await page.route('**/api/messenger/conversations/*/encryption', async route => {
+      const peerA = route.request().url().includes(peers[0]);
+      if (route.request().method() === 'PUT') {
+        modeStarted = true;
+        await modeHold;
+        await route.fulfill({json:{encryption:{effective_mode:'e2ee',system_policy:'optional',can_change:true,can_enable_e2ee:true,crypto_ready:false}}});
+        return;
+      }
+      await route.fulfill({json:{encryption:{effective_mode:'plaintext',system_policy:peerA?'optional':'disabled',can_change:peerA,can_enable_e2ee:peerA,crypto_ready:false}}});
+    });
     await page.locator('.desktop-nav a[href="/messenger"]').click();
     await expect(page.locator('.conversation-card')).toHaveCount(2);
     if(!baseline){
@@ -68,7 +80,16 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await expect(input).toBeEnabled();
     if (!baseline) {
     await input.fill('Не отправленный текст А');
+    await page.getByRole('button',{name:'E2EE',exact:true}).click();
+    await expect.poll(()=>modeStarted).toBe(true);
     await page.locator('.conversation-card').nth(1).click();
+    await expect(page.locator('.conversation-encryption__copy strong')).toHaveText('Обычный');
+    const lateResponse = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().includes(peers[0]));
+    releaseMode();
+    await (await lateResponse).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // The late response belongs to A; it must not masquerade as B’s mode.
+    await expect(page.locator('.conversation-encryption__copy strong')).toHaveText('Обычный');
     await expect(input).toHaveValue('');
     await input.fill('Не отправленный текст Б');
     await page.locator('.conversation-card').first().click();
@@ -79,6 +100,11 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       for(let n=0;n<9;n++)store.commit('messenger/ADD_MESSAGE',{userId:peer,message:{frontId:'ux-dm-'+n,content:'Тестовое личное сообщение '+n,content_type:'text',status:'sent',isCurrentUser:n%2===0,is_read:true,created_at:new Date(1700000000000+n*1000).toISOString()}});
     },peers[0]);
     await expect(page.locator('.dm-stream .message')).toHaveCount(9);
+    if (!baseline) {
+      await expect(page.locator('.dm-conversation__header .call-launcher button')).toHaveCount(2);
+      await expect(page.locator('.call-launcher')).toHaveCount(1);
+      await expect(page.locator('.dm-conversation .live-presence')).toHaveCount(0);
+    }
     for(const [width,height] of [[1280,720],[1366,768],[1440,900],[1920,1080]]){
       await page.setViewportSize({width,height});
       await expect(page.locator('.desktop-nav')).toBeVisible();
@@ -106,5 +132,5 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await expect(input).toHaveValue('Не отправленный текст А');
     await page.getByRole('button',{name:'Назад к разговорам'}).click();
     await expect(page.getByRole('button',{name:'Непрочитанные'})).toHaveAttribute('aria-pressed','true');
-  } finally { await context.close(); }
+  } finally { releaseMode(); await context.close(); }
 });

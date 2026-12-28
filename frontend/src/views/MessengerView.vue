@@ -97,11 +97,12 @@
 							<small>{{ isOnline(activeDialog) ? 'Сейчас в PubChat' : 'Не в сети' }}</small>
 						</span>
 					</RouterLink>
+					<CallLauncher />
 				</header>
 
 				<div class="dm-privacy" aria-label="Защита разговора">
-					<ConversationEncryptionControl />
-					<MessengerSecurityPanel />
+					<ConversationEncryptionControl :key="`mode:${activeDialog}`" />
+					<MessengerSecurityPanel :key="`keys:${activeDialog}`" />
 				</div>
 
 				<div class="message-viewport">
@@ -169,6 +170,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import MessengerService from '@/API/MessengerService';
+import CallLauncher from '@/components/Calls/CallLauncher.vue';
 import ConversationEncryptionControl from '@/components/Messenger/ConversationEncryptionControl.vue';
 import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';

@@ -125,6 +125,8 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
     await expect(page).toHaveURL(/\/messenger$/);
     await expect(page.locator('.dm-shell')).toBeVisible();
     await exercise('dm', '.dm-stream');
+    await expect(page.locator('.dm-conversation .live-presence')).toHaveCount(0);
+    await expect(page.locator('.dm-conversation__header .call-launcher button')).toHaveCount(2);
     await page.getByRole('button', {name:'Назад к разговорам'}).click();
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
     await expect(page.getByRole('group', {name:'Фильтр разговоров'})).toBeVisible();
