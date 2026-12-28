@@ -345,6 +345,14 @@ async def handle_send_private_message(
             await inspect_plaintext_write(
                 db_session, data["content"], surface="messenger_plaintext", operation="send"
             )
+        elif content_type in {"file", "image", "video", "voice", "audio"}:
+            caption = data.get("content")
+            if isinstance(caption, str) and caption.strip():
+                # This legacy endpoint is gated by EncryptionPolicyWebSocket;
+                # encrypted/unknown envelopes never enter caption inspection.
+                await inspect_plaintext_write(
+                    db_session, caption, surface="media_caption", operation="send"
+                )
         persisted_media_metadata, saved_upload_urls, uploaded_bytes = _persist_private_message_media(
             content_type,
             data.get("media_metadata"),
