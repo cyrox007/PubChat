@@ -47,3 +47,17 @@ assert.equal((await sandbox.action({state,commit},msg)).encrypted,true); assert.
 peerCrypto=false; assert.equal((await sandbox.action({state,commit},msg)).encrypted,false);assert.equal(frames.length,1);
 assert.equal(JSON.parse(frames[0]).media_metadata.files[0].type,'image/png');
 console.log('Attachment preparation, HEIF bounds, actual MIME/signatures, error mapping and DM fail-closed dispatch: PASS');
+
+// Exercise actual composer guard with Vue-like refs (truthiness of the ref
+// object is not the boolean value). Both text and media must reach emit.
+const composerSource=readFileSync(new URL('../src/components/MessageComposer/index.vue',import.meta.url),'utf8');
+const prepareSource=composerSource.slice(composerSource.indexOf('const prepareMessage = async'),composerSource.indexOf('\nonUnmounted('));
+const sent=[];
+const refs={props:{isDisabled:false},sending:{value:false},preparingFiles:{value:false},messageInput:{value:'text fixture'},selectedFiles:{value:[]},recordedMedia:{value:null},replyTo:{value:null},attachmentError:{value:''}};
+const composerContext={...refs,determineContentType:()=>refs.selectedFiles.value.length?'image':'text',processFiles:async()=>refs.selectedFiles.value,processRecorded:async()=>null,emit:(name,payload)=>sent.push({name,payload}),clearRecording(){},clearReply(){}};
+vm.createContext(composerContext);vm.runInContext(prepareSource+'\nthis.prepareMessage=prepareMessage;',composerContext);
+await composerContext.prepareMessage();assert.equal(sent[0].payload.content,'text fixture');assert.equal(sent[0].payload.content_type,'text');
+refs.selectedFiles.value=[{type:'image/png',size:9}];await composerContext.prepareMessage();assert.equal(sent[1].payload.content_type,'image');assert.equal(sent[1].payload.media_metadata.files[0].type,'image/png');
+refs.messageInput.value='blocked';for(const blocked of [refs.sending,refs.preparingFiles]){blocked.value=true;await composerContext.prepareMessage();assert.equal(sent.length,2);blocked.value=false;}
+refs.props.isDisabled=true;await composerContext.prepareMessage();assert.equal(sent.length,2);
+console.log('Actual composer guards and text/photo emit: PASS');

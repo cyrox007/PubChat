@@ -228,7 +228,7 @@ const determineContentType = () => {
   return 'text';
 };
 const prepareMessage = async () => {
-  if (props.isDisabled || sending || preparingFiles.value || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
+  if (props.isDisabled || sending.value || preparingFiles.value || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   sending.value = true;
   try {
     const type = determineContentType();
