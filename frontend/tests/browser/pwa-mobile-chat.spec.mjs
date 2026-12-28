@@ -49,6 +49,7 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
     const exercise = async (surface, streamSelector) => {
       const stream = page.locator(streamSelector);
       await addRows(surface, 1, 25);
+      await expect.poll(() => stream.evaluate(el => getComputedStyle(el).scrollBehavior)).toBe('auto');
       await expect(stream.locator('.message')).toHaveCount(25);
       const distance = () => stream.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
       await expect.poll(distance).toBeLessThanOrEqual(64);

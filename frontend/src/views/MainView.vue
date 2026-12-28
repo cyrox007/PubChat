@@ -451,7 +451,7 @@ onBeforeUnmount(() => {
 .space-loading__bubble--right { align-self: flex-end; width: min(52%, 23rem); }
 .space-loading__bubble--short { width: min(38%, 16rem); height: 2.6rem; }
 .conversation-area { min-height: 0; flex: 1; display: flex; flex-direction: column; }
-.message-stream { min-height: 0; flex: 1; overflow-y: auto; padding: var(--ui-space-4) clamp(var(--ui-space-3), 3vw, var(--ui-space-6)); scroll-behavior: smooth; }
+.message-stream { min-height: 0; flex: 1; overflow-y: auto; padding: var(--ui-space-4) clamp(var(--ui-space-3), 3vw, var(--ui-space-6)); scroll-behavior: auto; }
 .stream-empty { min-height: 100%; display: grid; place-items: center; align-content: center; gap: var(--ui-space-2); text-align: center; color: var(--ui-text-muted); }
 .stream-empty__icon { width: 3.25rem; height: 3.25rem; display: grid; place-items: center; border-radius: 50%; background: var(--ui-primary-soft); color: var(--ui-primary); font-size: var(--ui-text-xl); }
 .stream-empty strong { color: var(--ui-text); font-size: var(--ui-text-lg); }
