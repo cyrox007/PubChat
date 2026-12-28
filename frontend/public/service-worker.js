@@ -51,7 +51,7 @@ self.addEventListener('fetch', (event) => {
   // Only known SPA routes can use the dedicated neutral offline document.
   if (request.mode === 'navigate') {
     if (!isAppNavigation(url)) return;
-    event.respondWith(fetch(request).catch(async () => {
+    event.respondWith(fetch(request, { cache: 'no-store' }).catch(async () => {
       const offline = await caches.match(OFFLINE_URL, { cacheName: SHELL_CACHE });
       return offline ? new Response(await offline.text(), {
         status: 503,

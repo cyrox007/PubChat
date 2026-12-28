@@ -131,13 +131,29 @@ test('actual service worker offline navigation contains no private HTML', async 
     expect(cachedPaths).not.toContain('/index.html');
     expect(cachedPaths).not.toContain('/login');
     expect(cachedPaths.every(path => path === '/offline.html' || path.startsWith('/assets/'))).toBe(true);
-    await context.setOffline(true);
+    // Playwright's page offline emulation does not necessarily disable the
+    // service worker's own network target. Explicitly abort that real request
+    // (not the frame response) to exercise actual worker fallback.
+    let blockedWorkerRequest = false;
+    const matcher = '**/messenger';
+    await context.route(matcher, async route => {
+      if (route.request().serviceWorker()) {
+        blockedWorkerRequest = true;
+        await route.abort('internetdisconnected');
+      } else {
+        await route.continue();
+      }
+    });
     const response = await page.goto('/messenger');
+    expect(response.fromServiceWorker()).toBe(true);
     expect(response.status()).toBe(503);
+    expect(blockedWorkerRequest).toBe(true);
     await expect(page.getByRole('heading', { name: 'Нет соединения с PubChat' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Повторить' })).toBeVisible();
-    expect(await page.evaluate(() => fetch('/api/identity/v2/me').then(() => false, () => true))).toBe(true);
+    await context.setOffline(true);
+    expect(await page.evaluate(() => fetch('/api/identity/v2/me', { cache: 'no-store' }).then(() => false, () => true))).toBe(true);
     await context.setOffline(false);
+    await context.unroute(matcher);
     await page.getByRole('link', { name: 'Повторить' }).click();
     await expect(page).toHaveURL(/\/login/);
     await expect(page.locator('.auth-screen')).toBeVisible();

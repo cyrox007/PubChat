@@ -27,6 +27,7 @@ const caches = {
 vm.runInNewContext(readFileSync(new URL('../public/service-worker.js',import.meta.url),'utf8'),{
   self:{location:{origin},addEventListener:(name,fn)=>handlers[name]=fn,skipWaiting:async()=>{},clients:{claim:async()=>{}}},
   URL, Response, caches, fetch: async(input, options)=>{
+    if (input?.mode === 'navigate') assert.equal(options.cache,'no-store');
     if(!online) throw Error('offline');
     if (input instanceof URL && input.pathname === '/offline.html') {
       assert.deepEqual(options.credentials,'omit');
