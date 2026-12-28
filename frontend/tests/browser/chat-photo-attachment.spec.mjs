@@ -5,6 +5,29 @@ import { test, expect } from '@playwright/test';
 test('photo composer rejects unsupported inputs, sends PNG and shows precise WS upload error', async ({page}, testInfo) => {
   const base = new URL(process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173');
   expect(['127.0.0.1','localhost']).toContain(base.hostname);
+  let frontId;
+  const trace = { outgoing: null, response: null, socketClosed: false, pageErrors: 0 };
+  page.on('pageerror', () => trace.pageErrors++);
+  page.on('websocket', socket => {
+    if (!socket.url().includes('/ws/v2/rooms/')) return;
+    socket.on('close', () => trace.socketClosed = true);
+    socket.on('framesent', ({payload}) => {
+      try {
+        const frame = JSON.parse(payload);
+        if (frame.content !== 'photo fixture') return;
+        frontId = frame.frontId;
+        const f = frame.media_metadata?.files?.[0];
+        trace.outgoing = { contentType: frame.content_type, mime: f?.type, dataUrlType: f?.url?.match(/^data:([^;,]+)/)?.[1], byteCount: f?.size };
+      } catch { /* ignore non-JSON test transport */ }
+    });
+    socket.on('framereceived', ({payload}) => {
+      try {
+        const frame = JSON.parse(payload);
+        if (!frontId || frame.frontId !== frontId) return;
+        trace.response = { type: frame.type, errorType: frame.error_type, committed: Boolean(frame.uid) };
+      } catch { /* ignore non-JSON test transport */ }
+    });
+  });
   const handle = 'pwph'+Date.now().toString(36)+Math.random().toString(36).slice(2,7);
   await page.goto('/registration');
   await page.getByLabel('Как вас называть?').fill('Photo fixture');
@@ -39,7 +62,23 @@ test('photo composer rejects unsupported inputs, sends PNG and shows precise WS 
   await composer.getByPlaceholder('Сообщение',{exact:true}).fill('photo fixture');
   await composer.getByRole('button',{name:'Отправить',exact:true}).click();
   // ACK and persisted real synthetic attachment, not merely optimistic row.
-  await expect(page.locator('.message').filter({hasText:'photo fixture'}).locator('[aria-label="Сохранено на сервере"]')).toBeVisible();
+  // The trace prints only synthetic MIME/type/status and never base64, IDs,
+  // tokens, file names, raw error detail or user messages.
+  try {
+    await expect.poll(() => trace.outgoing).not.toBeNull();
+    await expect.poll(() => trace.response).not.toBeNull();
+    expect(trace.response).toMatchObject({type:'message', committed:true});
+    await expect(page.locator('.message').filter({hasText:'photo fixture'}).locator('[aria-label="Сохранено на сервере"]')).toBeVisible();
+  } catch (error) {
+    const state = await page.evaluate(() => {
+      const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+      const msg=store.state.chat.messages.find(item=>item.content==='photo fixture');
+      return { status:msg?.status, committed:Boolean(msg?.uid), noticeType:store.state.chat.realtimeNotice?.type, connection:store.state.chat.connectionState };
+    });
+    console.log('PHOTO_FIXTURE_DIAGNOSTIC',JSON.stringify({trace,state}));
+    await page.screenshot({path:testInfo.outputPath('space-photo-failed.png')});
+    throw error;
+  }
   const file = await page.evaluate(()=>{
     const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;
     const m=store.state.chat.messages.find(item=>item.content==='photo fixture'&&item.uid);
