@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as messageIdentity from '../src/utils/messageIdentity.js';
+import { uploadErrorNotice } from '../src/utils/uploadErrorNotice.js';
+globalThis.__uploadErrorNotice = uploadErrorNotice;
 let resolveTicket;
 let ticketRequests = 0;
 globalThis.WebSocket = {CONNECTING: 0, OPEN: 1};
@@ -11,6 +13,7 @@ globalThis.clearTimeout = key => timers.delete(key);
 globalThis.setInterval = () => ++id;
 globalThis.clearInterval = () => {};
 const source = readFileSync(new URL('../src/stores/chat.js', import.meta.url), 'utf8')
+ .replace(/import \{ uploadErrorNotice[^;]+;/, 'const uploadErrorNotice = globalThis.__uploadErrorNotice;')
  .replace(/import UsersService[^;]+;/, 'const UsersService = {};')
  .replace(/import RealtimeService[^;]+;/, 'const RealtimeService = globalThis.__roomApi;')
  .replace(/import \{ upsertMessage[^;]+;/, 'const { upsertMessage, sameMessage } = globalThis.__messageIdentity;');
