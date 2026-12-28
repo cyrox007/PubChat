@@ -108,7 +108,7 @@ test('moderation view discards delayed evidence and actions from previous or los
   // The completed decision belongs to the selected case at submit, never the next case.
   await card('case-A').click();
   delayedDecision = { uid: 'case-A', ...deferred() };
-  await panel.getByLabel('Пояснение пользователю').fill('Synthetic decision');
+  await panel.locator('form.decision').getByLabel('Пояснение пользователю').fill('Synthetic decision');
   const save = panel.getByRole('button', { name: 'Сохранить решение' });
   await expect(save).toBeEnabled();
   await save.click();
