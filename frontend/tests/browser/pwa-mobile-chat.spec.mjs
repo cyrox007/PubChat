@@ -72,7 +72,13 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
         expect(box.routeMoved).toBe(false);
         await page.screenshot({path: testInfo.outputPath(surface + '-' + width + '.png')});
       }
-      await stream.evaluate(el => { el.scrollTop=0; });
+      // Playwright does not expose a native finger-swipe API across these
+      // engines: dispatch the gesture then perform its actual DOM scrolling.
+      await stream.evaluate(el => {
+        el.dispatchEvent(new Event('touchmove', { bubbles: true }));
+        el.scrollTop = 0;
+      });
+      await expect.poll(() => stream.evaluate(el => el.scrollTop)).toBeLessThanOrEqual(1);
       await expect(page.getByRole('button', {name:'К последним ↓'})).toBeVisible();
       const before = await stream.evaluate(el => el.scrollTop);
       await addRows(surface,26,1);
