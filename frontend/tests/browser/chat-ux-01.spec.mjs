@@ -378,7 +378,7 @@ test('R02 dialog snapshot preserves initial counts, includes live new peers and 
   const row = (peer,n,unread,time) => ({partner_id:peer,partner:{username:peer===peers[0]?'alpha':'beta'},last_message:'Снимок',last_message_uid:uid(n),last_message_time:t(time),unread_count:unread});
   let calls=0;
   const releases = [];
-  const gates = Array.from({length:3},(_,i)=>new Promise(resolve=>releases[i]=resolve));
+  const gates = Array.from({length:6},(_,i)=>new Promise(resolve=>releases[i]=resolve));
   const emit = (peer,n,time,own=false) => page.evaluate(async data => {
     const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;
     const me=store.getters.getUser.uid;
@@ -402,12 +402,15 @@ test('R02 dialog snapshot preserves initial counts, includes live new peers and 
     await expect(page).toHaveURL(/\/$/);
     await page.route('**/api/messenger/dialogs', async route => {
       const call=++calls;
-      if(call<=3) await gates[call-1];
+      if(call<=6) await gates[call-1];
       let dialogs;
       if(call===1) dialogs=[row(peers[0],1,5,10),row(peers[1],2,0,5)];
       else if(call===2) dialogs=[row(peers[0],11,6,11),row(peers[1],12,1,12)];
       else if(call===3) dialogs=[row(peers[0],11,6,11),row(peers[1],13,1,14)];
-      else dialogs=[row(peers[0],11,6,11),row(peers[1],13,2,14)];
+      else if(call===4) dialogs=[row(peers[0],11,6,11),row(peers[1],13,2,14)];
+      else if(call===5) dialogs=[row(peers[0],11,6,11),row(peers[1],13,4,14)];
+      else if(call===6) dialogs=[row(peers[0],11,6,11),row(peers[1],13,5,14)];
+      else dialogs=[row(peers[0],11,6,11),row(peers[1],18,6,14)];
       await route.fulfill({json:{status:'ok',dialogs}});
     });
     await page.locator('.desktop-nav a[href="/messenger"]').click();
@@ -432,8 +435,32 @@ test('R02 dialog snapshot preserves initial counts, includes live new peers and 
     await emit(peers[1],14,13); // Older than the snapshot's latest; inclusion ambiguous.
     releases[2]();
     await expect.poll(()=>calls).toBe(4); // One bounded post-event authoritative read.
+    releases[3]();
     await waitApplied();
     await expect(badge(peers[1])).toHaveText('2');
+    // The first ambiguous snapshot has four unread; the second has five.
+    // A second WS arrival during that second GET is absent even though its
+    // timestamp ties the latest row. Previous R02 stops at five permanently.
+    await refresh();
+    await expect.poll(()=>calls).toBe(5);
+    await emit(peers[1],17,13);
+    await expect(badge(peers[1])).toHaveText('3');
+    releases[4]();
+    await expect.poll(()=>calls).toBe(6);
+    await expect(badge(peers[1])).toHaveText('4');
+    await refresh(); // Concurrent refresh joins the current job.
+    await emit(peers[1],18,14);
+    await expect(badge(peers[1])).toHaveText('5');
+    releases[5]();
+    await expect.poll(()=>calls).toBe(7); // Deferred, coalesced authoritative read.
+    await waitApplied();
+    await expect(badge(peers[1])).toHaveText('6');
+    await expect.poll(()=>page.evaluate(({peer,id})=>{
+      const state=document.querySelector('#app').__vue_app__.config.globalProperties.$store.state.messenger;
+      return state.dialogIndex[peer].last_message_uid===id && !state.dialogReconcile;
+    },{peer:peers[1],id:uid(18)})).toBe(true);
+    await page.waitForTimeout(1200); // A clean snapshot cannot start a polling loop.
+    expect(calls).toBe(7);
     await page.getByRole('button',{name:'Непрочитанные'}).click();
     await emit(peers[2],15,15);
     await emit(peers[2],15,15); // Replay cannot increment again.
@@ -441,7 +468,7 @@ test('R02 dialog snapshot preserves initial counts, includes live new peers and 
     await expect(page.locator(`[data-peer="${peers[2]}"]`)).toBeVisible();
     await expect(badge(peers[2])).toHaveText('1');
     await expect(badge(peers[0])).toHaveText('6');
-    await expect(badge(peers[1])).toHaveText('2');
+    await expect(badge(peers[1])).toHaveText('6');
     await expect(page.locator('.conversation-card').first()).toHaveAttribute('data-peer',peers[2]);
     for (const width of [1560,390,320]) {
       await page.setViewportSize({width,height:844});

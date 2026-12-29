@@ -17,6 +17,18 @@ let messengerConnectTimer = null;
 let messengerConnectionGeneration = 0;
 let dialogRefreshSequence = 0;
 const MAX_DIALOG_REFRESH_EVENTS = 1000;
+const DIALOG_RECONCILE_DELAY_MS = 1000;
+// One scheduler per store. Only an ambiguous arrival during an actual
+// request can extend reconciliation; a network error cannot start a loop.
+const dialogSchedulers = new WeakMap();
+const dialogScheduler = state => {
+    if (!dialogSchedulers.has(state)) dialogSchedulers.set(state, { timer:null, job:null });
+    return dialogSchedulers.get(state);
+};
+const cancelDeferredDialogRefresh = scheduler => {
+    if (scheduler.timer !== null) clearTimeout(scheduler.timer);
+    scheduler.timer = null;
+};
 
 const clearConnectTimer = () => {
     if (messengerConnectTimer) clearTimeout(messengerConnectTimer);
@@ -57,6 +69,7 @@ export default {
 		dialogIndex: {},
         dialogRefresh: null,
         dialogReconcile: false,
+        dialogEpoch:0,
 		notifications: [],
 		onlineStatuses: {},
 		statusSubscriptions: new Set(),
@@ -99,6 +112,9 @@ export default {
             }
         },
         RESET_DIALOG_INDEX(state) {
+            cancelDeferredDialogRefresh(dialogScheduler(state));
+            dialogScheduler(state).job = null;
+            state.dialogEpoch++;
             state.dialogIndex = {};
             state.dialogRefresh = null;
             state.dialogReconcile = false;
@@ -113,6 +129,11 @@ export default {
             state.dialogIndex = merged.index;
             state.dialogReconcile = merged.reconcile;
             state.dialogRefresh = null;
+        },
+        FAIL_DIALOG_REFRESH(state, id) {
+            if (state.dialogRefresh?.id === id && (state.dialogRefresh.events.length || state.dialogRefresh.overflow)) {
+                state.dialogReconcile = true;
+            }
         },
         END_DIALOG_REFRESH(state, id) {
             if (state.dialogRefresh?.id === id) state.dialogRefresh = null;
@@ -206,28 +227,57 @@ export default {
 		},
 	},
     actions: {
-        async hydrateDialogs({ state, commit, rootGetters }) {
+        hydrateDialogs({ state, commit, rootGetters, dispatch }, { deferred = false } = {}) {
             const identity = rootGetters.getUser?.uid;
-            if (!identity) return { superseded:true };
-            // At most one additional read after the live event. This avoids
-            // guessing an ambiguous inclusion or spinning during a busy chat.
-            for (let pass = 0; pass < 2; pass++) {
-                const id = ++dialogRefreshSequence;
-                commit('BEGIN_DIALOG_REFRESH', id);
-                try {
-                    const response = await MessengerService.getDialogs();
-                    if (state.dialogRefresh?.id !== id || rootGetters.getUser?.uid !== identity) return {superseded:true};
-                    if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
-                    commit('APPLY_DIALOG_SNAPSHOT', { id, rows:response.data.dialogs || [] });
-                    if (!state.dialogReconcile) return {reconciliationPending:false};
-                } catch (error) {
-                    if (pass === 0) throw error;
-                    return {reconciliationPending:true};
-                } finally {
-                    commit('END_DIALOG_REFRESH', id);
+            if (!identity) return Promise.resolve({superseded:true});
+            const epoch = state.dialogEpoch;
+            const scheduler = dialogScheduler(state);
+            if (scheduler.job) return scheduler.job;
+            cancelDeferredDialogRefresh(scheduler);
+            const current = () => state.dialogEpoch === epoch && rootGetters.getUser?.uid === identity;
+            const scheduleAfterArrival = () => {
+                if (!current() || scheduler.timer !== null) return;
+                scheduler.timer = setTimeout(() => {
+                    scheduler.timer = null;
+                    if (current() && state.dialogReconcile) {
+                        // No recursive immediate read; coalesce into one delayed
+                        // request. A fresh ambiguity during that request alone
+                        // can reserve another delayed request.
+                        void dispatch('hydrateDialogs', {deferred:true}).catch(() => {});
+                    }
+                }, DIALOG_RECONCILE_DELAY_MS);
+            };
+            const job = (async () => {
+                // Initial reads allow one immediate post-event snapshot. Later
+                // deferred reads are limited to one per delay, even under load.
+                const limit = deferred ? 1 : 2;
+                for (let pass = 0; pass < limit; pass++) {
+                    const id = ++dialogRefreshSequence;
+                    commit('BEGIN_DIALOG_REFRESH', id);
+                    try {
+                        const response = await MessengerService.getDialogs();
+                        if (!current() || state.dialogRefresh?.id !== id) return {superseded:true};
+                        if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
+                        commit('APPLY_DIALOG_SNAPSHOT', {id, rows:response.data.dialogs || []});
+                        if (!state.dialogReconcile) return {reconciliationPending:false};
+                        if (pass + 1 === limit) scheduleAfterArrival();
+                    } catch (error) {
+                        if (!current()) return {superseded:true};
+                        commit('FAIL_DIALOG_REFRESH', id);
+                        // Keep provisional live rows; no automatic busy retry on
+                        // transport failure. Next view/reconnect refresh may repair.
+                        if (pass === 0 && !deferred) throw error;
+                        return {reconciliationPending:true};
+                    } finally {
+                        commit('END_DIALOG_REFRESH', id);
+                    }
                 }
-            }
-            return {reconciliationPending:state.dialogReconcile};
+                return {reconciliationPending:state.dialogReconcile};
+            })();
+            scheduler.job = job;
+            const clear = () => { if (scheduler.job === job) scheduler.job = null; };
+            job.then(clear, clear);
+            return job;
         },
         async connectMessenger({ commit, state, dispatch }) {
             // A foreground event and app shell may race; keep pending tickets.
@@ -313,6 +363,7 @@ export default {
 							}, heartbeatMs);
 							dispatch('restoreStatusSubscriptions');
 							dispatch('flushPendingReadReceipts');
+                            if (state.dialogReconcile) void dispatch('hydrateDialogs', {deferred:true}).catch(() => {});
 							if (state.activeDialog) {
 								dispatch('requestConversation', {
 									otherUserId: state.activeDialog,
