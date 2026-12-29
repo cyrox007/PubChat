@@ -1,5 +1,8 @@
 import RealtimeService from '@/API/RealtimeService';
+import MessengerService from '@/API/MessengerService';
+import { liveDialog, mergeDialogSnapshot, sortedDialogs } from '@/utils/messengerDialogs';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
+import { isCanonicalDelivery } from '@/utils/messageConfirmation';
 import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
 import {
 	decryptMessageForCurrentDevice,
@@ -12,6 +15,20 @@ let messengerReconnectTimer = null;
 let messengerHeartbeatTimer = null;
 let messengerConnectTimer = null;
 let messengerConnectionGeneration = 0;
+let dialogRefreshSequence = 0;
+const MAX_DIALOG_REFRESH_EVENTS = 1000;
+const DIALOG_RECONCILE_DELAY_MS = 1000;
+// One scheduler per store. Only an ambiguous arrival during an actual
+// request can extend reconciliation; a network error cannot start a loop.
+const dialogSchedulers = new WeakMap();
+const dialogScheduler = state => {
+    if (!dialogSchedulers.has(state)) dialogSchedulers.set(state, { timer:null, job:null });
+    return dialogSchedulers.get(state);
+};
+const cancelDeferredDialogRefresh = scheduler => {
+    if (scheduler.timer !== null) clearTimeout(scheduler.timer);
+    scheduler.timer = null;
+};
 
 const clearConnectTimer = () => {
     if (messengerConnectTimer) clearTimeout(messengerConnectTimer);
@@ -49,7 +66,10 @@ export default {
 		realtimeNotice: null,
 		activeDialog: null,
 		conversations: {},
-		unreadCounts: {},
+		dialogIndex: {},
+        dialogRefresh: null,
+        dialogReconcile: false,
+        dialogEpoch:0,
 		notifications: [],
 		onlineStatuses: {},
 		statusSubscriptions: new Set(),
@@ -57,7 +77,8 @@ export default {
 	},
 	getters: {
 		getConversation: (state) => (userId) => state.conversations[userId] || [],
-		getUnreadCount: (state) => (userId) => state.unreadCounts[userId] || 0,
+		getUnreadCount: (state) => (userId) => state.dialogIndex[userId]?.unread_count || 0,
+        getDialogs: state => sortedDialogs(state.dialogIndex),
 		getActiveDialog: (state) => state.activeDialog,
 		isConnected: (state) => state.isConnected,
 		getConnectionState: (state) => state.connectionState,
@@ -83,30 +104,67 @@ export default {
 		SET_REALTIME_NOTICE(state, notice) {
 			state.realtimeNotice = notice;
 		},
-		SET_ACTIVE_DIALOG(state, userId) {
-			state.activeDialog = userId;
-			if (userId && state.unreadCounts[userId]) state.unreadCounts[userId] = 0;
-		},
-		ADD_MESSAGE(state, { userId, message }) {
+        SET_ACTIVE_DIALOG(state, userId) {
+            state.activeDialog = userId;
+            if (userId) {
+                if (state.dialogIndex[userId]) state.dialogIndex[userId].unread_count = 0;
+                if (state.dialogRefresh) state.dialogRefresh.readPeers[userId] = true;
+            }
+        },
+        RESET_DIALOG_INDEX(state) {
+            cancelDeferredDialogRefresh(dialogScheduler(state));
+            dialogScheduler(state).job = null;
+            state.dialogEpoch++;
+            state.dialogIndex = {};
+            state.dialogRefresh = null;
+            state.dialogReconcile = false;
+            state.activeDialog = null;
+        },
+        BEGIN_DIALOG_REFRESH(state, id) {
+            state.dialogRefresh = { id, events:[], readPeers:{}, overflow:false };
+        },
+        APPLY_DIALOG_SNAPSHOT(state, { id, rows }) {
+            if (state.dialogRefresh?.id !== id) return;
+            const merged = mergeDialogSnapshot(state.dialogIndex, rows, state.dialogRefresh, state.activeDialog);
+            state.dialogIndex = merged.index;
+            state.dialogReconcile = merged.reconcile;
+            state.dialogRefresh = null;
+        },
+        FAIL_DIALOG_REFRESH(state, id) {
+            if (state.dialogRefresh?.id === id && (state.dialogRefresh.events.length || state.dialogRefresh.overflow)) {
+                state.dialogReconcile = true;
+            }
+        },
+        END_DIALOG_REFRESH(state, id) {
+            if (state.dialogRefresh?.id === id) state.dialogRefresh = null;
+        },
+        ADD_MESSAGE(state, { userId, message }) {
             if (!state.conversations[userId]) state.conversations[userId] = [];
-            const exists = state.conversations[userId].some((item) => sameMessage(item, message));
+            const existing = state.conversations[userId].find(item => sameMessage(item, message));
             state.conversations[userId] = upsertMessage(state.conversations[userId], message);
-            if (exists) return;
-			if (state.activeDialog !== userId && !message.isCurrentUser) {
-				state.unreadCounts[userId] = (state.unreadCounts[userId] || 0) + 1;
-				const shouldNotify = message.notification?.notify_in_app ?? true;
-				if (shouldNotify) {
-					state.notifications.push({
-						uid: message.uid,
-						surface: 'messenger',
-						sender: message.sender,
-						content: message.content,
-						timestamp: message.timestamp,
-						userId,
-					});
-				}
-			}
-		},
+            // A server-confirmed message (including an own optimistic ACK)
+            // introduces/updates a dialog. Replay and uncommitted local rows
+            // do not create unread counts or duplicate bootstrap deltas.
+            if (!message.uid || existing?.uid || !userId) return;
+            const increment = state.activeDialog !== userId && !message.isCurrentUser && !message.is_read;
+            state.dialogIndex[userId] = liveDialog(state.dialogIndex[userId], userId, message, increment);
+            if (state.dialogRefresh) {
+                const refresh = state.dialogRefresh;
+                if (refresh.events.length < MAX_DIALOG_REFRESH_EVENTS) {
+                    refresh.events.push({ peer:userId, uid:message.uid, time:message.created_at || null, increment });
+                } else refresh.overflow = true;
+            }
+            if (increment && (message.notification?.notify_in_app ?? true)) {
+                state.notifications.push({
+                    uid: message.uid,
+                    surface: 'messenger',
+                    sender: message.sender,
+                    content: message.content,
+                    timestamp: message.timestamp,
+                    userId,
+                });
+            }
+        },
 		ADD_SPACE_NOTIFICATION(state, notification) {
 			const key = notification.uid;
 			if (key && state.notifications.some((item) => item.uid === key)) return;
@@ -168,7 +226,59 @@ export default {
 			state.pendingReadReceipts.delete(messageId);
 		},
 	},
-	actions: {
+    actions: {
+        hydrateDialogs({ state, commit, rootGetters, dispatch }, { deferred = false } = {}) {
+            const identity = rootGetters.getUser?.uid;
+            if (!identity) return Promise.resolve({superseded:true});
+            const epoch = state.dialogEpoch;
+            const scheduler = dialogScheduler(state);
+            if (scheduler.job) return scheduler.job;
+            cancelDeferredDialogRefresh(scheduler);
+            const current = () => state.dialogEpoch === epoch && rootGetters.getUser?.uid === identity;
+            const scheduleAfterArrival = () => {
+                if (!current() || scheduler.timer !== null) return;
+                scheduler.timer = setTimeout(() => {
+                    scheduler.timer = null;
+                    if (current() && state.dialogReconcile) {
+                        // No recursive immediate read; coalesce into one delayed
+                        // request. A fresh ambiguity during that request alone
+                        // can reserve another delayed request.
+                        void dispatch('hydrateDialogs', {deferred:true}).catch(() => {});
+                    }
+                }, DIALOG_RECONCILE_DELAY_MS);
+            };
+            const job = (async () => {
+                // Initial reads allow one immediate post-event snapshot. Later
+                // deferred reads are limited to one per delay, even under load.
+                const limit = deferred ? 1 : 2;
+                for (let pass = 0; pass < limit; pass++) {
+                    const id = ++dialogRefreshSequence;
+                    commit('BEGIN_DIALOG_REFRESH', id);
+                    try {
+                        const response = await MessengerService.getDialogs();
+                        if (!current() || state.dialogRefresh?.id !== id) return {superseded:true};
+                        if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
+                        commit('APPLY_DIALOG_SNAPSHOT', {id, rows:response.data.dialogs || []});
+                        if (!state.dialogReconcile) return {reconciliationPending:false};
+                        if (pass + 1 === limit) scheduleAfterArrival();
+                    } catch (error) {
+                        if (!current()) return {superseded:true};
+                        commit('FAIL_DIALOG_REFRESH', id);
+                        // Keep provisional live rows; no automatic busy retry on
+                        // transport failure. Next view/reconnect refresh may repair.
+                        if (pass === 0 && !deferred) throw error;
+                        return {reconciliationPending:true};
+                    } finally {
+                        commit('END_DIALOG_REFRESH', id);
+                    }
+                }
+                return {reconciliationPending:state.dialogReconcile};
+            })();
+            scheduler.job = job;
+            const clear = () => { if (scheduler.job === job) scheduler.job = null; };
+            job.then(clear, clear);
+            return job;
+        },
         async connectMessenger({ commit, state, dispatch }) {
             // A foreground event and app shell may race; keep pending tickets.
             if (messengerConnectTimer
@@ -253,6 +363,7 @@ export default {
 							}, heartbeatMs);
 							dispatch('restoreStatusSubscriptions');
 							dispatch('flushPendingReadReceipts');
+                            if (state.dialogReconcile) void dispatch('hydrateDialogs', {deferred:true}).catch(() => {});
 							if (state.activeDialog) {
 								dispatch('requestConversation', {
 									otherUserId: state.activeDialog,
@@ -345,7 +456,8 @@ export default {
 					const decoded = data.content_type === 'e2ee'
 						? await decryptMessageForCurrentDevice(data)
 						: data;
-					const isFromCurrentUser = decoded.sender_uid === currentUser?.uid;
+					if (!currentUser?.uid || rootGetters.getUser?.uid !== currentUser.uid) return;
+					const isFromCurrentUser = decoded.sender_uid === currentUser.uid;
 					const otherUserId = isFromCurrentUser ? decoded.receiver_uid : decoded.sender_uid;
 					commit('ADD_MESSAGE', {
 						userId: otherUserId,
@@ -471,6 +583,7 @@ export default {
 
 		async sendPrivateMessage({ state, commit }, messageData) {
 			const contentType = messageData.content_type || 'text';
+            const scope = { surface:'dm', target:messageData.receiver_uid, senderUid:messageData.sender?.uid };
 			const deviceLabel = navigator.userAgentData?.platform || navigator.platform || 'Browser';
 			const isText = contentType === 'text' && typeof messageData.content === 'string' && messageData.content.length > 0;
 			const files = Array.isArray(messageData.media_metadata?.files) ? messageData.media_metadata.files : [];
@@ -484,7 +597,12 @@ export default {
 						frontId: messageData.frontId,
 						deviceLabel,
 					});
-					if (result.encrypted) return result;
+					if (result.encrypted) {
+                        if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
+                            throw new Error('encrypted_delivery_unconfirmed');
+                        }
+                        return result;
+                    }
 					if (result.reason !== 'peer_no_crypto_devices') throw new Error(result.reason || 'e2ee_unavailable');
 				} catch (error) {
 					if (error?.message !== 'peer_no_crypto_devices') {
@@ -492,7 +610,7 @@ export default {
 							type: 'error',
 							message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
 						});
-						throw error;
+						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
 				}
 			}
@@ -510,14 +628,17 @@ export default {
 						const results = [];
 						for (let index = 0; index < files.length; index += 1) {
 							const file = files[index];
-							results.push(await sendEncryptedAttachment({
+							const attachmentId = messageData.attachmentFrontIds?.[index] || (index === 0 ? messageData.frontId : crypto.randomUUID());
+                            const result = await sendEncryptedAttachment({
 								receiverUid: messageData.receiver_uid,
 								file,
 								kind: mediaKindForFile(file, contentType),
 								caption: index === 0 ? messageData.content : '',
-								frontId: index === 0 ? messageData.frontId : crypto.randomUUID(),
+								frontId: attachmentId,
 								deviceLabel,
-							}));
+							});
+                            if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
+                            results.push(result);
 						}
 						return { encrypted: true, attachments: results.length };
 					} catch (error) {
@@ -525,7 +646,7 @@ export default {
 							type: 'error',
 							message: 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.',
 						});
-						throw error;
+						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
 				}
 			}
@@ -533,7 +654,8 @@ export default {
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
-            const outgoing = { action: 'send_message', ...messageData };
+            const { attachmentFrontIds, ...wireMessage } = messageData;
+            const outgoing = { action: 'send_message', ...wireMessage };
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {
@@ -553,7 +675,7 @@ export default {
 
         retryPrivateMessage({ state, commit }, { peerUid, frontId }) {
             const item = (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
-            if (!item?.outgoing) return;
+            if (!item?.outgoing || !['error','uncertain'].includes(item.status)) return;
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }

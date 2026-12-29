@@ -128,13 +128,15 @@ test('registration, refresh rotation, logout and login survive real browser cook
         scrollHeight: Math.max(root.scrollHeight, document.body.scrollHeight),
         roomBottom: room?.bottom ?? null,
         navTop: nav?.top ?? null,
+        navHidden: getComputedStyle(document.querySelector('.mobile-nav')).display === 'none',
       };
     });
     expect(viewport.scrollHeight).toBeLessThanOrEqual(viewport.innerHeight + 2);
     expect(viewport.roomBottom).not.toBeNull();
     expect(viewport.navTop).not.toBeNull();
-    expect(viewport.roomBottom).toBeLessThanOrEqual(viewport.navTop + 2);
-    expect(viewport.roomBottom).toBeGreaterThanOrEqual(viewport.navTop - 2);
+    expect(viewport.navHidden).toBe(true);
+    expect(viewport.roomBottom).toBeLessThanOrEqual(viewport.innerHeight + 2);
+    expect(viewport.roomBottom).toBeGreaterThanOrEqual(viewport.innerHeight - 2);
     // The global landing-page bg.webp must never appear in narrow Space chats.
     // This exposed a striped 10–20px gap above bottom nav on real Android Chrome.
     const surfaces = await page.evaluate(() => {
@@ -202,6 +204,11 @@ test('registration, refresh rotation, logout and login survive real browser cook
 
   // Test actual SPA route navigation without tearing down the document:
   // a route switch must preserve auth, realtime lifecycle and the shell.
+  if (testInfo.project.name === 'mobile-chromium') {
+    await page.getByRole('button', { name: 'Назад к пространствам' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
+  }
   const messengerLink = page.locator('a[href="/messenger"]:visible').first();
   await expect(messengerLink).toBeVisible();
   await messengerLink.click();
