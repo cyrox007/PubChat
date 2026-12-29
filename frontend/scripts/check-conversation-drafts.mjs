@@ -6,7 +6,7 @@ console.log('UX01_DRAFT_ISOLATION_PASS');
 
 import { readDraftRevision as rev, readPendingSend as readPending, startPendingSend as start,
   completePendingSend as complete, updatePendingSend as update, subscribePendingSend as subscribe,
-  deferPendingSend as defer } from '../src/utils/conversationDrafts.js';
+  deferPendingSend as defer, readDraftGeneration as gen } from '../src/utils/conversationDrafts.js';
 import { isCanonicalDelivery, waitForMessageConfirmation } from '../src/utils/messageConfirmation.js';
 write(a, 'original');
 const first = { revision: rev(a), payload:{frontId:'one'}, snapshot:{text:'original'} };
@@ -30,7 +30,8 @@ write(a, 'protected draft');
 const protectedSend = { revision:rev(a), retryUnsafe:true };
 start(a, protectedSend); assert.equal(defer(a, protectedSend), true);
 assert.equal(read(a), 'protected draft');
-start(a, protectedSend); clear(); assert.equal(complete(a, protectedSend), false);
+start(a, protectedSend); const previousGeneration = gen(); clear(); assert.equal(complete(a, protectedSend), false);
+assert.equal(start(a, {}, previousGeneration), false, 'async preparation from a signed-out identity cannot be revived');
 assert.equal(read(a), ''); assert.equal(readPending(a), null);
 const scope = { surface:'dm', senderUid:'author', target:'peer' };
 const canonical = { uid:'server', frontId:'one', sender_uid:'author', receiver_uid:'peer' };

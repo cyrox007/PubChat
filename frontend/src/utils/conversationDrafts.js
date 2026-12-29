@@ -5,6 +5,8 @@ const subscribers = new Map();
 const MAX_DRAFTS = 100;
 const MAX_PENDING = 20;
 let revision = 0;
+let generation = 0;
+export const readDraftGeneration = () => generation;
 export const conversationDraftKey = (account, persona, surface, target) =>
   account && persona && ['dm', 'space'].includes(surface) && target ? JSON.stringify([account, persona, surface, target]) : '';
 export const readConversationDraft = key => key ? drafts.get(key)?.text || '' : '';
@@ -33,8 +35,8 @@ export const subscribePendingSend = (key, listener) => {
     if (!subscribers.get(key)?.size) subscribers.delete(key);
   };
 };
-export const startPendingSend = (key, entry) => {
-  if (!key || pending.has(key) || pending.size >= MAX_PENDING) return false;
+export const startPendingSend = (key, entry, originalGeneration = generation) => {
+  if (!key || originalGeneration !== generation || pending.has(key) || pending.size >= MAX_PENDING) return false;
   pending.set(key, entry);
   notify(key);
   return true;
@@ -54,12 +56,13 @@ export const completePendingSend = (key, entry) => {
   return true;
 };
 export const deferPendingSend = (key, entry) => {
-  if (pending.get(key) !== entry || !entry.retryUnsafe) return false;
+  if (pending.get(key) !== entry || entry.status === 'sending') return false;
   pending.delete(key);
   notify(key);
   return true;
 };
 export const clearConversationDrafts = () => {
+  generation++;
   drafts.clear();
   const keys = [...pending.keys()];
   pending.clear();

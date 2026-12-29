@@ -301,6 +301,8 @@ test('R01 real Space composer retains a failed attachment and quote and reuses t
     await expect(input).toHaveValue('Вложение R01');
     await expect(page.locator('.composer-file')).toHaveCount(1);
     await expect(page.locator('.composer__reply')).toContainText('Цитата R01');
+    await expect(page.getByRole('button',{name:'Удалить файл'})).toBeDisabled();
+    await expect(page.getByRole('button',{name:'Отменить ответ'})).toBeDisabled();
     await page.screenshot({path:testInfo.outputPath('after-r01-space-failed.png')});
     await page.getByRole('button',{name:'Повторить отправку',exact:true}).click();
     await expect.poll(()=>page.evaluate(()=>window.__uxR01.frames.length)).toBe(2);

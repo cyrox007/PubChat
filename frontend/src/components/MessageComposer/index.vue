@@ -1,17 +1,17 @@
 <template>
   <section class="composer" :class="{ disabled: isDisabled }">
     <div v-if="pendingState" class="composer__delivery" :role="pendingState.status === 'sending' ? 'status' : 'alert'">
-      <span v-if="pendingState.status === 'sending'">Ожидаем подтверждение отправки…</span>
+      <span v-if="pendingState.status === 'sending'">Ожидаем подтверждение отправки. Новые правки текста сохранятся…</span>
       <template v-else>
-        <span>{{ pendingState.retryUnsafe ? 'Не удалось подтвердить защищённую отправку. Черновик сохранён: проверьте историю разговора.' : 'Сообщение не подтверждено. Черновик сохранён.' }}</span>
+        <span>{{ pendingState.retryUnsafe ? 'Не удалось подтвердить защищённую отправку. Черновик сохранён: проверьте историю разговора.' : 'Сообщение не подтверждено. Черновик сохранён. Повтор отправит исходный пакет без новых правок.' }}</span>
         <button v-if="!pendingState.retryUnsafe" type="button" :disabled="isDisabled || sending" @click="retryPending">Повторить отправку</button>
-        <button v-else type="button" :disabled="sending" @click="deferProtectedSend">Снять ожидание</button>
+        <button type="button" :disabled="sending" @click="deferSend">Снять ожидание</button>
       </template>
     </div>
     <p v-if="sendError && !pendingState" class="composer__error" role="alert">{{ sendError }}</p>
     <div v-if="replyTo" class="composer__reply">
       <div><strong>{{ replyTo.sender?.name || 'Пользователь' }}</strong><span>{{ truncate(replyTo.content, 72) }}</span></div>
-      <button type="button" aria-label="Отменить ответ" @click="clearReply"><i class="fas fa-times"></i></button>
+      <button type="button" aria-label="Отменить ответ" :disabled="Boolean(pendingState) || sending" @click="clearReply"><i class="fas fa-times"></i></button>
     </div>
 
     <div v-if="selectedFiles.length" class="composer__files">
@@ -19,7 +19,7 @@
         <img v-if="isImage(file)" :src="thumbnail(file)" alt="" />
         <i v-else :class="getFileIcon(file.type)"></i>
         <span>{{ file.name }}</span>
-        <button type="button" aria-label="Удалить файл" @click="removeFile(index)"><i class="fas fa-times"></i></button>
+        <button type="button" aria-label="Удалить файл" :disabled="Boolean(pendingState) || sending" @click="removeFile(index)"><i class="fas fa-times"></i></button>
       </div>
     </div>
 
@@ -36,25 +36,25 @@
       <VoiceMessage v-if="recordedMedia.kind === 'voice'" :src="recordedMedia.url" :duration="recordedMedia.duration" :waveform="recordedMedia.waveform" />
       <VideoMessage v-else :src="recordedMedia.url" :duration="recordedMedia.duration" />
       <div class="recorded-preview__actions">
-        <button type="button" class="icon-btn danger" aria-label="Удалить запись" @click="clearRecording"><i class="fas fa-trash"></i></button>
-        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending || Boolean(pendingState)" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn danger" aria-label="Удалить запись" :disabled="Boolean(pendingState) || sending" @click="clearRecording"><i class="fas fa-trash"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </div>
     </div>
 
     <div v-else class="composer__bar">
       <button type="button" class="icon-btn" aria-label="Эмодзи" @click="toggleEmojiPicker"><i class="fas fa-smile"></i></button>
       <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled" @keydown.enter.prevent="prepareMessage" />
-      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending" @click="selectFile"><i class="fas fa-paperclip"></i></button>
+      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || Boolean(pendingState)" @click="selectFile"><i class="fas fa-paperclip"></i></button>
       <template v-if="hasOutgoingContent">
-        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || Boolean(pendingState)" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </template>
       <template v-else>
-        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'voice' }" aria-label="Записать голосовое" @click="startRecording('voice')"><i class="fas fa-microphone"></i></button>
-        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'video' }" aria-label="Записать видео" @click="startRecording('video')"><i class="fas fa-video"></i></button>
+        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'voice' }" aria-label="Записать голосовое" :disabled="isDisabled || sending || Boolean(pendingState)" @click="startRecording('voice')"><i class="fas fa-microphone"></i></button>
+        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'video' }" aria-label="Записать видео" :disabled="isDisabled || sending || Boolean(pendingState)" @click="startRecording('video')"><i class="fas fa-video"></i></button>
       </template>
     </div>
 
-    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
+    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled || sending || Boolean(pendingState)" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
     <EmojiPicker @emoji-selected="insertEmoji" :is-show="isEmojiPickerVisible" />
     <p v-if="isDisabled" class="composer__disabled">Отправка сообщений ограничена.</p>
   </section>
@@ -64,7 +64,7 @@
 import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { v4 as uuidv4 } from 'uuid';
 import {
-  readConversationDraft, writeConversationDraft, readDraftRevision, readPendingSend,
+  readConversationDraft, writeConversationDraft, readDraftRevision, readPendingSend, readDraftGeneration,
   subscribePendingSend, startPendingSend, updatePendingSend, completePendingSend, deferPendingSend,
 } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
@@ -83,10 +83,11 @@ const props = defineProps({
 });
 
 const key = props.draftKey; // component is keyed by the exact conversation
+const generation = readDraftGeneration();
 const initialPending = readPendingSend(key);
 const pendingState = shallowRef(initialPending ? { ...initialPending } : null);
 const messageInput = ref(readConversationDraft(key));
-watch(messageInput, value => writeConversationDraft(key, value), { flush: 'sync' });
+watch(messageInput, value => { if (generation === readDraftGeneration()) writeConversationDraft(key, value); }, { flush: 'sync' });
 const replyTo = ref(initialPending?.snapshot.reply || props.replyTo || null);
 let replyVersion = initialPending?.snapshot.replyVersion || 0;
 const selectedFiles = ref(initialPending?.snapshot.files.slice() || []);
@@ -108,6 +109,7 @@ const analyser = ref(null);
 const audioLevel = ref(0);
 const waveformSamples = ref([]);
 const sending = ref(false);
+const filesPreparing = ref(0);
 const sendError = ref('');
 let mounted = true;
 
@@ -134,14 +136,19 @@ const compressImage = async (file) => {
 };
 const handleFileUpload = async (event) => {
   const incoming = Array.from(event.target.files || []).filter((file) => allowedMimeTypes.includes(file.type) && file.size <= 10*1024*1024);
-  for (const file of incoming) selectedFiles.value.push(isImage(file) ? await compressImage(file) : file);
+  if (pendingState.value || sending.value) return;
   event.target.value = '';
+  filesPreparing.value++;
+  try {
+    const files = await Promise.all(incoming.map(file => isImage(file) ? compressImage(file) : file));
+    if (mounted && generation === readDraftGeneration()) selectedFiles.value.push(...files);
+  } finally { filesPreparing.value--; }
 };
 const removeFile = (index) => selectedFiles.value.splice(index,1);
 
 const toggleEmojiPicker = () => { isEmojiPickerVisible.value = !isEmojiPickerVisible.value; };
 const insertEmoji = (emoji) => { messageInput.value += emoji; isEmojiPickerVisible.value = false; nextTick(() => textInput.value?.focus()); };
-const setReply = (message) => { replyVersion++; replyTo.value = message; nextTick(() => textInput.value?.focus()); };
+const setReply = (message) => { if (pendingState.value || sending.value) return; replyVersion++; replyTo.value = message; nextTick(() => textInput.value?.focus()); };
 const clearReply = () => { replyVersion++; replyTo.value = null; };
 const focusInput = () => textInput.value?.focus();
 defineExpose({ setReply, focusInput });
@@ -162,7 +169,7 @@ const updateAudioLevel = () => {
   requestAnimationFrame(updateAudioLevel);
 };
 const startRecording = async (kind) => {
-  if (props.isDisabled || isRecording.value || !navigator.mediaDevices?.getUserMedia) return;
+  if (props.isDisabled || pendingState.value || sending.value || isRecording.value || !navigator.mediaDevices?.getUserMedia) return;
   recordingKind.value = kind;
   try {
     const stream = await navigator.mediaDevices.getUserMedia(kind === 'video' ? { audio:true,video:{ facingMode:'user',width:{ ideal:720 },height:{ ideal:720 } } } : { audio:true });
@@ -265,19 +272,19 @@ const submitPending = async (entry, retry = false) => {
     if (ids.every(id => props.deliveryMessages.some(row => isCanonicalDelivery(row, entry.scope, id)))) completePendingSend(key, entry);
   } finally { sending.value = false; }
 };
-const deferProtectedSend = () => {
+const deferSend = () => {
   const entry = readPendingSend(key);
-  if (!entry?.retryUnsafe) return;
+  if (!entry || entry.status === 'sending') return;
   // Do not automatically replay an uncertain encrypted operation. A user
   // who checked the history may release the composer, without sending.
-  if (window.confirm('Защищённое сообщение могло быть доставлено. Проверьте историю разговора перед новой отправкой. Снять ожидание без повтора?')) deferPendingSend(key, entry);
+  if (window.confirm('Сообщение могло быть доставлено. Проверьте историю разговора перед новой отправкой. Снять ожидание без повтора?')) deferPendingSend(key, entry);
 };
 const retryPending = () => {
   const entry = readPendingSend(key);
   if (entry && !entry.retryUnsafe && entry.status !== 'sending') return submitPending(entry, true);
 };
 const prepareMessage = async () => {
-  if (props.isDisabled || sending.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
+  if (props.isDisabled || sending.value || filesPreparing.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   // Capture the original content before asynchronous file conversion, and do
   // not read mutable controls again to determine the submitted identity.
   const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value };
@@ -299,7 +306,7 @@ const prepareMessage = async () => {
     } else if (type === 'video' || type === 'audio') {
       media_metadata.transcription = { status:'pending',text:'' };
     }
-    if (!mounted) return;
+    if (!mounted || generation !== readDraftGeneration()) return;
     const frontId = uuidv4();
     const payload = {
       frontId, content:snapshot.text.trim(),content_type:type,media_metadata,reply_to_uid:snapshot.reply?.uid || null,
@@ -307,7 +314,7 @@ const prepareMessage = async () => {
     };
     const [, , surface, target] = JSON.parse(key || '[]');
     const entry = { snapshot, revision, payload, scope:{ surface, target, senderUid:props.senderUid }, status:'sending' };
-    if (!startPendingSend(key, entry)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
+    if (!startPendingSend(key, entry, generation)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
     sending.value = false;
     await submitPending(entry);
   } catch (_) {
