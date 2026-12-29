@@ -1,5 +1,27 @@
 import { expect, test } from '@playwright/test';
 
+// Read the whole row in one frame; viewport resize is applied asynchronously
+// by the chat viewport composable. Comparing separately captured bounding
+// boxes could compare the bar at the old height to controls at the new height.
+async function assertComposerRow(page, width, height, count) {
+  const bar = page.locator('.composer__bar');
+  await expect(bar).toBeVisible();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect.poll(() => bar.evaluate((element, expected) => {
+    const row = element.getBoundingClientRect();
+    const controls = [...element.querySelectorAll('.icon-btn')].map(button => button.getBoundingClientRect());
+    return {
+      viewport: innerWidth === expected.width && innerHeight === expected.height,
+      count: controls.length,
+      singleRow: row.height <= 46,
+      withinViewport: row.top >= -1 && row.bottom <= innerHeight + 1 && row.left >= -1 && row.right <= innerWidth + 1,
+      targets: controls.every(box => box.width >= 43.9 && box.height >= 43.9),
+      contained: controls.every(box => box.top >= row.top - 1 && box.bottom <= row.bottom + 1 &&
+        box.left >= row.left - 1 && box.right <= row.right + 1),
+    };
+  }, { width,height })).toEqual({viewport:true,count,singleRow:true,withinViewport:true,targets:true,contained:true});
+}
+
 // Real app and authenticated synthetic account. Dialog list is a bounded test
 // response, not an actual send or production data. Message state is mounted
 // through the same existing Vuex fixture as the PWA regression.
@@ -214,15 +236,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     expect(dmIds[0]).toBe(dmIds[1]);
     for (const [width,height] of [[320,540],[390,540],[430,844],[1440,900]]) {
       await page.setViewportSize({width,height});
-      const bar=await page.locator('.composer__bar').boundingBox();
-      const controls=await page.locator('.composer__bar .icon-btn').all();
-      expect(controls.length).toBe(4);
-      for(const control of controls){
-        const box=await control.boundingBox();
-        expect(box.width).toBeGreaterThanOrEqual(43.9);
-        expect(box.height).toBeGreaterThanOrEqual(43.9);
-        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
-      }
+      await assertComposerRow(page,width,height,4);
       await shot('dm-r01-controls-'+width);
     }
     await page.setViewportSize({width:390,height:844});
@@ -287,14 +301,7 @@ test('R01 real Space composer retains a failed attachment and quote and reuses t
     });
     for (const width of [320,390,430]) {
       await page.setViewportSize({width,height:540});
-      await expect(page.locator('.composer__bar')).toBeVisible();
-      const bar = await page.locator('.composer__bar').boundingBox();
-      for (const button of await page.locator('.composer__bar .icon-btn').all()) {
-        const box = await button.boundingBox();
-        expect(box.width).toBeGreaterThanOrEqual(43.9);
-        expect(box.height).toBeGreaterThanOrEqual(43.9);
-        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
-      }
+      await assertComposerRow(page,width,540,3);
     }
     await page.getByRole('button',{name:'Отправить',exact:true}).click();
     await expect(page.locator('.composer [role=alert]')).toContainText('Черновик сохранён');
@@ -321,15 +328,7 @@ test('R01 real Space composer retains a failed attachment and quote and reuses t
     // has a single row of four 44 x 44 buttons plus the input.
     for (const [width,height] of [[320,540],[390,540],[430,760],[1440,900]]) {
       await page.setViewportSize({width,height});
-      const bar = await page.locator('.composer__bar').boundingBox();
-      const controls = await page.locator('.composer__bar .icon-btn').all();
-      expect(controls.length).toBe(4);
-      for (const control of controls) {
-        const box = await control.boundingBox();
-        expect(box.width).toBeGreaterThanOrEqual(43.9);
-        expect(box.height).toBeGreaterThanOrEqual(43.9);
-        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
-      }
+      await assertComposerRow(page,width,height,4);
       await page.screenshot({path:testInfo.outputPath('after-r01-space-controls-'+width+'.png')});
     }
   } finally { await context.close(); }
