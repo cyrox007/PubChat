@@ -117,7 +117,7 @@
 				<SpaceLivePresence />
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
-					@send-message="handleSendMessage"
+					:send-message="handleSendMessage" :delivery-messages="messages" :sender-uid="currentUser.uid"
 					:isDisabled="isComposerDisabled"
 				/>
 			</div>
@@ -152,6 +152,7 @@ import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
 import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
+import { isCanonicalDelivery, waitForMessageConfirmation } from '@/utils/messageConfirmation';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -333,28 +334,31 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData) => {
-	if (isComposerDisabled.value) return;
-	scrollToLatest();
-	const sanitizedContent = DOMPurify.sanitize(messageData.content || '');
-	try {
-        await store.dispatch('chat/sendMessage', {
-		frontId: uuidv4(),
-		content: sanitizedContent,
-		content_type: messageData.content_type,
-		media_metadata: messageData.media_metadata,
-		sender: {
-			uid: currentUser.value.uid,
-			name: currentUser.value.display_name || currentUser.value.username,
-			avatar: currentUser.value.avatar,
-		},
-		reply_to_uid: messageData.reply_to_uid,
-		status: 'sending',
-	    });
+const handleSendMessage = async (messageData, retry, scope) => {
+    if (isComposerDisabled.value || String(currentRoom.value?.uid) !== String(scope.target)
+        || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+    const readRows = () => store.getters['chat/getMessages'] || [];
+    const frontId = messageData.frontId;
+    if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed: true };
+    scrollToLatest();
+    try {
+        if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
+            await store.dispatch('chat/retryMessage', frontId);
+        } else {
+            await store.dispatch('chat/sendMessage', {
+                frontId,
+                content: DOMPurify.sanitize(messageData.content || ''),
+                content_type: messageData.content_type,
+                media_metadata: messageData.media_metadata,
+                sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
+                reply_to_uid: messageData.reply_to_uid,
+                status: 'sending',
+            });
+        }
+        return await waitForMessageConfirmation(store, readRows, scope, frontId);
     } catch (error) {
-        store.commit('chat/setRealtimeNotice', {
-            type: 'warning', message: error.message || 'Отправка недоступна.',
-        });
+        if (error?.timedOut) store.commit('chat/SET_MESSAGE_STATUS', { frontId, status:'uncertain' });
+        throw error;
     }
 };
 

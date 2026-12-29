@@ -1,5 +1,6 @@
 import RealtimeService from '@/API/RealtimeService';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
+import { isCanonicalDelivery } from '@/utils/messageConfirmation';
 import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
 import {
 	decryptMessageForCurrentDevice,
@@ -50,6 +51,8 @@ export default {
 		activeDialog: null,
 		conversations: {},
 		unreadCounts: {},
+        unreadRevision: 0,
+        unreadRevisions: {},
 		notifications: [],
 		onlineStatuses: {},
 		statusSubscriptions: new Set(),
@@ -58,6 +61,7 @@ export default {
 	getters: {
 		getConversation: (state) => (userId) => state.conversations[userId] || [],
 		getUnreadCount: (state) => (userId) => state.unreadCounts[userId] || 0,
+        getUnreadRevision: state => state.unreadRevision,
 		getActiveDialog: (state) => state.activeDialog,
 		isConnected: (state) => state.isConnected,
 		getConnectionState: (state) => state.connectionState,
@@ -85,8 +89,18 @@ export default {
 		},
 		SET_ACTIVE_DIALOG(state, userId) {
 			state.activeDialog = userId;
-			if (userId && state.unreadCounts[userId]) state.unreadCounts[userId] = 0;
+			if (userId) {
+                state.unreadCounts[userId] = 0;
+                state.unreadRevisions[userId] = ++state.unreadRevision;
+            }
 		},
+        HYDRATE_UNREAD_COUNTS(state, { rows, revision }) {
+            for (const dialog of rows) {
+                const peer = dialog.partner_id;
+                if (!peer || (state.unreadRevisions[peer] || 0) > revision) continue;
+                state.unreadCounts[peer] = state.activeDialog === peer ? 0 : Math.max(0, Number(dialog.unread_count) || 0);
+            }
+        },
 		ADD_MESSAGE(state, { userId, message }) {
             if (!state.conversations[userId]) state.conversations[userId] = [];
             const exists = state.conversations[userId].some((item) => sameMessage(item, message));
@@ -94,6 +108,7 @@ export default {
             if (exists) return;
 			if (state.activeDialog !== userId && !message.isCurrentUser) {
 				state.unreadCounts[userId] = (state.unreadCounts[userId] || 0) + 1;
+                state.unreadRevisions[userId] = ++state.unreadRevision;
 				const shouldNotify = message.notification?.notify_in_app ?? true;
 				if (shouldNotify) {
 					state.notifications.push({
@@ -471,6 +486,7 @@ export default {
 
 		async sendPrivateMessage({ state, commit }, messageData) {
 			const contentType = messageData.content_type || 'text';
+            const scope = { surface:'dm', target:messageData.receiver_uid, senderUid:messageData.sender?.uid };
 			const deviceLabel = navigator.userAgentData?.platform || navigator.platform || 'Browser';
 			const isText = contentType === 'text' && typeof messageData.content === 'string' && messageData.content.length > 0;
 			const files = Array.isArray(messageData.media_metadata?.files) ? messageData.media_metadata.files : [];
@@ -484,7 +500,12 @@ export default {
 						frontId: messageData.frontId,
 						deviceLabel,
 					});
-					if (result.encrypted) return result;
+					if (result.encrypted) {
+                        if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
+                            throw new Error('encrypted_delivery_unconfirmed');
+                        }
+                        return result;
+                    }
 					if (result.reason !== 'peer_no_crypto_devices') throw new Error(result.reason || 'e2ee_unavailable');
 				} catch (error) {
 					if (error?.message !== 'peer_no_crypto_devices') {
@@ -492,7 +513,7 @@ export default {
 							type: 'error',
 							message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
 						});
-						throw error;
+						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
 				}
 			}
@@ -510,14 +531,17 @@ export default {
 						const results = [];
 						for (let index = 0; index < files.length; index += 1) {
 							const file = files[index];
-							results.push(await sendEncryptedAttachment({
+							const attachmentId = messageData.attachmentFrontIds?.[index] || (index === 0 ? messageData.frontId : crypto.randomUUID());
+                            const result = await sendEncryptedAttachment({
 								receiverUid: messageData.receiver_uid,
 								file,
 								kind: mediaKindForFile(file, contentType),
 								caption: index === 0 ? messageData.content : '',
-								frontId: index === 0 ? messageData.frontId : crypto.randomUUID(),
+								frontId: attachmentId,
 								deviceLabel,
-							}));
+							});
+                            if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
+                            results.push(result);
 						}
 						return { encrypted: true, attachments: results.length };
 					} catch (error) {
@@ -525,7 +549,7 @@ export default {
 							type: 'error',
 							message: 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.',
 						});
-						throw error;
+						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
 				}
 			}
@@ -533,7 +557,8 @@ export default {
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
-            const outgoing = { action: 'send_message', ...messageData };
+            const { attachmentFrontIds, ...wireMessage } = messageData;
+            const outgoing = { action: 'send_message', ...wireMessage };
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {

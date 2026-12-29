@@ -87,3 +87,11 @@
   .app-shell .mobile-nav .nav-label-full {display:none}
   .app-shell .mobile-nav .nav-label-short {display:block}
 }
+
+/* Keep conversation edges within reading distance on wide screens while the
+   list, message viewport and composer retain the existing full-height shell. */
+@media (min-width:1101px) {
+  .app-shell--conversation :is(.dm-stream,.message-stream) {
+    padding-inline:max(24px, calc((100% - 780px) / 2));
+  }
+}

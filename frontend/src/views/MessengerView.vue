@@ -21,7 +21,7 @@
 				<button type="button" :aria-pressed="unreadOnly" @click="unreadOnly = true">Непрочитанные</button>
 			</div>
 
-			<div v-if="realtimeNotice" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
+			<div v-if="realtimeNotice && !activeDialog" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
 				<i class="fas fa-circle-info" aria-hidden="true"></i>
 				<span>{{ realtimeNotice.message }}</span>
 			</div>
@@ -140,14 +140,17 @@
 				<button v-if="!pinned" class="jump-latest" type="button" @click="scrollToLatest">{{ hasNew ? 'Новые сообщения ↓' : 'К последним ↓' }}</button>
 				</div>
 
-				<div v-if="!isRealtimeReady" class="composer-state" role="status">
+				<div v-if="realtimeNotice" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
+                    <i class="fas fa-circle-info" aria-hidden="true"></i><span>{{ realtimeNotice.message }}</span>
+                </div>
+                <div v-if="!isRealtimeReady" class="composer-state" role="status">
 					<span v-if="connectionState === 'offline'">Нет сети. История останется на экране, связь восстановится автоматически.</span>
 					<span v-else>Восстанавливаем личные сообщения…</span>
 				</div>
 
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
-					@send-message="handleSendMessage"
+					:send-message="handleSendMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
 					:isDisabled="!isRealtimeReady"
 				/>
 			</template>
@@ -174,6 +177,7 @@ import CallLauncher from '@/components/Calls/CallLauncher.vue';
 import ConversationEncryptionControl from '@/components/Messenger/ConversationEncryptionControl.vue';
 import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
+import { isCanonicalDelivery, waitForMessageConfirmation } from '@/utils/messageConfirmation';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
@@ -184,7 +188,8 @@ const conversationList = ref(null);
 let listScrollTop = 0;
 const messagesContainer = ref(null);
 const observerTargets = ref([]);
-const dialogs = ref([]);
+const dialogRows = ref([]);
+const dialogs = computed(() => dialogRows.value.map(dialog => ({ ...dialog, unread_count:store.getters['messenger/getUnreadCount'](dialog.partner_id) })));
 const dialogsLoading = ref(true);
 const dialogsError = ref('');
 const conversationLoadingUid = ref(null);
@@ -307,43 +312,49 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData) => {
-	if (!isRealtimeReady.value || !activeDialog.value) return;
-	const rawContent = messageData.content || '';
-	if (!rawContent.trim() && !messageData.media_metadata?.files?.length && !messageData.media_metadata?.voice) return;
-
-	const sanitizedContent = DOMPurify.sanitize(rawContent);
-	try {
-        await store.dispatch('messenger/sendPrivateMessage', {
-		frontId: uuidv4(),
-		content: sanitizedContent,
-		content_type: messageData.content_type,
-		media_metadata: messageData.media_metadata,
-		sender: {
-			uid: currentUser.value.uid,
-			name: currentUser.value.display_name || currentUser.value.username,
-			avatar: currentUser.value.avatar,
-		},
-		receiver_uid: activeDialog.value,
-		reply_to_uid: messageData.reply_to_uid,
-		status: 'sending',
-	    });
+const handleSendMessage = async (messageData, retry, scope) => {
+    if (!isRealtimeReady.value || String(activeDialog.value) !== String(scope.target)
+        || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+    const peer = scope.target;
+    const frontId = messageData.frontId;
+    const readRows = () => store.getters['messenger/getConversation'](peer);
+    if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed: true };
+    try {
+        if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
+            await store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId });
+        } else {
+            const result = await store.dispatch('messenger/sendPrivateMessage', {
+                frontId, attachmentFrontIds:messageData.attachmentFrontIds,
+                content: DOMPurify.sanitize(messageData.content || ''),
+                content_type: messageData.content_type, media_metadata: messageData.media_metadata,
+                sender: { uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar },
+                receiver_uid:peer, reply_to_uid:messageData.reply_to_uid, status:'sending',
+            });
+            if (result?.encrypted) {
+                // Encrypted HTTP responses are confirmed in the store only
+                // when every returned canonical message has a server UID.
+                return { confirmed:true };
+            }
+        }
+        await nextTick();
+        if (activeDialog.value === peer) scrollToLatest();
+        return await waitForMessageConfirmation(store, readRows, scope, frontId);
     } catch (error) {
-        store.commit('messenger/SET_REALTIME_NOTICE', {
-            type: 'warning', message: error.message || 'Сообщение не отправлено.',
-        });
+        if (error?.timedOut) store.commit('messenger/SET_PENDING_STATUS', { userId:peer, frontId, status:'uncertain' });
+        throw error;
     }
-	await nextTick();
-	scrollToLatest();
 };
 
 const hydrateDialogs = async () => {
 	dialogsLoading.value = true;
 	dialogsError.value = '';
 	try {
+		const revision = store.getters['messenger/getUnreadRevision'];
 		const response = await MessengerService.getDialogs();
 		if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
-		dialogs.value = response.data.dialogs || [];
+		const rows = response.data.dialogs || [];
+		store.commit('messenger/HYDRATE_UNREAD_COUNTS', { rows, revision });
+		dialogRows.value = rows.map(({ unread_count, ...dialog }) => dialog);
 		const userIds = dialogs.value.map((dialog) => dialog.partner_id).filter(Boolean);
 		if (userIds.length) store.dispatch('messenger/subscribeToStatuses', userIds);
 	} catch (error) {

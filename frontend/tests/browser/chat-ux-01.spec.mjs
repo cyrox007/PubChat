@@ -138,7 +138,30 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await page.getByRole('button',{name:'Назад к разговорам'}).click();
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
     await expect(page.locator('.conversation-card').first()).toBeFocused();
+    // A was opened once, so its initial HTTP unread count must no longer
+    // survive. A live incoming frame for B moves B into the active filter.
     await page.getByRole('button',{name:'Непрочитанные'}).click();
+    await expect(page.locator('.conversation-card')).toHaveCount(0);
+    await page.evaluate(async peer => {
+      const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+      const own = store.getters.getUser.uid;
+      const revision = store.getters['messenger/getUnreadRevision'];
+      await store.dispatch('messenger/handleMessengerMessage', {
+        type:'private_message', uid:'00000000-0000-4000-8000-000000001231', frontId:'ux-live-unread', sender_uid:peer,
+        receiver_uid:own, content:'Новое сообщение', content_type:'text',
+        notification:{notify_in_app:false,play_sound:false}, created_at:new Date().toISOString(),
+      });
+      await store.dispatch('messenger/handleMessengerMessage', {
+        type:'private_message', uid:'00000000-0000-4000-8000-000000001232', frontId:'ux-own-echo', sender_uid:own,
+        receiver_uid:peer, content:'Моё сообщение', content_type:'text',
+        notification:{notify_in_app:false,play_sound:false}, created_at:new Date().toISOString(),
+      });
+      // A delayed list response must not overwrite a newer realtime count.
+      store.commit('messenger/HYDRATE_UNREAD_COUNTS',{rows:[{partner_id:peer,unread_count:0}],revision});
+    },peers[1]);
+    await expect(page.locator('.conversation-card')).toHaveCount(1);
+    await expect(page.locator('.conversation-card')).toHaveAttribute('data-peer',peers[1]);
+    await expect(page.locator('.unread-badge')).toHaveText('1');
     for (const width of [320,344,390,430]) {
       await page.setViewportSize({width,height:844});
       const nav=page.getByRole('navigation',{name:'Мобильная навигация'});
@@ -153,8 +176,159 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     }
     await page.setViewportSize({width:390,height:844});
     await page.locator('.conversation-card').first().click();
-    await expect(input).toHaveValue('Не отправленный текст А');
     await page.getByRole('button',{name:'Назад к разговорам'}).click();
-    await expect(page.getByRole('button',{name:'Непрочитанные'})).toHaveAttribute('aria-pressed','true');
+    await expect(page.locator('.conversation-card')).toHaveCount(0);
+    await page.getByRole('button',{name:'Все',exact:true}).click();
+    await page.locator('.conversation-card').first().click();
+    await expect(input).toHaveValue('Не отправленный текст А');
+    // Real DM composer/view on a synthetic failed transport, with the same
+    // existing store mutations used by dispatch and WebSocket delivery.
+    await page.evaluate(() => {
+      const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+      const dispatch = store.dispatch;
+      window.__uxDmFrames = [];
+      store.dispatch = (type, data) => {
+        if (type === 'messenger/sendPrivateMessage') {
+          window.__uxDmFrames.push(data.frontId);
+          const row = { ...data, uid:null, sender_uid:data.sender.uid, isCurrentUser:true, outgoing:data,status:'error' };
+          store.commit('messenger/ADD_MESSAGE',{userId:data.receiver_uid,message:row});
+          return Promise.resolve({encrypted:false});
+        }
+        if (type === 'messenger/retryPrivateMessage') {
+          window.__uxDmFrames.push(data.frontId);
+          const row = store.getters['messenger/getConversation'](data.peerUid).find(item=>item.frontId===data.frontId);
+          store.commit('messenger/ADD_MESSAGE',{userId:data.peerUid,message:{...row,uid:'00000000-0000-4000-8000-000000001233',status:'sent'}});
+          return Promise.resolve();
+        }
+        return dispatch(type,data);
+      };
+    });
+    await page.getByRole('button',{name:'Отправить',exact:true}).click();
+    await expect(page.locator('.composer [role=alert]')).toBeVisible();
+    await expect(input).toHaveValue('Не отправленный текст А');
+    await shot('dm-r01-failed-mobile');
+    await page.getByRole('button',{name:'Повторить отправку',exact:true}).click();
+    await expect(input).toHaveValue('');
+    const dmIds = await page.evaluate(()=>window.__uxDmFrames);
+    expect(dmIds).toHaveLength(2);
+    expect(dmIds[0]).toBe(dmIds[1]);
+    for (const [width,height] of [[320,540],[390,540],[430,844],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      const bar=await page.locator('.composer__bar').boundingBox();
+      const controls=await page.locator('.composer__bar .icon-btn').all();
+      expect(controls.length).toBe(4);
+      for(const control of controls){
+        const box=await control.boundingBox();
+        expect(box.width).toBeGreaterThanOrEqual(43.9);
+        expect(box.height).toBeGreaterThanOrEqual(43.9);
+        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
+      }
+      await shot('dm-r01-controls-'+width);
+    }
+    await page.setViewportSize({width:390,height:844});
+    await page.getByRole('button',{name:'Назад к разговорам'}).click();
+    await expect(page.getByRole('button',{name:'Все',exact:true})).toHaveAttribute('aria-pressed','true');
   } finally { releaseMode(); await context.close(); }
+});
+
+
+test('R01 real Space composer retains a failed attachment and quote and reuses the same client identity', async ({ browser }, testInfo) => {
+  test.skip(process.env.PUBCHAT_UX_BASELINE === '1' || testInfo.project.name !== 'chromium', 'R01 application regression on Chromium');
+  test.setTimeout(120000);
+  const context = await browser.newContext({ baseURL:process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173', viewport:{width:1440,height:900} });
+  const page = await context.newPage();
+  try {
+    await page.goto('/registration');
+    await page.getByLabel('Как вас называть?').fill('R01 synthetic');
+    await page.getByLabel('Уникальный адрес').fill('r01ux' + Date.now().toString(36));
+    await page.getByRole('button',{name:'Продолжить'}).click();
+    await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+    await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+    await page.getByRole('button',{name:'Войти в PubChat'}).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByRole('button',{name:'Создать пространство'}).first().click();
+    await page.getByLabel('Название').fill('R01 отправка — тест');
+    await page.getByRole('dialog',{name:'Создать пространство'}).getByRole('button',{name:'Создать пространство'}).click();
+    await expect(page).toHaveURL(/\/spaces\/[^/]+$/);
+    await page.setViewportSize({width:390,height:844});
+    const input = page.getByPlaceholder('Сообщение',{exact:true});
+    await expect(input).toBeEnabled();
+    // A real committed quote from the same synthetic Space.
+    await input.fill('Цитата R01');
+    await page.getByRole('button',{name:'Отправить',exact:true}).click();
+    await expect(input).toHaveValue('');
+    const quoted = page.locator('.message').filter({hasText:'Цитата R01'}).last();
+    await expect(quoted).toBeVisible();
+    await quoted.getByRole('button',{name:/Ответить на сообщение/}).click();
+    await expect(page.locator('.composer__reply')).toContainText('Цитата R01');
+    await input.fill('Вложение R01');
+    await page.locator('.composer input[type=file]').setInputFiles({
+      name:'r01.png',mimeType:'image/png',
+      buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jpfQAAAAASUVORK5CYII=','base64'),
+    });
+    await expect(page.locator('.composer-file')).toHaveCount(1);
+    // The first wire submission receives an explicit synthetic error. Hold
+    // the same frame on retry so the later edit occurs before the real ACK.
+    await page.evaluate(() => {
+      const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+      const socket = store.state.chat.socket;
+      const send = socket.send.bind(socket);
+      window.__uxR01 = { frames:[], release:null };
+      socket.send = raw => {
+        let frame; try { frame = JSON.parse(raw); } catch { return send(raw); }
+        if (frame.content !== 'Вложение R01') return send(raw);
+        window.__uxR01.frames.push(frame);
+        if (window.__uxR01.frames.length === 1) {
+          queueMicrotask(() => store.dispatch('chat/handleSocketMessage',{type:'error',frontId:frame.frontId}));
+        } else {
+          window.__uxR01.release = () => send(raw);
+        }
+      };
+    });
+    for (const width of [320,390,430]) {
+      await page.setViewportSize({width,height:540});
+      await expect(page.locator('.composer__bar')).toBeVisible();
+      const bar = await page.locator('.composer__bar').boundingBox();
+      for (const button of await page.locator('.composer__bar .icon-btn').all()) {
+        const box = await button.boundingBox();
+        expect(box.width).toBeGreaterThanOrEqual(43.9);
+        expect(box.height).toBeGreaterThanOrEqual(43.9);
+        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
+      }
+    }
+    await page.getByRole('button',{name:'Отправить',exact:true}).click();
+    await expect(page.locator('.composer [role=alert]')).toContainText('Черновик сохранён');
+    await expect(input).toHaveValue('Вложение R01');
+    await expect(page.locator('.composer-file')).toHaveCount(1);
+    await expect(page.locator('.composer__reply')).toContainText('Цитата R01');
+    await page.screenshot({path:testInfo.outputPath('after-r01-space-failed.png')});
+    await page.getByRole('button',{name:'Повторить отправку',exact:true}).click();
+    await expect.poll(()=>page.evaluate(()=>window.__uxR01.frames.length)).toBe(2);
+    await input.fill('Новая правка R01');
+    const ids = await page.evaluate(() => window.__uxR01.frames.map(frame => frame.frontId));
+    expect(ids[0]).toBe(ids[1]);
+    expect(await page.evaluate(() => JSON.stringify(window.__uxR01.frames[0]) === JSON.stringify(window.__uxR01.frames[1]))).toBe(true);
+    await page.evaluate(()=>window.__uxR01.release());
+    await expect(page.locator('.composer__delivery')).toHaveCount(0);
+    await expect(input).toHaveValue('Новая правка R01');
+    await expect(page.locator('.composer-file')).toHaveCount(0);
+    await expect(page.locator('.composer__reply')).toHaveCount(0);
+    await expect(page.locator('.message .media-caption').filter({hasText:'Вложение R01'})).toHaveCount(1);
+    await input.fill('');
+    // Empty layout has one additional video button. The actual Vue component
+    // has a single row of four 44 x 44 buttons plus the input.
+    for (const [width,height] of [[320,540],[390,540],[430,760],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      const bar = await page.locator('.composer__bar').boundingBox();
+      const controls = await page.locator('.composer__bar .icon-btn').all();
+      expect(controls.length).toBe(4);
+      for (const control of controls) {
+        const box = await control.boundingBox();
+        expect(box.width).toBeGreaterThanOrEqual(43.9);
+        expect(box.height).toBeGreaterThanOrEqual(43.9);
+        expect(box.y+box.height).toBeLessThanOrEqual(bar.y+bar.height+1);
+      }
+      await page.screenshot({path:testInfo.outputPath('after-r01-space-controls-'+width+'.png')});
+    }
+  } finally { await context.close(); }
 });
