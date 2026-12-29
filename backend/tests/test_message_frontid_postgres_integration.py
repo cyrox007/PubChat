@@ -81,7 +81,14 @@ class MessageFrontIdPostgresIntegrationTests(unittest.TestCase):
                     await db.execute(delete(Room).where(Room.uid == room_uid))
                     await db.execute(delete(User).where(User.uid.in_([writer, recipient])))
                     await db.commit()
-        asyncio.run(scenario())
+        async def isolated_scenario():
+            try:
+                await scenario()
+            finally:
+                # asyncpg pool connections belong to the current event loop.
+                # Dispose before unittest runs the next asyncio.run scenario.
+                await Database.get_engine().dispose()
+        asyncio.run(isolated_scenario())
 
 
     def test_dialog_snapshot_reads_latest_and_unread_in_one_postgres_statement(self):
@@ -142,7 +149,14 @@ class MessageFrontIdPostgresIntegrationTests(unittest.TestCase):
                     )))
                     await db.execute(delete(User).where(User.uid.in_(users)))
                     await db.commit()
-        asyncio.run(scenario())
+        async def isolated_scenario():
+            try:
+                await scenario()
+            finally:
+                # asyncpg pool connections belong to the current event loop.
+                # Dispose before unittest runs the next asyncio.run scenario.
+                await Database.get_engine().dispose()
+        asyncio.run(isolated_scenario())
 
 
 if __name__ == "__main__":
