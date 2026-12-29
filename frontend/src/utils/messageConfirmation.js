@@ -1,3 +1,21 @@
+import { readDraftGeneration } from './conversationDrafts.js';
+
+// The composer and an optimistic bubble can request the same operation.
+// Register synchronously before dispatch; every caller shares one outcome
+// until canonical ACK, explicit failure, or a declared uncertain timeout.
+const attemptsByStore = new WeakMap();
+export function runMessageAttempt(store, scope, frontId, operation) {
+  const key = JSON.stringify([readDraftGeneration(), scope.surface, scope.target, scope.senderUid, frontId]);
+  let attempts = attemptsByStore.get(store);
+  if (!attempts) { attempts = new Map(); attemptsByStore.set(store, attempts); }
+  if (attempts.has(key)) return attempts.get(key);
+  const attempt = Promise.resolve().then(operation);
+  attempts.set(key, attempt);
+  const release = () => { if (attempts.get(key) === attempt) attempts.delete(key); };
+  attempt.then(release, release);
+  return attempt;
+}
+
 // A sent socket frame is not delivery. Only a canonical server row belonging
 // to the submitted conversation/author confirms the client identity.
 const sameScope = (row, scope, frontId) => {

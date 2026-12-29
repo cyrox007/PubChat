@@ -7,7 +7,7 @@ console.log('UX01_DRAFT_ISOLATION_PASS');
 import { readDraftRevision as rev, readPendingSend as readPending, startPendingSend as start,
   completePendingSend as complete, updatePendingSend as update, subscribePendingSend as subscribe,
   deferPendingSend as defer, readDraftGeneration as gen } from '../src/utils/conversationDrafts.js';
-import { isCanonicalDelivery, waitForMessageConfirmation } from '../src/utils/messageConfirmation.js';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '../src/utils/messageConfirmation.js';
 write(a, 'original');
 const first = { revision: rev(a), payload:{frontId:'one'}, snapshot:{text:'original'} };
 assert.equal(start(a, first), true);
@@ -56,3 +56,44 @@ rows = [{...canonical,uid:null,status:'sending'}];
 await assert.rejects(waitForMessageConfirmation(store, () => rows, scope, 'one', 5), error => error.timedOut);
 assert.equal(callback, null);
 console.log('UX01_PENDING_DRAFT_CONFIRMATION_PASS');
+
+let transmissions = 0;
+let rejectAttempt;
+const sendOnce = () => { transmissions++; return new Promise((_,reject) => { rejectAttempt = reject; }); };
+const sharedA = runMessageAttempt(store, scope, 'same-client', sendOnce);
+const sharedB = runMessageAttempt(store, scope, 'same-client', sendOnce);
+assert.equal(sharedA, sharedB);
+await Promise.resolve();
+assert.equal(transmissions,1);
+rejectAttempt(new Error('explicit failure'));
+await assert.rejects(sharedA);
+await assert.rejects(sharedB);
+const newAttempt = runMessageAttempt(store, scope, 'same-client', () => { transmissions++; return {confirmed:true}; });
+assert.deepEqual(await newAttempt,{confirmed:true});
+assert.equal(transmissions,2);
+console.log('UX01_SHARED_ATTEMPT_OWNERSHIP_PASS');
+
+
+import { liveDialog, mergeDialogSnapshot } from '../src/utils/messengerDialogs.js';
+const time = n => `2026-01-01T00:00:${String(n).padStart(2,'0')}Z`;
+const incoming = {uid:'incoming',created_at:time(11),sender:{username:'peer'},content_type:'text',content:'test'};
+const live = liveDialog(null,'peer',incoming,true);
+assert.equal(live.unread_count,1);
+const refresh = {events:[{peer:'peer',uid:'incoming',time:time(11),increment:true}],readPeers:{},overflow:false};
+const older = {partner_id:'peer',last_message_uid:'prior',last_message_time:time(10),unread_count:5};
+let merged = mergeDialogSnapshot({peer:live},[older],refresh,null);
+assert.equal(merged.index.peer.unread_count,6);
+assert.equal(merged.reconcile,false);
+assert.equal(merged.index.peer.last_message_uid,'incoming');
+merged = mergeDialogSnapshot({peer:live},[{...older,last_message_uid:'incoming',last_message_time:time(11),unread_count:6}],refresh,null);
+assert.equal(merged.index.peer.unread_count,6);
+assert.equal(merged.reconcile,false);
+merged = mergeDialogSnapshot({peer:live},[{...older,last_message_uid:'other',last_message_time:time(12),unread_count:5}],refresh,null);
+assert.equal(merged.index.peer.unread_count,5);
+assert.equal(merged.reconcile,true);
+merged = mergeDialogSnapshot({peer:live},[],refresh,null);
+assert.equal(merged.index.peer.unread_count,1);
+assert.equal(merged.index.peer.partner.username,'peer');
+merged = mergeDialogSnapshot({peer:{...live,unread_count:0}},[older],{...refresh,readPeers:{peer:true}},null);
+assert.equal(merged.index.peer.unread_count,0);
+console.log('UX01_DIALOG_SNAPSHOT_RACE_PASS');

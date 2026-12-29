@@ -39,7 +39,7 @@ const isGuestAuthPage = computed(() => route.name === 'login' || route.name === 
 const conversationMode = computed(() => SPACE_CONTEXT_ROUTES.has(String(route.name || '')) || route.name === 'messenger');
 const conversationDetail = computed(() => route.name === 'space' || (route.name === 'messenger' && Boolean(store.getters['messenger/getActiveDialog'])));
 useMobileChatViewport(conversationMode);
-watch(() => store.getters.isAuth ? store.getters.getAccount?.uid : null, (next, previous) => { if (next !== previous) clearConversationDrafts(); }, { flush: 'sync' });
+watch(() => store.getters.isAuth ? store.getters.getAccount?.uid : null, (next, previous) => { if (next !== previous) { clearConversationDrafts(); store.commit('messenger/RESET_DIALOG_INDEX'); } }, { flush: 'sync' });
 const spaceContextUid = computed(() => {
 	if (!SPACE_CONTEXT_ROUTES.has(String(route.name || ''))) return '';
 	return String(route.params.uid || '');

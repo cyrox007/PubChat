@@ -1,4 +1,6 @@
 import RealtimeService from '@/API/RealtimeService';
+import MessengerService from '@/API/MessengerService';
+import { liveDialog, mergeDialogSnapshot, sortedDialogs } from '@/utils/messengerDialogs';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
 import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
@@ -13,6 +15,8 @@ let messengerReconnectTimer = null;
 let messengerHeartbeatTimer = null;
 let messengerConnectTimer = null;
 let messengerConnectionGeneration = 0;
+let dialogRefreshSequence = 0;
+const MAX_DIALOG_REFRESH_EVENTS = 1000;
 
 const clearConnectTimer = () => {
     if (messengerConnectTimer) clearTimeout(messengerConnectTimer);
@@ -50,9 +54,9 @@ export default {
 		realtimeNotice: null,
 		activeDialog: null,
 		conversations: {},
-		unreadCounts: {},
-        unreadRevision: 0,
-        unreadRevisions: {},
+		dialogIndex: {},
+        dialogRefresh: null,
+        dialogReconcile: false,
 		notifications: [],
 		onlineStatuses: {},
 		statusSubscriptions: new Set(),
@@ -60,8 +64,8 @@ export default {
 	},
 	getters: {
 		getConversation: (state) => (userId) => state.conversations[userId] || [],
-		getUnreadCount: (state) => (userId) => state.unreadCounts[userId] || 0,
-        getUnreadRevision: state => state.unreadRevision,
+		getUnreadCount: (state) => (userId) => state.dialogIndex[userId]?.unread_count || 0,
+        getDialogs: state => sortedDialogs(state.dialogIndex),
 		getActiveDialog: (state) => state.activeDialog,
 		isConnected: (state) => state.isConnected,
 		getConnectionState: (state) => state.connectionState,
@@ -87,41 +91,59 @@ export default {
 		SET_REALTIME_NOTICE(state, notice) {
 			state.realtimeNotice = notice;
 		},
-		SET_ACTIVE_DIALOG(state, userId) {
-			state.activeDialog = userId;
-			if (userId) {
-                state.unreadCounts[userId] = 0;
-                state.unreadRevisions[userId] = ++state.unreadRevision;
-            }
-		},
-        HYDRATE_UNREAD_COUNTS(state, { rows, revision }) {
-            for (const dialog of rows) {
-                const peer = dialog.partner_id;
-                if (!peer || (state.unreadRevisions[peer] || 0) > revision) continue;
-                state.unreadCounts[peer] = state.activeDialog === peer ? 0 : Math.max(0, Number(dialog.unread_count) || 0);
+        SET_ACTIVE_DIALOG(state, userId) {
+            state.activeDialog = userId;
+            if (userId) {
+                if (state.dialogIndex[userId]) state.dialogIndex[userId].unread_count = 0;
+                if (state.dialogRefresh) state.dialogRefresh.readPeers[userId] = true;
             }
         },
-		ADD_MESSAGE(state, { userId, message }) {
+        RESET_DIALOG_INDEX(state) {
+            state.dialogIndex = {};
+            state.dialogRefresh = null;
+            state.dialogReconcile = false;
+            state.activeDialog = null;
+        },
+        BEGIN_DIALOG_REFRESH(state, id) {
+            state.dialogRefresh = { id, events:[], readPeers:{}, overflow:false };
+        },
+        APPLY_DIALOG_SNAPSHOT(state, { id, rows }) {
+            if (state.dialogRefresh?.id !== id) return;
+            const merged = mergeDialogSnapshot(state.dialogIndex, rows, state.dialogRefresh, state.activeDialog);
+            state.dialogIndex = merged.index;
+            state.dialogReconcile = merged.reconcile;
+            state.dialogRefresh = null;
+        },
+        END_DIALOG_REFRESH(state, id) {
+            if (state.dialogRefresh?.id === id) state.dialogRefresh = null;
+        },
+        ADD_MESSAGE(state, { userId, message }) {
             if (!state.conversations[userId]) state.conversations[userId] = [];
-            const exists = state.conversations[userId].some((item) => sameMessage(item, message));
+            const existing = state.conversations[userId].find(item => sameMessage(item, message));
             state.conversations[userId] = upsertMessage(state.conversations[userId], message);
-            if (exists) return;
-			if (state.activeDialog !== userId && !message.isCurrentUser) {
-				state.unreadCounts[userId] = (state.unreadCounts[userId] || 0) + 1;
-                state.unreadRevisions[userId] = ++state.unreadRevision;
-				const shouldNotify = message.notification?.notify_in_app ?? true;
-				if (shouldNotify) {
-					state.notifications.push({
-						uid: message.uid,
-						surface: 'messenger',
-						sender: message.sender,
-						content: message.content,
-						timestamp: message.timestamp,
-						userId,
-					});
-				}
-			}
-		},
+            // A server-confirmed message (including an own optimistic ACK)
+            // introduces/updates a dialog. Replay and uncommitted local rows
+            // do not create unread counts or duplicate bootstrap deltas.
+            if (!message.uid || existing?.uid || !userId) return;
+            const increment = state.activeDialog !== userId && !message.isCurrentUser && !message.is_read;
+            state.dialogIndex[userId] = liveDialog(state.dialogIndex[userId], userId, message, increment);
+            if (state.dialogRefresh) {
+                const refresh = state.dialogRefresh;
+                if (refresh.events.length < MAX_DIALOG_REFRESH_EVENTS) {
+                    refresh.events.push({ peer:userId, uid:message.uid, time:message.created_at || null, increment });
+                } else refresh.overflow = true;
+            }
+            if (increment && (message.notification?.notify_in_app ?? true)) {
+                state.notifications.push({
+                    uid: message.uid,
+                    surface: 'messenger',
+                    sender: message.sender,
+                    content: message.content,
+                    timestamp: message.timestamp,
+                    userId,
+                });
+            }
+        },
 		ADD_SPACE_NOTIFICATION(state, notification) {
 			const key = notification.uid;
 			if (key && state.notifications.some((item) => item.uid === key)) return;
@@ -183,7 +205,30 @@ export default {
 			state.pendingReadReceipts.delete(messageId);
 		},
 	},
-	actions: {
+    actions: {
+        async hydrateDialogs({ state, commit, rootGetters }) {
+            const identity = rootGetters.getUser?.uid;
+            if (!identity) return { superseded:true };
+            // At most one additional read after the live event. This avoids
+            // guessing an ambiguous inclusion or spinning during a busy chat.
+            for (let pass = 0; pass < 2; pass++) {
+                const id = ++dialogRefreshSequence;
+                commit('BEGIN_DIALOG_REFRESH', id);
+                try {
+                    const response = await MessengerService.getDialogs();
+                    if (state.dialogRefresh?.id !== id || rootGetters.getUser?.uid !== identity) return {superseded:true};
+                    if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
+                    commit('APPLY_DIALOG_SNAPSHOT', { id, rows:response.data.dialogs || [] });
+                    if (!state.dialogReconcile) return {reconciliationPending:false};
+                } catch (error) {
+                    if (pass === 0) throw error;
+                    return {reconciliationPending:true};
+                } finally {
+                    commit('END_DIALOG_REFRESH', id);
+                }
+            }
+            return {reconciliationPending:state.dialogReconcile};
+        },
         async connectMessenger({ commit, state, dispatch }) {
             // A foreground event and app shell may race; keep pending tickets.
             if (messengerConnectTimer
@@ -360,7 +405,8 @@ export default {
 					const decoded = data.content_type === 'e2ee'
 						? await decryptMessageForCurrentDevice(data)
 						: data;
-					const isFromCurrentUser = decoded.sender_uid === currentUser?.uid;
+					if (!currentUser?.uid || rootGetters.getUser?.uid !== currentUser.uid) return;
+					const isFromCurrentUser = decoded.sender_uid === currentUser.uid;
 					const otherUserId = isFromCurrentUser ? decoded.receiver_uid : decoded.sender_uid;
 					commit('ADD_MESSAGE', {
 						userId: otherUserId,
@@ -578,7 +624,7 @@ export default {
 
         retryPrivateMessage({ state, commit }, { peerUid, frontId }) {
             const item = (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
-            if (!item?.outgoing) return;
+            if (!item?.outgoing || !['error','uncertain'].includes(item.status)) return;
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }

@@ -22,6 +22,26 @@ async function assertComposerRow(page, width, height, count) {
   }, { width,height })).toEqual({viewport:true,count,singleRow:true,withinViewport:true,targets:true,contained:true});
 }
 
+async function assertReadingArea(page, selector, desktop) {
+  const stream = page.locator(selector);
+  await expect(stream).toBeVisible();
+  await expect(stream).toHaveAttribute('tabindex','0');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect.poll(() => stream.evaluate((element, wide) => {
+    const style = getComputedStyle(element);
+    const left = parseFloat(style.paddingLeft), right = parseFloat(style.paddingRight);
+    const width = element.clientWidth-left-right;
+    const rect = element.getBoundingClientRect();
+    const messages = [...element.querySelectorAll(':scope > .message')].map(message => message.getBoundingClientRect());
+    return {
+      width: wide ? width >= 700 && width <= 781 : width >= innerWidth-46,
+      padding: wide ? left >= 24 && Math.abs(left-right)<=1 : left < 20 && right < 20,
+      bubbles: messages.every(box => box.left >= rect.left+left-2 && box.right <= rect.right-right+2),
+      noOverflow: document.documentElement.scrollWidth <= innerWidth+1,
+    };
+  },desktop)).toEqual({width:true,padding:true,bubbles:true,noOverflow:true});
+}
+
 // Real app and authenticated synthetic account. Dialog list is a bounded test
 // response, not an actual send or production data. Message state is mounted
 // through the same existing Vuex fixture as the PWA regression.
@@ -53,7 +73,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       for(let n=0;n<9;n++) store.commit('chat/addMessage',{frontId:'ux-space-'+n,content:'Тест сообщения пространства '+n,content_type:'text',isCurrentUser:n%2===0,status:'sent',sender:{uid:n%2===0?store.getters.getUser.uid:'fixture',name:n%2===0?'Вы':'Участник'},created_at:new Date(1700000000000+n*1000).toISOString()});
     });
     await expect(page.locator('.message-stream .message')).toHaveCount(9);
-    for (const [width,height] of [[1280,720],[1366,768],[1440,900],[1920,1080]]) {
+    for (const [width,height] of [[1280,720],[1366,768],[1440,900],[1560,900],[1920,1080]]) {
       await page.setViewportSize({width,height});
       await expect(page.locator('.desktop-nav')).toBeVisible();
       if (!baseline) {
@@ -62,9 +82,10 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       }
       await expect(page.getByRole('heading',{name:'Дизайн PubChat — тест'})).toBeVisible();
       await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth-innerWidth)).toBeLessThanOrEqual(1);
+      if (!baseline && width === 1560) await assertReadingArea(page,'.message-stream',true);
       await shot(`space-desktop-${width}`);
     }
-    for (const width of [320,344,390,430]) { await page.setViewportSize({width,height:844}); await expect(page.locator('.space-shell')).toBeVisible(); await shot(`space-mobile-${width}`); }
+    for (const width of [320,344,390,430]) { await page.setViewportSize({width,height:844}); await expect(page.locator('.space-shell')).toBeVisible(); if(!baseline) await assertReadingArea(page,'.message-stream',false); await shot(`space-mobile-${width}`); }
     await page.setViewportSize({width:1440,height:900});
     if (!baseline) {
     await page.getByRole('button',{name:'Открыть информацию о пространстве'}).click();
@@ -127,7 +148,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       await expect(page.locator('.call-launcher')).toHaveCount(1);
       await expect(page.locator('.dm-conversation .live-presence')).toHaveCount(0);
     }
-    for(const [width,height] of [[1280,720],[1366,768],[1440,900],[1920,1080]]){
+    for(const [width,height] of [[1280,720],[1366,768],[1440,900],[1560,900],[1920,1080]]){
       await page.setViewportSize({width,height});
       await expect(page.locator('.desktop-nav')).toBeVisible();
       await expect(page.locator('.dm-list')).toBeVisible();
@@ -136,6 +157,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       const privacy=await page.locator('.dm-privacy').boundingBox(), stream=await page.locator('.dm-stream').boundingBox();
       expect(privacy.y+privacy.height).toBeLessThanOrEqual(stream.y+2);
       }
+      if(!baseline && width === 1560) await assertReadingArea(page,'.dm-stream',true);
       await shot(`dm-desktop-${width}`);
     }
     await page.getByRole('button',{name:'Включить тёмную тему'}).click();
@@ -153,7 +175,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
       expect(contrast).toBeGreaterThanOrEqual(4.5);
     }
     await shot('dm-desktop-dark-1440');
-    for (const width of [320,344,390,430]) { await page.setViewportSize({width,height:844}); await expect(page.locator('.dm-conversation')).toBeVisible(); await shot(`dm-mobile-${width}`); }
+    for (const width of [320,344,390,430]) { await page.setViewportSize({width,height:844}); await expect(page.locator('.dm-conversation')).toBeVisible(); if(!baseline) await assertReadingArea(page,'.dm-stream',false); await shot(`dm-mobile-${width}`); }
     await page.setViewportSize({width:390,height:844});
     if (baseline) return;
     await expect(page.locator('.mobile-nav')).toBeHidden();
@@ -167,7 +189,6 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await page.evaluate(async peer => {
       const store = document.querySelector('#app').__vue_app__.config.globalProperties.$store;
       const own = store.getters.getUser.uid;
-      const revision = store.getters['messenger/getUnreadRevision'];
       await store.dispatch('messenger/handleMessengerMessage', {
         type:'private_message', uid:'00000000-0000-4000-8000-000000001231', frontId:'ux-live-unread', sender_uid:peer,
         receiver_uid:own, content:'Новое сообщение', content_type:'text',
@@ -178,8 +199,6 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
         receiver_uid:peer, content:'Моё сообщение', content_type:'text',
         notification:{notify_in_app:false,play_sound:false}, created_at:new Date().toISOString(),
       });
-      // A delayed list response must not overwrite a newer realtime count.
-      store.commit('messenger/HYDRATE_UNREAD_COUNTS',{rows:[{partner_id:peer,unread_count:0}],revision});
     },peers[1]);
     await expect(page.locator('.conversation-card')).toHaveCount(1);
     await expect(page.locator('.conversation-card')).toHaveAttribute('data-peer',peers[1]);
@@ -201,7 +220,7 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await page.getByRole('button',{name:'Назад к разговорам'}).click();
     await expect(page.locator('.conversation-card')).toHaveCount(0);
     await page.getByRole('button',{name:'Все',exact:true}).click();
-    await page.locator('.conversation-card').first().click();
+    await page.locator(`[data-peer="${peers[0]}"]`).click();
     await expect(input).toHaveValue('Не отправленный текст А');
     // Real DM composer/view on a synthetic failed transport, with the same
     // existing store mutations used by dispatch and WebSocket delivery.
@@ -219,7 +238,8 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
         if (type === 'messenger/retryPrivateMessage') {
           window.__uxDmFrames.push(data.frontId);
           const row = store.getters['messenger/getConversation'](data.peerUid).find(item=>item.frontId===data.frontId);
-          store.commit('messenger/ADD_MESSAGE',{userId:data.peerUid,message:{...row,uid:'00000000-0000-4000-8000-000000001233',status:'sent'}});
+          store.commit('messenger/SET_PENDING_STATUS',{userId:data.peerUid,frontId:data.frontId,status:'sending'});
+          window.__uxDmRelease = () => store.commit('messenger/ADD_MESSAGE',{userId:data.peerUid,message:{...row,uid:'00000000-0000-4000-8000-000000001233',status:'sent'}});
           return Promise.resolve();
         }
         return dispatch(type,data);
@@ -229,7 +249,13 @@ test('desktop chat list/detail, readable controls and isolated text draft', asyn
     await expect(page.locator('.composer [role=alert]')).toBeVisible();
     await expect(input).toHaveValue('Не отправленный текст А');
     await shot('dm-r01-failed-mobile');
-    await page.getByRole('button',{name:'Повторить отправку',exact:true}).click();
+    await page.evaluate(() => {
+      const bubble = document.querySelector('.message-retry');
+      const composer = [...document.querySelectorAll('.composer__delivery button')].find(el => el.textContent.trim()==='Повторить отправку');
+      bubble.click(); composer.click();
+    });
+    await expect.poll(()=>page.evaluate(()=>window.__uxDmFrames.length)).toBe(2);
+    await page.evaluate(()=>window.__uxDmRelease());
     await expect(input).toHaveValue('');
     const dmIds = await page.evaluate(()=>window.__uxDmFrames);
     expect(dmIds).toHaveLength(2);
@@ -311,8 +337,14 @@ test('R01 real Space composer retains a failed attachment and quote and reuses t
     await expect(page.getByRole('button',{name:'Удалить файл'})).toBeDisabled();
     await expect(page.getByRole('button',{name:'Отменить ответ'})).toBeDisabled();
     await page.screenshot({path:testInfo.outputPath('after-r01-space-failed.png')});
-    await page.getByRole('button',{name:'Повторить отправку',exact:true}).click();
+    await page.evaluate(() => {
+      const bubble = document.querySelector('.message-retry');
+      const composer = [...document.querySelectorAll('.composer__delivery button')].find(el => el.textContent.trim()==='Повторить отправку');
+      composer.click(); bubble.click();
+    });
     await expect.poll(()=>page.evaluate(()=>window.__uxR01.frames.length)).toBe(2);
+    await page.evaluate(async()=>{const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;await store.dispatch('chat/retryMessage',window.__uxR01.frames[0].frontId);});
+    expect(await page.evaluate(()=>window.__uxR01.frames.length)).toBe(2);
     await input.fill('Новая правка R01');
     const ids = await page.evaluate(() => window.__uxR01.frames.map(frame => frame.frontId));
     expect(ids[0]).toBe(ids[1]);
@@ -332,4 +364,89 @@ test('R01 real Space composer retains a failed attachment and quote and reuses t
       await page.screenshot({path:testInfo.outputPath('after-r01-space-controls-'+width+'.png')});
     }
   } finally { await context.close(); }
+});
+
+
+test('R02 dialog snapshot preserves initial counts, includes live new peers and reconciles ambiguous events', async ({browser}, testInfo) => {
+  test.skip(process.env.PUBCHAT_UX_BASELINE === '1' || testInfo.project.name !== 'chromium', 'R02 real view on Chromium');
+  test.setTimeout(120000);
+  const context = await browser.newContext({baseURL:process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',viewport:{width:1440,height:900}});
+  const page = await context.newPage();
+  const peers = ['00000000-0000-4000-8000-000000009111','00000000-0000-4000-8000-000000009222','00000000-0000-4000-8000-000000009333'];
+  const uid = n => '00000000-0000-4000-8000-'+String(n).padStart(12,'0');
+  const t = n => `2026-01-01T00:00:${String(n).padStart(2,'0')}Z`;
+  const row = (peer,n,unread,time) => ({partner_id:peer,partner:{username:peer===peers[0]?'alpha':'beta'},last_message:'Снимок',last_message_uid:uid(n),last_message_time:t(time),unread_count:unread});
+  let calls=0;
+  const releases = [];
+  const gates = Array.from({length:3},(_,i)=>new Promise(resolve=>releases[i]=resolve));
+  const emit = (peer,n,time,own=false) => page.evaluate(async data => {
+    const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;
+    const me=store.getters.getUser.uid;
+    await store.dispatch('messenger/handleMessengerMessage',{
+      type:'private_message',uid:data.id,frontId:data.id,sender_uid:data.own?me:data.peer,receiver_uid:data.own?data.peer:me,
+      sender:{username:data.peer===data.newPeer?'new-dialog':'fixture'},content_type:'text',content:'Событие',created_at:data.time,
+      notification:{notify_in_app:false,play_sound:false},is_read:false,
+    });
+  },{peer,id:uid(n),time:t(time),own,newPeer:peers[2]});
+  const badge=peer=>page.locator(`[data-peer="${peer}"] .unread-badge`);
+  const refresh=()=>page.evaluate(()=>{const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store;void store.dispatch('messenger/hydrateDialogs');});
+  const waitApplied=()=>expect.poll(()=>page.evaluate(()=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.state.messenger.dialogRefresh===null)).toBe(true);
+  try {
+    await page.goto('/registration');
+    await page.getByLabel('Как вас называть?').fill('R02 synthetic');
+    await page.getByLabel('Уникальный адрес').fill('r02ux'+Date.now().toString(36));
+    await page.getByRole('button',{name:'Продолжить'}).click();
+    await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+    await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+    await page.getByRole('button',{name:'Войти в PubChat'}).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.route('**/api/messenger/dialogs', async route => {
+      const call=++calls;
+      if(call<=3) await gates[call-1];
+      let dialogs;
+      if(call===1) dialogs=[row(peers[0],1,5,10),row(peers[1],2,0,5)];
+      else if(call===2) dialogs=[row(peers[0],11,6,11),row(peers[1],12,1,12)];
+      else if(call===3) dialogs=[row(peers[0],11,6,11),row(peers[1],13,1,14)];
+      else dialogs=[row(peers[0],11,6,11),row(peers[1],13,2,14)];
+      await route.fulfill({json:{status:'ok',dialogs}});
+    });
+    await page.locator('.desktop-nav a[href="/messenger"]').click();
+    await expect.poll(()=>calls).toBe(1);
+    await emit(peers[0],11,11); // Strictly newer than the held 5-count snapshot.
+    await expect(badge(peers[0])).toHaveText('1'); // Provisional dialog before initial HTTP.
+    releases[0]();
+    await expect(badge(peers[0])).toHaveText('6');
+    await expect(page.locator('.conversation-card')).toHaveCount(2);
+
+    await refresh();
+    await expect.poll(()=>calls).toBe(2);
+    await emit(peers[1],12,12); // This response already includes the live event.
+    releases[1]();
+    await waitApplied();
+    await expect(badge(peers[1])).toHaveText('1');
+    await expect(badge(peers[0])).toHaveText('6');
+    expect(calls).toBe(2);
+
+    await refresh();
+    await expect.poll(()=>calls).toBe(3);
+    await emit(peers[1],14,13); // Older than the snapshot's latest; inclusion ambiguous.
+    releases[2]();
+    await expect.poll(()=>calls).toBe(4); // One bounded post-event authoritative read.
+    await waitApplied();
+    await expect(badge(peers[1])).toHaveText('2');
+    await page.getByRole('button',{name:'Непрочитанные'}).click();
+    await emit(peers[2],15,15);
+    await emit(peers[2],15,15); // Replay cannot increment again.
+    await emit(peers[2],16,16,true); // Own echo cannot increment.
+    await expect(page.locator(`[data-peer="${peers[2]}"]`)).toBeVisible();
+    await expect(badge(peers[2])).toHaveText('1');
+    await expect(badge(peers[0])).toHaveText('6');
+    await expect(badge(peers[1])).toHaveText('2');
+    await expect(page.locator('.conversation-card').first()).toHaveAttribute('data-peer',peers[2]);
+    for (const width of [1560,390,320]) {
+      await page.setViewportSize({width,height:844});
+      await expect(badge(peers[2])).toHaveText('1');
+      await page.screenshot({path:testInfo.outputPath('after-r02-dialog-race-'+width+'.png')});
+    }
+  } finally { releases.forEach(release=>release?.()); await context.close(); }
 });

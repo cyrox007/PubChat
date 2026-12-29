@@ -152,7 +152,7 @@ import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
 import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
-import { isCanonicalDelivery, waitForMessageConfirmation } from '@/utils/messageConfirmation';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -324,9 +324,26 @@ const handleMessageReply = (message) => {
     if (!message.uid) return; // An uncommitted optimistic row cannot be quoted.
 	messageComposer.value?.setReply(message);
 };
+const runSpaceAttempt = (frontId, scope, send) => {
+    const readRows = () => store.getters['chat/getMessages'] || [];
+    return runMessageAttempt(store, scope, frontId, async () => {
+        if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed:true };
+        if (isComposerDisabled.value || String(currentRoom.value?.uid) !== String(scope.target)
+            || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+        try {
+            await send(readRows);
+            return await waitForMessageConfirmation(store, readRows, scope, frontId);
+        } catch (error) {
+            if (error?.timedOut) store.commit('chat/SET_MESSAGE_STATUS', { frontId, status:'uncertain' });
+            throw error;
+        }
+    });
+};
 const handleRetryMessage = async (frontId) => {
+    if (messageComposer.value?.retryFrontId(frontId)) return;
+    const scope = { surface:'space', target:currentRoom.value?.uid, senderUid:currentUser.value.uid };
     try {
-        await store.dispatch('chat/retryMessage', frontId);
+        await runSpaceAttempt(frontId, scope, () => store.dispatch('chat/retryMessage', frontId));
     } catch (error) {
         store.commit('chat/setRealtimeNotice', {
             type: 'warning', message: error.message || 'Не удалось повторить отправку.',
@@ -334,32 +351,23 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData, retry, scope) => {
-    if (isComposerDisabled.value || String(currentRoom.value?.uid) !== String(scope.target)
-        || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
-    const readRows = () => store.getters['chat/getMessages'] || [];
+const handleSendMessage = (messageData, retry, scope) => {
     const frontId = messageData.frontId;
-    if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed: true };
     scrollToLatest();
-    try {
+    return runSpaceAttempt(frontId, scope, readRows => {
         if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
-            await store.dispatch('chat/retryMessage', frontId);
-        } else {
-            await store.dispatch('chat/sendMessage', {
-                frontId,
-                content: DOMPurify.sanitize(messageData.content || ''),
-                content_type: messageData.content_type,
-                media_metadata: messageData.media_metadata,
-                sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
-                reply_to_uid: messageData.reply_to_uid,
-                status: 'sending',
-            });
+            return store.dispatch('chat/retryMessage', frontId);
         }
-        return await waitForMessageConfirmation(store, readRows, scope, frontId);
-    } catch (error) {
-        if (error?.timedOut) store.commit('chat/SET_MESSAGE_STATUS', { frontId, status:'uncertain' });
-        throw error;
-    }
+        return store.dispatch('chat/sendMessage', {
+            frontId,
+            content: DOMPurify.sanitize(messageData.content || ''),
+            content_type: messageData.content_type,
+            media_metadata: messageData.media_metadata,
+            sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
+            reply_to_uid: messageData.reply_to_uid,
+            status: 'sending',
+        });
+    });
 };
 
 const refreshCurrentSpace = async () => {
@@ -506,5 +514,12 @@ onBeforeUnmount(() => {
 	.message-stream { padding-inline: var(--ui-space-3); }
 	.space-loading { padding: var(--ui-space-3); }
 	.access-gate, .space-placeholder { padding-inline: var(--ui-space-4); }
+}
+
+/* Real centered reading area on wide screens. Scoped specificity is
+   intentionally above the base stream padding shorthand. The scroll
+   container remains full-width and keyboard focus is unchanged. */
+@media (min-width: 1101px) {
+    .space-shell .message-stream { padding-inline:max(24px, calc((100% - var(--chat-reading-width,780px)) / 2)); }
 }
 </style>

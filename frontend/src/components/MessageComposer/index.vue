@@ -151,7 +151,7 @@ const insertEmoji = (emoji) => { messageInput.value += emoji; isEmojiPickerVisib
 const setReply = (message) => { if (pendingState.value || sending.value) return; replyVersion++; replyTo.value = message; nextTick(() => textInput.value?.focus()); };
 const clearReply = () => { replyVersion++; replyTo.value = null; };
 const focusInput = () => textInput.value?.focus();
-defineExpose({ setReply, focusInput });
+
 
 const chooseMimeType = (kind) => {
   const candidates = kind === 'video'
@@ -283,6 +283,14 @@ const retryPending = () => {
   const entry = readPendingSend(key);
   if (entry && !entry.retryUnsafe && entry.status !== 'sending') return submitPending(entry, true);
 };
+// The bubble is not a second sender while this composer owns its package.
+const retryFrontId = frontId => {
+  const entry = readPendingSend(key);
+  if (!entry || entry.payload.frontId !== frontId) return false;
+  if (!entry.retryUnsafe && entry.status !== 'sending') void retryPending();
+  return true;
+};
+defineExpose({ setReply, focusInput, retryFrontId });
 const prepareMessage = async () => {
   if (props.isDisabled || sending.value || filesPreparing.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   // Capture the original content before asynchronous file conversion, and do

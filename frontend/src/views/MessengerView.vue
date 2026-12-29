@@ -28,7 +28,7 @@
 
 			<div ref="conversationList" class="conversation-list" :aria-busy="dialogsLoading ? 'true' : 'false'">
 				<Transition name="ui-state" mode="out-in">
-					<div v-if="dialogsLoading" key="loading" class="conversation-skeleton" role="status" aria-live="polite">
+					<div v-if="dialogsLoading && !dialogs.length" key="loading" class="conversation-skeleton" role="status" aria-live="polite">
 						<span class="conversation-skeleton__label">Загружаем разговоры…</span>
 						<div v-for="index in 5" :key="index" class="conversation-skeleton__row" aria-hidden="true">
 							<span class="conversation-skeleton__avatar ui-skeleton"></span>
@@ -39,7 +39,7 @@
 						</div>
 					</div>
 
-					<div v-else-if="dialogsError" key="error" class="conversation-empty conversation-empty--error" role="alert">
+					<div v-else-if="dialogsError && !dialogs.length" key="error" class="conversation-empty conversation-empty--error" role="alert">
 						<div class="conversation-empty__icon" aria-hidden="true"><i class="fas fa-triangle-exclamation"></i></div>
 						<strong>Не удалось загрузить разговоры</strong>
 						<span>{{ dialogsError }}</span>
@@ -172,12 +172,11 @@ import DOMPurify from 'dompurify';
 import { v4 as uuidv4 } from 'uuid';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
-import MessengerService from '@/API/MessengerService';
 import CallLauncher from '@/components/Calls/CallLauncher.vue';
 import ConversationEncryptionControl from '@/components/Messenger/ConversationEncryptionControl.vue';
 import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
-import { isCanonicalDelivery, waitForMessageConfirmation } from '@/utils/messageConfirmation';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
@@ -188,8 +187,8 @@ const conversationList = ref(null);
 let listScrollTop = 0;
 const messagesContainer = ref(null);
 const observerTargets = ref([]);
-const dialogRows = ref([]);
-const dialogs = computed(() => dialogRows.value.map(dialog => ({ ...dialog, unread_count:store.getters['messenger/getUnreadCount'](dialog.partner_id) })));
+const dialogs = computed(() => store.getters['messenger/getDialogs']);
+const subscribedPeers = new Set();
 const dialogsLoading = ref(true);
 const dialogsError = ref('');
 const conversationLoadingUid = ref(null);
@@ -301,10 +300,33 @@ const setupIntersectionObserver = () => {
 	observerTargets.value.forEach((target) => intersectionObserver.observe(target));
 };
 
+const runDmAttempt = (frontId, scope, send) => {
+    const peer = scope.target;
+    const readRows = () => store.getters['messenger/getConversation'](peer);
+    return runMessageAttempt(store, scope, frontId, async () => {
+        if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed:true };
+        if (!isRealtimeReady.value || String(activeDialog.value) !== String(peer)
+            || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+        try {
+            const result = await send(readRows);
+            // Protected HTTP sends only return encrypted:true after the
+            // store has confirmed each canonical server message.
+            if (result?.encrypted) return { confirmed:true };
+            await nextTick();
+            if (activeDialog.value === peer) scrollToLatest();
+            return await waitForMessageConfirmation(store, readRows, scope, frontId);
+        } catch (error) {
+            if (error?.timedOut) store.commit('messenger/SET_PENDING_STATUS', { userId:peer, frontId, status:'uncertain' });
+            throw error;
+        }
+    });
+};
 const handleRetryMessage = async (frontId) => {
-    if (!activeDialog.value) return;
+    if (!activeDialog.value || messageComposer.value?.retryFrontId(frontId)) return;
+    const peer = activeDialog.value;
+    const scope = { surface:'dm', target:peer, senderUid:currentUser.value.uid };
     try {
-        await store.dispatch('messenger/retryPrivateMessage', { peerUid: activeDialog.value, frontId });
+        await runDmAttempt(frontId, scope, () => store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId }));
     } catch (error) {
         store.commit('messenger/SET_REALTIME_NOTICE', {
             type: 'warning', message: error.message || 'Не удалось повторить отправку.',
@@ -312,58 +334,46 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData, retry, scope) => {
-    if (!isRealtimeReady.value || String(activeDialog.value) !== String(scope.target)
-        || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+const handleSendMessage = (messageData, retry, scope) => {
     const peer = scope.target;
     const frontId = messageData.frontId;
-    const readRows = () => store.getters['messenger/getConversation'](peer);
-    if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed: true };
-    try {
+    return runDmAttempt(frontId, scope, readRows => {
         if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
-            await store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId });
-        } else {
-            const result = await store.dispatch('messenger/sendPrivateMessage', {
-                frontId, attachmentFrontIds:messageData.attachmentFrontIds,
-                content: DOMPurify.sanitize(messageData.content || ''),
-                content_type: messageData.content_type, media_metadata: messageData.media_metadata,
-                sender: { uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar },
-                receiver_uid:peer, reply_to_uid:messageData.reply_to_uid, status:'sending',
-            });
-            if (result?.encrypted) {
-                // Encrypted HTTP responses are confirmed in the store only
-                // when every returned canonical message has a server UID.
-                return { confirmed:true };
-            }
+            return store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId });
         }
-        await nextTick();
-        if (activeDialog.value === peer) scrollToLatest();
-        return await waitForMessageConfirmation(store, readRows, scope, frontId);
-    } catch (error) {
-        if (error?.timedOut) store.commit('messenger/SET_PENDING_STATUS', { userId:peer, frontId, status:'uncertain' });
-        throw error;
-    }
+        return store.dispatch('messenger/sendPrivateMessage', {
+            frontId, attachmentFrontIds:messageData.attachmentFrontIds,
+            content: DOMPurify.sanitize(messageData.content || ''),
+            content_type: messageData.content_type, media_metadata: messageData.media_metadata,
+            sender: { uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar },
+            receiver_uid:peer, reply_to_uid:messageData.reply_to_uid, status:'sending',
+        });
+    });
 };
 
 const hydrateDialogs = async () => {
-	dialogsLoading.value = true;
-	dialogsError.value = '';
-	try {
-		const revision = store.getters['messenger/getUnreadRevision'];
-		const response = await MessengerService.getDialogs();
-		if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
-		const rows = response.data.dialogs || [];
-		store.commit('messenger/HYDRATE_UNREAD_COUNTS', { rows, revision });
-		dialogRows.value = rows.map(({ unread_count, ...dialog }) => dialog);
-		const userIds = dialogs.value.map((dialog) => dialog.partner_id).filter(Boolean);
-		if (userIds.length) store.dispatch('messenger/subscribeToStatuses', userIds);
-	} catch (error) {
-		console.error('Ошибка загрузки личных разговоров:', error);
-		dialogsError.value = 'Проверьте соединение и повторите загрузку.';
-	} finally {
-		dialogsLoading.value = false;
-	}
+    dialogsLoading.value = true;
+    dialogsError.value = '';
+    try {
+        await store.dispatch('messenger/hydrateDialogs');
+    } catch (error) {
+        console.error('Ошибка загрузки личных разговоров:', error);
+        dialogsError.value = 'Проверьте соединение и повторите загрузку.';
+    } finally {
+        dialogsLoading.value = false;
+    }
 };
+// Status subscription follows the same reactive dialog index, including
+// a peer whose first message arrives after the HTTP list was loaded.
+watch(() => dialogs.value.map(dialog => dialog.partner_id).filter(Boolean), ids => {
+    const next = new Set(ids);
+    const added = [...next].filter(id => !subscribedPeers.has(id));
+    const removed = [...subscribedPeers].filter(id => !next.has(id));
+    added.forEach(id => subscribedPeers.add(id));
+    removed.forEach(id => subscribedPeers.delete(id));
+    if (added.length) store.dispatch('messenger/subscribeToStatuses', added);
+    if (removed.length) store.dispatch('messenger/unsubscribeFromStatuses', removed);
+}, {immediate:true});
 
 watch(
 	() => getConversation(activeDialog.value)?.length,
@@ -381,7 +391,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
 	intersectionObserver?.disconnect();
-	const userIds = dialogs.value.map((dialog) => dialog.partner_id).filter(Boolean);
+	const userIds = [...subscribedPeers];
 	if (userIds.length) store.dispatch('messenger/unsubscribeFromStatuses', userIds);
 });
 </script>
@@ -480,5 +490,12 @@ onBeforeUnmount(() => {
 	.dm-shell--conversation-open .dm-conversation { display: flex; }
 	.back-button { display: grid; }
 	.dm-list { border-right: 0; }
+}
+
+/* Real centered reading area on wide screens. Scoped specificity is
+   intentionally above the base stream padding shorthand. The scroll
+   container remains full-width and keyboard focus is unchanged. */
+@media (min-width: 1101px) {
+    .dm-shell .dm-stream { padding-inline:max(24px, calc((100% - var(--chat-reading-width,780px)) / 2)); }
 }
 </style>
