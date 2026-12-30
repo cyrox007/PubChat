@@ -34,12 +34,12 @@ assert.equal(uploadErrorNotice('arbitrary-server-detail'),null);
 const source = readFileSync(new URL('../src/stores/messenger.js',import.meta.url),'utf8');
 const method = source.slice(source.indexOf('async sendPrivateMessage('),source.indexOf('\n        retryPrivateMessage('));
 const notices=[]; const frames=[]; let peerCrypto=true, failCheck=false, failUpload=true;
-const sandbox={navigator:{platform:'test'},WebSocket:{OPEN:1},mediaTypes:new Set(['image']),hasPeerCryptoDevices:async()=>{if(failCheck)throw Error('private data');return peerCrypto;},sendEncryptedAttachment:async()=>{if(failUpload)throw Error('private data');return {encrypted:true};},mediaKindForFile:()=> 'image',crypto:globalThis.crypto};
+const sandbox={navigator:{platform:'test'},WebSocket:{OPEN:1},mediaTypes:new Set(['image']),hasPeerCryptoDevices:async()=>{if(failCheck)throw Error('private data');return peerCrypto;},sendEncryptedAttachment:async()=>{if(failUpload)throw Error('private data');return {encrypted:true,response:{message:{uid:'canonical'}}};},isCanonicalDelivery:row=>row?.uid==='canonical',mediaKindForFile:()=> 'image',crypto:globalThis.crypto};
 vm.createContext(sandbox); vm.runInContext(`this.action = ({${method}}).sendPrivateMessage`,sandbox);
 const state={socket:{readyState:1,send:x=>frames.push(x)},connectionState:'connected'};
 const commit=(name,value)=>notices.push({name,value});
 const msg={content_type:'image',media_metadata:{files:[{type:normalized.type,url:'data:image/png;base64,fixture'}]},receiver_uid:'fixture',frontId:'fixture'};
-await assert.rejects(sandbox.action({state,commit},msg),/e2ee_attachment_send_failed/);
+await assert.rejects(sandbox.action({state,commit},msg),error=>error.retryUnsafe===true);
 assert.equal(frames.length,0); assert.match(notices.at(-1).value.message,/В открытом виде/);
 failCheck=true; await assert.rejects(sandbox.action({state,commit},msg),/e2ee_attachment_check_failed/); assert.equal(frames.length,0);
 failCheck=false; failUpload=false;
@@ -49,15 +49,15 @@ assert.equal(JSON.parse(frames[0]).media_metadata.files[0].type,'image/png');
 console.log('Attachment preparation, HEIF bounds, actual MIME/signatures, error mapping and DM fail-closed dispatch: PASS');
 
 // Exercise actual composer guard with Vue-like refs (truthiness of the ref
-// object is not the boolean value). Both text and media must reach emit.
+// object is not the boolean value). Both text and media must reach the pending submit owner.
 const composerSource=readFileSync(new URL('../src/components/MessageComposer/index.vue',import.meta.url),'utf8');
 const prepareSource=composerSource.slice(composerSource.indexOf('const prepareMessage = async'),composerSource.indexOf('\nonUnmounted('));
 const sent=[];
-const refs={props:{isDisabled:false},sending:{value:false},preparingFiles:{value:false},messageInput:{value:'text fixture'},selectedFiles:{value:[]},recordedMedia:{value:null},replyTo:{value:null},attachmentError:{value:''}};
-const composerContext={...refs,determineContentType:()=>refs.selectedFiles.value.length?'image':'text',processFiles:async()=>refs.selectedFiles.value,processRecorded:async()=>null,emit:(name,payload)=>sent.push({name,payload}),clearRecording(){},clearReply(){}};
+const refs={props:{isDisabled:false,senderUid:'owner'},sending:{value:false},filesPreparing:{value:0},messageInput:{value:'text fixture'},selectedFiles:{value:[]},recordedMedia:{value:null},replyTo:{value:null},sendError:{value:''}};
+const composerContext={...refs,key:JSON.stringify(['account','persona','dm','peer']),replyVersion:0,mounted:true,generation:0,readPendingSend:()=>null,readDraftRevision:()=>0,readDraftGeneration:()=>0,determineContentType:({files})=>files.length?'image':'text',fileAsDataUrl:async()=> 'data:image/png;base64,fixture',uuidv4:()=>crypto.randomUUID(),startPendingSend:()=>true,submitPending:async entry=>sent.push(entry)};
 vm.createContext(composerContext);vm.runInContext(prepareSource+'\nthis.prepareMessage=prepareMessage;',composerContext);
 await composerContext.prepareMessage();assert.equal(sent[0].payload.content,'text fixture');assert.equal(sent[0].payload.content_type,'text');
 refs.selectedFiles.value=[{type:'image/png',size:9}];await composerContext.prepareMessage();assert.equal(sent[1].payload.content_type,'image');assert.equal(sent[1].payload.media_metadata.files[0].type,'image/png');
-refs.messageInput.value='blocked';for(const blocked of [refs.sending,refs.preparingFiles]){blocked.value=true;await composerContext.prepareMessage();assert.equal(sent.length,2);blocked.value=false;}
+refs.messageInput.value='blocked';for(const blocked of [refs.sending,refs.filesPreparing]){blocked.value=true;await composerContext.prepareMessage();assert.equal(sent.length,2);blocked.value=false;}
 refs.props.isDisabled=true;await composerContext.prepareMessage();assert.equal(sent.length,2);
-console.log('Actual composer guards and text/photo emit: PASS');
+console.log('Actual composer guards and text/photo pending submit: PASS');

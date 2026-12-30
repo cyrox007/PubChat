@@ -1,9 +1,17 @@
 <template>
-  <SpaceLivePresence />
   <section class="composer" :class="{ disabled: isDisabled }">
+    <div v-if="pendingState" class="composer__delivery" :role="pendingState.status === 'sending' ? 'status' : 'alert'">
+      <span v-if="pendingState.status === 'sending'">Ожидаем подтверждение отправки. Новые правки текста сохранятся…</span>
+      <template v-else>
+        <span>{{ pendingState.retryUnsafe ? 'Не удалось подтвердить защищённую отправку. Черновик сохранён: проверьте историю разговора.' : 'Сообщение не подтверждено. Черновик сохранён. Повтор отправит исходный пакет без новых правок.' }}</span>
+        <button v-if="!pendingState.retryUnsafe" type="button" :disabled="isDisabled || sending" @click="retryPending">Повторить отправку</button>
+        <button type="button" :disabled="sending" @click="deferSend">Снять ожидание</button>
+      </template>
+    </div>
+    <p v-if="sendError && !pendingState" class="composer__error" role="alert">{{ sendError }}</p>
     <div v-if="replyTo" class="composer__reply">
       <div><strong>{{ replyTo.sender?.name || 'Пользователь' }}</strong><span>{{ truncate(replyTo.content, 72) }}</span></div>
-      <button type="button" aria-label="Отменить ответ" @click="clearReply"><i class="fas fa-times"></i></button>
+      <button type="button" aria-label="Отменить ответ" :disabled="Boolean(pendingState) || sending" @click="clearReply"><i class="fas fa-times"></i></button>
     </div>
 
     <div v-if="selectedFiles.length" class="composer__files">
@@ -11,12 +19,12 @@
         <img v-if="isImage(file)" :src="thumbnail(file)" alt="" />
         <i v-else :class="getFileIcon(file.type)"></i>
         <span>{{ file.name }}</span>
-        <button type="button" aria-label="Удалить файл" @click="removeFile(index)"><i class="fas fa-times"></i></button>
+        <button type="button" aria-label="Удалить файл" :disabled="Boolean(pendingState) || sending" @click="removeFile(index)"><i class="fas fa-times"></i></button>
       </div>
     </div>
 
     <p v-if="attachmentError" role="alert" class="composer__disabled">{{ attachmentError }}</p>
-    <p v-if="preparingFiles" role="status">Подготовка файлов…</p>
+    <p v-if="filesPreparing" role="status">Подготовка файлов…</p>
     <div v-if="isRecording" class="recorder">
       <span class="recorder__dot"></span>
       <strong>{{ recordingKind === 'voice' ? 'Голосовое' : 'Видео' }}</strong>
@@ -30,54 +38,69 @@
       <VoiceMessage v-if="recordedMedia.kind === 'voice'" :src="recordedMedia.url" :duration="recordedMedia.duration" :waveform="recordedMedia.waveform" />
       <VideoMessage v-else :src="recordedMedia.url" :duration="recordedMedia.duration" />
       <div class="recorded-preview__actions">
-        <button type="button" class="icon-btn danger" aria-label="Удалить запись" @click="clearRecording"><i class="fas fa-trash"></i></button>
-        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending || preparingFiles" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn danger" aria-label="Удалить запись" :disabled="Boolean(pendingState) || sending" @click="clearRecording"><i class="fas fa-trash"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить запись" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </div>
     </div>
 
     <div v-else class="composer__bar">
       <button type="button" class="icon-btn" aria-label="Эмодзи" @click="toggleEmojiPicker"><i class="fas fa-smile"></i></button>
-      <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled || sending || preparingFiles" @keydown.enter.prevent="prepareMessage" />
-      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || preparingFiles" @click="selectFile"><i class="fas fa-paperclip"></i></button>
+      <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled" @keydown.enter.prevent="prepareMessage" />
+      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="selectFile"><i class="fas fa-paperclip"></i></button>
       <template v-if="hasOutgoingContent">
-        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || preparingFiles" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
+        <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </template>
       <template v-else>
-        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'voice' }" aria-label="Записать голосовое" @click="startRecording('voice')"><i class="fas fa-microphone"></i></button>
-        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'video' }" aria-label="Записать видео" @click="startRecording('video')"><i class="fas fa-video"></i></button>
+        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'voice' }" aria-label="Записать голосовое" :disabled="isDisabled || sending || Boolean(pendingState)" @click="startRecording('voice')"><i class="fas fa-microphone"></i></button>
+        <button type="button" class="icon-btn" :class="{ active: recordingKind === 'video' }" aria-label="Записать видео" :disabled="isDisabled || sending || Boolean(pendingState)" @click="startRecording('video')"><i class="fas fa-video"></i></button>
       </template>
     </div>
 
-    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.heic,.heif,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
+    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.heic,.heif,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
     <EmojiPicker @emoji-selected="insertEmoji" :is-show="isEmojiPickerVisible" />
     <p v-if="isDisabled" class="composer__disabled">Отправка сообщений ограничена.</p>
   </section>
 </template>
 
 <script setup>
-import { computed, nextTick, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  readConversationDraft, writeConversationDraft, readDraftRevision, readPendingSend, readDraftGeneration,
+  subscribePendingSend, startPendingSend, updatePendingSend, completePendingSend, deferPendingSend,
+} from '@/utils/conversationDrafts';
+import { isCanonicalDelivery } from '@/utils/messageConfirmation';
 import imageCompression from 'browser-image-compression';
 import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage } from '@/utils/chatAttachmentImages';
 import EmojiPicker from './EmojiPicker.vue';
 import VoiceMessage from '@/components/Message/VoiceMessage.vue';
 import VideoMessage from '@/components/Message/VideoMessage.vue';
-import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 
-const emit = defineEmits(['send-message']);
 const props = defineProps({
+  draftKey: { type: String, default: '' },
   replyTo: { type: Object, default: null },
   isDisabled: { type: Boolean, default: false },
+  sendMessage: { type: Function, required: true },
+  deliveryMessages: { type: Array, default: () => [] },
+  senderUid: { type: String, default: '' },
 });
 
-const messageInput = ref('');
-const replyTo = ref(props.replyTo || null);
-const selectedFiles = ref([]);
+const key = props.draftKey; // component is keyed by the exact conversation
+const generation = readDraftGeneration();
+const initialPending = readPendingSend(key);
+const pendingState = shallowRef(initialPending ? { ...initialPending } : null);
+const messageInput = ref(readConversationDraft(key));
+watch(messageInput, value => { if (generation === readDraftGeneration()) writeConversationDraft(key, value); }, { flush: 'sync' });
+const replyTo = ref(initialPending?.snapshot.reply || props.replyTo || null);
+let replyVersion = initialPending?.snapshot.replyVersion || 0;
+const selectedFiles = ref(initialPending?.snapshot.files.slice() || []);
 const isEmojiPickerVisible = ref(false);
 const fileInput = ref(null);
 const textInput = ref(null);
 const isRecording = ref(false);
 const recordingKind = ref('voice');
-const recordedMedia = ref(null);
+const restoredRecording = initialPending?.snapshot.recording;
+const recordedMedia = ref(restoredRecording ? { ...restoredRecording, url: URL.createObjectURL(restoredRecording.blob) } : null);
 const mediaRecorder = ref(null);
 const recordingStream = ref(null);
 const recordingChunks = ref([]);
@@ -89,9 +112,10 @@ const analyser = ref(null);
 const audioLevel = ref(0);
 const waveformSamples = ref([]);
 const sending = ref(false);
+const filesPreparing = ref(0);
 const attachmentError = ref('');
-const preparingFiles = ref(false);
-let disposed = false;
+const sendError = ref('');
+let mounted = true;
 
 const allowedMimeTypes = [
   'image/jpeg','image/png','image/gif','image/webp',...HEIF_TYPES,'video/mp4','video/webm','video/ogg',
@@ -113,37 +137,39 @@ const handleFileUpload = async (event) => {
   const target = event.target;
   const incoming = Array.from(target.files || []);
   target.value = '';
-  if (disposed || preparingFiles.value || props.isDisabled) return;
+  const active = () => mounted && generation === readDraftGeneration();
+  if (!active() || pendingState.value || sending.value || filesPreparing.value || props.isDisabled) return;
   attachmentError.value = '';
-  preparingFiles.value = true;
+  filesPreparing.value++;
   const errors = new Set();
   try {
     for (const file of incoming) {
-      if (disposed) break;
+      if (!active()) break;
       if (!file.size || file.size > MAX_CHAT_FILE_BYTES) { errors.add('Файл превышает допустимый размер 10 МБ или пуст.'); continue; }
       if (!allowedMimeTypes.includes(file.type)) { errors.add('Этот тип файла не поддерживается. Для фото выберите JPEG или PNG.'); continue; }
       if (selectedFiles.value.length >= MAX_CHAT_FILES) { errors.add('Слишком много файлов в одном сообщении.'); break; }
       try {
         const prepared = isImage(file) ? await prepareChatImage(file, compressImage) : file;
-        if (disposed) break;
+        if (!active()) break;
         if (selectedFiles.value.reduce((sum, item) => sum + item.size, 0) + prepared.size > MAX_CHAT_TOTAL_BYTES) { errors.add('Общий размер файлов в сообщении превышает 25 МБ.'); continue; }
         selectedFiles.value.push(prepared);
-      } catch (error) {
+      } catch (_) {
         errors.add(HEIF_TYPES.includes(file.type) ? 'Не удалось преобразовать HEIC/HEIF. Выберите JPEG или PNG.' : 'Не удалось прочитать файл. Выберите другой файл.');
       }
     }
   } finally {
-    if (!disposed) { attachmentError.value = [...errors].join(' '); preparingFiles.value = false; }
+    if (active()) attachmentError.value = [...errors].join(' ');
+    filesPreparing.value--;
   }
 };
 const removeFile = (index) => selectedFiles.value.splice(index,1);
 
 const toggleEmojiPicker = () => { isEmojiPickerVisible.value = !isEmojiPickerVisible.value; };
 const insertEmoji = (emoji) => { messageInput.value += emoji; isEmojiPickerVisible.value = false; nextTick(() => textInput.value?.focus()); };
-const setReply = (message) => { replyTo.value = message; nextTick(() => textInput.value?.focus()); };
-const clearReply = () => { replyTo.value = null; };
+const setReply = (message) => { if (pendingState.value || sending.value) return; replyVersion++; replyTo.value = message; nextTick(() => textInput.value?.focus()); };
+const clearReply = () => { replyVersion++; replyTo.value = null; };
 const focusInput = () => textInput.value?.focus();
-defineExpose({ setReply, focusInput });
+
 
 const chooseMimeType = (kind) => {
   const candidates = kind === 'video'
@@ -161,7 +187,7 @@ const updateAudioLevel = () => {
   requestAnimationFrame(updateAudioLevel);
 };
 const startRecording = async (kind) => {
-  if (props.isDisabled || isRecording.value || !navigator.mediaDevices?.getUserMedia) return;
+  if (props.isDisabled || pendingState.value || sending.value || isRecording.value || !navigator.mediaDevices?.getUserMedia) return;
   recordingKind.value = kind;
   try {
     const stream = await navigator.mediaDevices.getUserMedia(kind === 'video' ? { audio:true,video:{ facingMode:'user',width:{ ideal:720 },height:{ ideal:720 } } } : { audio:true });
@@ -217,55 +243,125 @@ const finalizeRecording = () => {
 const clearRecording = () => { if (recordedMedia.value?.url) URL.revokeObjectURL(recordedMedia.value.url); recordedMedia.value = null; recordingChunks.value = []; };
 
 const fileAsDataUrl = (file) => new Promise((resolve,reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(file); });
-const processFiles = async () => Promise.all(selectedFiles.value.map(async (file) => ({ url:await fileAsDataUrl(file),name:file.name,type:file.type,size:file.size })));
-const processRecorded = async () => recordedMedia.value ? fileAsDataUrl(recordedMedia.value.blob) : null;
-const determineContentType = () => {
-  if (recordedMedia.value) return recordedMedia.value.kind;
-  if (selectedFiles.value.length) {
-    const type = selectedFiles.value[0].type || '';
+const determineContentType = ({ recording, files }) => {
+  if (recording) return recording.kind;
+  if (files.length) {
+    const type = files[0].type || '';
     return type.startsWith('image/') ? 'image' : type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : 'file';
   }
   return 'text';
 };
-const prepareMessage = async () => {
-  if (props.isDisabled || sending.value || preparingFiles.value || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
+const unsubscribePending = subscribePendingSend(key, (entry, completed) => {
+  pendingState.value = entry ? { ...entry } : null;
+  if (!completed) return;
+  const { snapshot } = completed.entry;
+  if (completed.clearText && messageInput.value === snapshot.text) messageInput.value = '';
+  selectedFiles.value = selectedFiles.value.filter(file => !snapshot.files.includes(file));
+  if (recordedMedia.value?.blob && recordedMedia.value.blob === snapshot.recording?.blob) clearRecording();
+  if (replyVersion === snapshot.replyVersion && replyTo.value?.uid && replyTo.value.uid === snapshot.reply?.uid) clearReply();
+});
+// A delayed echo after timeout/navigation is still a valid confirmation.
+// Unknown encrypted batches require every individual canonical message.
+watch(() => props.deliveryMessages, rows => {
+  const entry = readPendingSend(key);
+  if (!entry || !entry.mode || entry.status === 'sending') return;
+  const ids = entry.mode === 'encrypted' ? entry.payload.attachmentFrontIds : [entry.payload.frontId];
+  if (ids.every(id => rows.some(row => isCanonicalDelivery(row, entry.scope, id)))) completePendingSend(key, entry);
+}, { deep: true, immediate: true });
+
+const submitPending = async (entry, retry = false) => {
+  if (sending.value || readPendingSend(key) !== entry) return;
+  if (props.isDisabled) { updatePendingSend(key, entry, {status:'error', mode:'plaintext'}); return; }
   sending.value = true;
+  sendError.value = '';
+  updatePendingSend(key, entry, { status:'sending' });
   try {
-    const type = determineContentType();
-    const files = await processFiles();
-    const recorded = await processRecorded();
+    const response = await props.sendMessage(entry.payload, retry, entry.scope);
+    if (!response?.confirmed) throw Object.assign(new Error('Подтверждение не получено.'), { uncertain:true });
+    completePendingSend(key, entry);
+  } catch (error) {
+    const retryUnsafe = Boolean(error?.retryUnsafe);
+    updatePendingSend(key, entry, {
+      status: error?.uncertain || retryUnsafe ? 'uncertain' : 'error',
+      retryUnsafe, mode: retryUnsafe ? 'encrypted' : 'plaintext',
+    });
+    // The canonical row may already have arrived before a transport error.
+    const ids = retryUnsafe ? entry.payload.attachmentFrontIds : [entry.payload.frontId];
+    if (ids.every(id => props.deliveryMessages.some(row => isCanonicalDelivery(row, entry.scope, id)))) completePendingSend(key, entry);
+  } finally { sending.value = false; }
+};
+const deferSend = () => {
+  const entry = readPendingSend(key);
+  if (!entry || entry.status === 'sending') return;
+  // Do not automatically replay an uncertain encrypted operation. A user
+  // who checked the history may release the composer, without sending.
+  if (window.confirm('Сообщение могло быть доставлено. Проверьте историю разговора перед новой отправкой. Снять ожидание без повтора?')) deferPendingSend(key, entry);
+};
+const retryPending = () => {
+  const entry = readPendingSend(key);
+  if (entry && !entry.retryUnsafe && entry.status !== 'sending') return submitPending(entry, true);
+};
+// The bubble is not a second sender while this composer owns its package.
+const retryFrontId = frontId => {
+  const entry = readPendingSend(key);
+  if (!entry || entry.payload.frontId !== frontId) return false;
+  if (!entry.retryUnsafe && entry.status !== 'sending') void retryPending();
+  return true;
+};
+defineExpose({ setReply, focusInput, retryFrontId });
+const prepareMessage = async () => {
+  if (props.isDisabled || sending.value || filesPreparing.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
+  // Capture the original content before asynchronous file conversion, and do
+  // not read mutable controls again to determine the submitted identity.
+  const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value };
+  const revision = readDraftRevision(key);
+  sending.value = true;
+  sendError.value = '';
+  try {
+    const type = determineContentType(snapshot);
+    const files = await Promise.all(snapshot.files.map(async file => ({ url:await fileAsDataUrl(file),name:file.name,type:file.type,size:file.size })));
+    const recording = snapshot.recording;
     const media_metadata = { files };
-    if (recordedMedia.value) {
-      media_metadata.files = [{ url:recorded,name:recordedMedia.value.kind === 'video' ? 'video-message.webm' : 'voice-message.webm',type:recordedMedia.value.blob.type,size:recordedMedia.value.blob.size,duration:recordedMedia.value.duration,waveform:recordedMedia.value.waveform }];
+    if (recording) {
+      const recorded = await fileAsDataUrl(recording.blob);
+      media_metadata.files = [{ url:recorded,name:recording.kind === 'video' ? 'video-message.webm' : 'voice-message.webm',type:recording.blob.type,size:recording.blob.size,duration:recording.duration,waveform:recording.waveform }];
       if (type === 'voice') media_metadata.voice = recorded;
-      media_metadata.duration = recordedMedia.value.duration;
-      media_metadata.waveform = recordedMedia.value.waveform;
+      media_metadata.duration = recording.duration;
+      media_metadata.waveform = recording.waveform;
       media_metadata.transcription = { status:'pending',text:'' };
     } else if (type === 'video' || type === 'audio') {
       media_metadata.transcription = { status:'pending',text:'' };
     }
-    const payload = { content:messageInput.value.trim(),content_type:type,media_metadata,reply_to_uid:replyTo.value?.uid || null };
-    emit('send-message',payload);
-    messageInput.value = '';
-    selectedFiles.value = [];
-    clearRecording();
-    clearReply();
-  } catch { attachmentError.value = 'Не удалось подготовить файл к отправке. Повторите попытку.'; } finally { sending.value = false; }
+    if (!mounted || generation !== readDraftGeneration()) return;
+    const frontId = uuidv4();
+    const payload = {
+      frontId, content:snapshot.text.trim(),content_type:type,media_metadata,reply_to_uid:snapshot.reply?.uid || null,
+      attachmentFrontIds: Array.from({ length:Math.max(1, media_metadata.files.length) }, (_, index) => index ? uuidv4() : frontId),
+    };
+    const [, , surface, target] = JSON.parse(key || '[]');
+    const entry = { snapshot, revision, payload, scope:{ surface, target, senderUid:props.senderUid }, status:'sending' };
+    if (!startPendingSend(key, entry, generation)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
+    sending.value = false;
+    await submitPending(entry);
+  } catch (_) {
+    sendError.value = 'Не удалось подготовить сообщение. Черновик сохранён.';
+  } finally { sending.value = false; }
 };
 
-onUnmounted(() => { disposed = true; if (isRecording.value) cancelRecording(); else teardownCapture(); clearRecording(); });
+onUnmounted(() => { mounted = false; unsubscribePending(); if (isRecording.value) cancelRecording(); else teardownCapture(); clearRecording(); });
 </script>
 
 <style scoped>
 .composer { position:relative; display:grid; gap:.35rem; width:100%; padding:.45rem .65rem; border-top:1px solid var(--ui-border); background:var(--ui-surface); }
-.composer__bar { display:grid; grid-template-columns:36px minmax(0,1fr) 36px auto; align-items:center; gap:.25rem; min-height:44px; }
-.composer__bar input { width:100%; min-width:0; height:40px; padding:0 .8rem; border:1px solid var(--ui-border-strong); border-radius:999px; background:var(--ui-surface-soft); color:var(--ui-text); }
-.icon-btn { width:36px; height:36px; display:grid; place-items:center; flex:0 0 36px; border:0; border-radius:50%; background:transparent; color:var(--ui-text-muted); cursor:pointer; }
+.composer__bar { display:flex; flex-flow:row nowrap; align-items:center; gap:.25rem; min-height:44px; }
+.composer__bar input { flex:1 1 0; width:0; min-width:0; height:44px; padding:0 .8rem; border:1px solid var(--ui-border-strong); border-radius:999px; background:var(--ui-surface-soft); color:var(--ui-text); }
+.icon-btn { width:44px; min-width:44px; height:44px; display:grid; place-items:center; flex:0 0 44px; border:0; border-radius:50%; background:transparent; color:var(--ui-text-muted); cursor:pointer; }
 .icon-btn:hover,.icon-btn.active { background:var(--ui-surface-muted); color:var(--ui-primary); }.icon-btn.primary{background:var(--ui-primary);color:var(--ui-primary-contrast)}.icon-btn.danger{color:var(--ui-danger)}.icon-btn:disabled{opacity:.45;cursor:not-allowed}
-.composer__reply { display:flex; align-items:center; gap:.5rem; padding:.35rem .55rem; border-left:3px solid var(--ui-primary); border-radius:0 8px 8px 0; background:var(--ui-surface-muted); }.composer__reply>div{display:grid;min-width:0;flex:1}.composer__reply strong{font-size:.7rem;color:var(--ui-primary)}.composer__reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.76rem;color:var(--ui-text-muted)}.composer__reply button{border:0;background:transparent;color:var(--ui-text-muted);cursor:pointer}
-.composer__files{display:flex;gap:.35rem;overflow-x:auto;padding-bottom:.1rem}.composer-file{display:flex;align-items:center;gap:.35rem;min-width:130px;max-width:210px;padding:.3rem .4rem;border:1px solid var(--ui-border);border-radius:10px;background:var(--ui-surface-soft);font-size:.72rem}.composer-file img{width:28px;height:28px;border-radius:6px;object-fit:cover}.composer-file span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.composer-file button{border:0;background:transparent;color:var(--ui-text-muted);cursor:pointer}
+.composer__reply { display:flex; align-items:center; gap:.5rem; padding:.35rem .55rem; border-left:3px solid var(--ui-primary); border-radius:0 8px 8px 0; background:var(--ui-surface-muted); }.composer__reply>div{display:grid;min-width:0;flex:1}.composer__reply strong{font-size:.7rem;color:var(--ui-primary)}.composer__reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.76rem;color:var(--ui-text-muted)}.composer__reply button{min-width:44px;min-height:44px;border:0;background:transparent;color:var(--ui-text-muted);cursor:pointer}
+.composer__files{display:flex;gap:.35rem;overflow-x:auto;padding-bottom:.1rem}.composer-file{display:flex;align-items:center;gap:.35rem;min-width:130px;max-width:210px;padding:.3rem .4rem;border:1px solid var(--ui-border);border-radius:10px;background:var(--ui-surface-soft);font-size:.72rem}.composer-file img{width:28px;height:28px;border-radius:6px;object-fit:cover}.composer-file span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.composer-file button{min-width:44px;min-height:44px;border:0;background:transparent;color:var(--ui-text-muted);cursor:pointer}
 .recorder{display:flex;align-items:center;gap:.5rem;min-height:44px;padding:0 .25rem}.recorder__dot{width:9px;height:9px;border-radius:50%;background:var(--ui-danger);animation:pulse 1s infinite}.recorder strong{font-size:.8rem}.recorder__time{font-size:.75rem;font-variant-numeric:tabular-nums;color:var(--ui-text-muted)}.recorder__level{height:5px;flex:1;overflow:hidden;border-radius:999px;background:var(--ui-surface-muted)}.recorder__level span{display:block;height:100%;background:var(--ui-primary);transition:width 100ms linear}
 .recorded-preview{display:flex;align-items:center;gap:.5rem;min-width:0}.recorded-preview>:first-child{flex:1;min-width:0}.recorded-preview__actions{display:flex;gap:.2rem}.composer__disabled{margin:0;color:var(--ui-danger);font-size:.7rem}.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.disabled{opacity:.78}
+.composer__delivery{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;font-size:.78rem;color:var(--ui-text-muted)}.composer__delivery>span{flex:1;min-width:0}.composer__delivery button{min-height:44px;border:1px solid var(--ui-border-strong);border-radius:10px;background:var(--ui-surface);color:var(--ui-primary);padding:.15rem .5rem;font:inherit;cursor:pointer}.composer__error{margin:0;color:var(--ui-danger);font-size:.78rem}
 @keyframes pulse{50%{opacity:.35;transform:scale(.82)}}
-@media(max-width:680px){.composer{padding:.32rem .45rem;gap:.25rem}.composer__bar{grid-template-columns:34px minmax(0,1fr) 34px auto;min-height:42px;gap:.15rem}.composer__bar input{height:38px;font-size:16px;padding:0 .7rem}.icon-btn{width:34px;height:34px;flex-basis:34px}.recorded-preview{gap:.3rem}.composer__files{margin-inline:-.1rem}}
+@media(max-width:680px){.composer{padding:.32rem .45rem;gap:.25rem}.composer__bar{min-height:44px;gap:.15rem}.composer__bar input{height:44px;font-size:16px;padding:0 .7rem}.recorded-preview{gap:.3rem}.composer__files{margin-inline:-.1rem}}
 </style>

@@ -445,7 +445,7 @@ export default {
         },
         retryMessage({ state, commit }, frontId) {
             const pending = state.messages.find((m) => m.frontId === frontId && !m.uid);
-            if (!pending?.outgoing) return;
+            if (!pending?.outgoing || !['error','uncertain'].includes(pending.status)) return;
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Соединение ещё не восстановлено');
             }
