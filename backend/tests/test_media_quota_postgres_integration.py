@@ -1,13 +1,13 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 import os
 import unittest
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 
-from components.identity.model import Account, Persona
-from components.media.quota_model import MediaQuotaPolicy, MediaUploadReservation
+from components.identity.model import Account, IdentitySession, Persona
+from components.media.quota_model import AccountMediaQuota, MediaQuotaPolicy, MediaUploadReservation
 from components.media.quota_service import (
     QuotaExceeded, QuotaNotConfigured, ReservationConflict,
     commit_media_bytes, expire_media_reservations, get_quota_status,
@@ -205,5 +205,163 @@ class MediaQuotaPostgresIntegrationTests(unittest.TestCase):
                     async with db.begin():
                         await set_default_quota(db, original)
                         await db.execute(delete(Account).where(Account.uid.in_([a, b])))
+                await Database.dispose()
+
+        asyncio.run(run())
+
+    def test_own_http_status_is_read_only_scoped_and_current_session(self):
+        import httpx
+
+        from app import create_app
+        from utils.jwt import create_access_token
+
+        self.assertIn(config.DB_NAME, {"chat_ci", "pubchat_media_quota_test"})
+
+        async def run():
+            ensure_models_registered()
+            a, b, p1, p2, p3 = (uuid4() for _ in range(5))
+            sid_a, sid_a2, sid_b, expired_sid = (uuid4() for _ in range(4))
+            sessions = Database.sessionmaker()
+            now = datetime.utcnow()
+            huge = 2**63 - 1
+            accounts = [a, b]
+
+            async def txn(fn, *args, **kwargs):
+                async with sessions() as db:
+                    async with db.begin():
+                        return await fn(db, *args, **kwargs)
+
+            def auth(account, sid=None):
+                payload = {"user_uid": str(account)}
+                if sid is not None:
+                    payload["session_uid"] = str(sid)
+                return {"Authorization": "Bearer " + create_access_token(payload)}
+
+            async with sessions() as db:
+                original = (await db.get(MediaQuotaPolicy, 1)).default_limit_bytes
+                db.add_all([Account(uid=i) for i in accounts])
+                await db.flush()
+                db.add_all([
+                    Persona(uid=p1, account_uid=a, handle="quota-" + p1.hex[:12], display_name="Quota One"),
+                    Persona(uid=p2, account_uid=a, handle="quota-" + p2.hex[:12], display_name="Quota Two", is_primary=False),
+                    Persona(uid=p3, account_uid=b, handle="quota-" + p3.hex[:12], display_name="Quota Other"),
+                ])
+                await db.flush()
+                for sid, owner, persona, expiration in [
+                    (sid_a, a, p1, now + timedelta(hours=1)), (sid_a2, a, p2, now + timedelta(hours=1)),
+                    (sid_b, b, p3, now + timedelta(hours=1)), (expired_sid, a, p1, now - timedelta(seconds=1)),
+                ]:
+                    db.add(IdentitySession(uid=sid, account_uid=owner, active_persona_uid=persona,
+                                           refresh_token_hash=uuid4().hex + uuid4().hex, expires_at=expiration))
+                await db.commit()
+
+            async def wait_on_db_lock():
+                for _ in range(100):
+                    async with sessions() as observer:
+                        blocked = (await observer.execute(text(
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'"
+                        ))).scalar_one()
+                    if blocked:
+                        return
+                    await asyncio.sleep(.02)
+                self.fail("HTTP quota request did not reach actual database lock")
+
+            try:
+                await txn(set_default_quota, None)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+                    path = "/media/v1/quota"
+                    async def read(header, expected=200, url=path):
+                        response = await client.get(url, headers=header)
+                        self.assertEqual(response.status_code, expected, response.text)
+                        if expected == 200:
+                            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+                            self.assertEqual(set(response.json()), {"status", "quota"})
+                            self.assertEqual(response.json()["status"], "ok")
+                            q = response.json()["quota"]
+                            self.assertEqual(set(q), {"limit_bytes", "used_bytes", "reserved_bytes", "remaining_bytes"})
+                            return q
+
+                    await read({}, 401)
+                    await read(auth(a), 401)
+                    await read(auth(a, sid_b), 401)
+                    await read(auth(a, expired_sid), 401)
+                    self.assertEqual(await read(auth(a, sid_a)), {
+                        "limit_bytes": None, "used_bytes": "0", "reserved_bytes": "0", "remaining_bytes": "0",
+                    })
+                    async with sessions() as db:
+                        self.assertIsNone(await db.get(AccountMediaQuota, a))
+                    await txn(set_account_quota_override, a, huge)
+                    await txn(set_account_quota_override, b, 0)
+                    committed, pending = uuid4(), uuid4()
+                    await txn(reserve_media_bytes, a, committed, 9007199254740993, ttl_seconds=300)
+                    await txn(commit_media_bytes, a, committed, verified_size_bytes=9007199254740993)
+                    await txn(reserve_media_bytes, a, pending, 17, ttl_seconds=300)
+                    expected = {
+                        "limit_bytes": str(huge), "used_bytes": "9007199254740993",
+                        "reserved_bytes": "17", "remaining_bytes": str(huge - 9007199254740993 - 17),
+                    }
+                    self.assertEqual(await read(auth(a, sid_a)), expected)
+                    self.assertEqual(await read(auth(a, sid_a2)), expected)  # same owner, different Persona
+                    self.assertEqual(await read(auth(a, sid_a), url=path+f"?account_uid={b}&persona_uid={p3}"), expected)
+                    self.assertEqual(await read(auth(b, sid_b)), {
+                        "limit_bytes": "0", "used_bytes": "0", "reserved_bytes": "0", "remaining_bytes": "0",
+                    })
+                    # Downward override preserves counted bytes, remaining clamps to 0.
+                    await txn(set_account_quota_override, a, 1)
+                    self.assertEqual(await read(auth(a, sid_a)), {**expected, "limit_bytes": "1", "remaining_bytes": "0"})
+
+                    # No reconciliation or expiration writes are performed by GET.
+                    async with sessions() as db:
+                        async with db.begin():
+                            row = await db.get(MediaUploadReservation, (a, pending))
+                            clock = (await db.execute(select(func.clock_timestamp()))).scalar_one()
+                            row.created_at = clock - timedelta(seconds=2)
+                            row.expires_at = clock - timedelta(seconds=1)
+                    self.assertEqual((await read(auth(a, sid_a)))["reserved_bytes"], "17")
+                    async with sessions() as db:
+                        self.assertEqual((await db.get(MediaUploadReservation, (a, pending))).status, "pending")
+
+                    # Snapshot waits for ledger commit, rather than mixing old
+                    # reserved with new used bytes in an HTTP response.
+                    await txn(set_account_quota_override, a, huge)
+                    await txn(release_media_reservation, a, pending)
+                    fresh = uuid4()
+                    await txn(reserve_media_bytes, a, fresh, 5, ttl_seconds=300)
+                    async with sessions() as writer:
+                        await commit_media_bytes(writer, a, fresh, verified_size_bytes=5)
+                        waiting = asyncio.create_task(read(auth(a, sid_a)))
+                        await wait_on_db_lock()
+                        self.assertFalse(waiting.done())
+                        await writer.commit()
+                        result = await asyncio.wait_for(waiting, 5)
+                        self.assertEqual((result["used_bytes"], result["reserved_bytes"]), ("9007199254740998", "0"))
+                        self.assertEqual(result["remaining_bytes"], str(huge - 9007199254740998))
+
+                    # Revoke while an authenticated quota GET is blocked by
+                    # the policy writer. The post-lock session check must deny.
+                    async with sessions() as writer:
+                        await writer.execute(select(MediaQuotaPolicy).where(MediaQuotaPolicy.id==1).with_for_update())
+                        waiting = asyncio.create_task(read(auth(a, sid_a), expected=401))
+                        await wait_on_db_lock()
+                        self.assertFalse(waiting.done())
+                        async with sessions() as revoker:
+                            row = await revoker.get(IdentitySession, sid_a)
+                            row.revoked_at = datetime.utcnow()
+                            await revoker.commit()
+                        await writer.commit()
+                        await asyncio.wait_for(waiting, 5)
+                    await read(auth(a, sid_a), 401)
+                    self.assertEqual((await read(auth(a, sid_a2)))["used_bytes"], "9007199254740998")
+                    async with sessions() as db:
+                        row = await db.get(Account, b)
+                        row.status = "disabled"
+                        await db.commit()
+                    await read(auth(b, sid_b), 403)
+            finally:
+                async with sessions() as db:
+                    async with db.begin():
+                        await set_default_quota(db, original)
+                        await db.execute(delete(Account).where(Account.uid.in_(accounts)))
+                await Database.dispose()
 
         asyncio.run(run())

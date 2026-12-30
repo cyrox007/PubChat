@@ -109,9 +109,12 @@ def _status(policy: MediaQuotaPolicy, quota: AccountMediaQuota | None) -> QuotaS
     return QuotaStatus(limit, quota.used_bytes, quota.reserved_bytes)
 
 
-async def get_quota_status(db: AsyncSession, account_uid: UUID) -> QuotaStatus:
+async def get_quota_status(
+    db: AsyncSession, account_uid: UUID, *, active_only: bool = False,
+) -> QuotaStatus:
+    """Consistent read, never creates a ledger row or expires reservations."""
     policy = await _policy(db)
-    return _status(policy, await _account_quota(db, account_uid, create=False))
+    return _status(policy, await _account_quota(db, account_uid, create=False, active_only=active_only))
 
 
 async def set_default_quota(db: AsyncSession, limit_bytes: int | None) -> None:
