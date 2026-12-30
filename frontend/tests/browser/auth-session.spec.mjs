@@ -119,6 +119,13 @@ test('registration, refresh rotation, logout and login survive real browser cook
   await expect(page.locator('main')).toHaveCount(1);
 
   if (['mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name)) {
+    // The title can render while MainView still opens the realtime session
+    // and loads the member-space list. Check the actual conversation surfaces,
+    // not the intermediate loading skeleton (which deliberately has no composer).
+    await expect(page.locator('.space-loading')).toHaveCount(0);
+    await expect(page.locator('.conversation-area > .composer')).toBeVisible();
+    await expect(page.locator('.app-shell')).toHaveCount(1);
+    await expect(page.locator('.mobile-nav')).toHaveCount(1);
     const viewport = await page.evaluate(() => {
       const root = document.documentElement;
       const room = document.querySelector('.space-shell')?.getBoundingClientRect();
