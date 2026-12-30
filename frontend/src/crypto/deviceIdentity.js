@@ -51,12 +51,21 @@ const putRecords = async (entries) => {
 	try {
 		const stores = [...new Set(entries.map((entry) => entry.store))];
 		const tx = db.transaction(stores, 'readwrite');
-		for (const entry of entries) {
-			const store = tx.objectStore(entry.store);
-			if (entry.key === undefined) store.put(entry.value);
-			else store.put(entry.value, entry.key);
+		const done = transactionDone(tx);
+		try {
+			for (const entry of entries) {
+				const store = tx.objectStore(entry.store);
+				if (entry.key === undefined) store.put(entry.value);
+				else store.put(entry.value, entry.key);
+			}
+			await done;
+		} catch (error) {
+			// A synchronous DataError (e.g. unsupported CryptoKey cloning)
+			// must never commit a partial device identity or prekey batch.
+			try { tx.abort(); } catch {}
+			await done.catch(() => {});
+			throw error;
 		}
-		await transactionDone(tx);
 	} finally {
 		db.close();
 	}
@@ -163,21 +172,38 @@ const createOneTimePrekeys = async (count, usedIds = new Set()) => {
 	return result;
 };
 
-const registrationPayload = async () => {
+const registrationPayload = async ({ verifyPrivateKeys = false } = {}) => {
 	const meta = await getRecord(META_STORE, DEVICE_META_KEY);
 	const signingPublic = await getRecord(KEY_STORE, 'identity-signing-public');
 	const dhPublic = await getRecord(KEY_STORE, 'identity-dh-public');
 	const signedPrekey = await getRecord(KEY_STORE, 'signed-prekey-public');
 	if (!meta || !signingPublic || !dhPublic || !signedPrekey) throw new Error('device_identity_missing');
 
+	// A successful IndexedDB put is not proof that an engine can actually read
+	// a nonexportable CryptoKey back. Never advertise unusable private keys.
+	const isStoredPrivate = (key, algorithm) =>
+		key?.type === 'private' && key.extractable === false && key.algorithm?.name === algorithm;
+	if (verifyPrivateKeys) {
+		const privateKeys = await Promise.all([
+			getRecord(KEY_STORE, 'identity-signing-private'),
+			getRecord(KEY_STORE, 'identity-dh-private'),
+			getRecord(KEY_STORE, 'signed-prekey-private'),
+		]);
+		if (!isStoredPrivate(privateKeys[0], 'Ed25519')
+			|| !isStoredPrivate(privateKeys[1], 'X25519')
+			|| !isStoredPrivate(privateKeys[2], 'X25519')) throw new Error('crypto_storage_unavailable');
+	}
+
 	const db = await openDb();
 	let oneTimePrekeys;
 	try {
 		const tx = db.transaction(PREKEY_STORE, 'readonly');
 		const records = await requestResult(tx.objectStore(PREKEY_STORE).getAll());
-		oneTimePrekeys = records
-			.filter((item) => item.uploaded !== true)
-			.map((item) => ({ id: item.id, public_key: item.public_key }));
+		const unpublished = records.filter((item) => item.uploaded !== true);
+		if (verifyPrivateKeys && unpublished.some((item) => !isStoredPrivate(item.privateKey, 'X25519'))) {
+			throw new Error('crypto_storage_unavailable');
+		}
+		oneTimePrekeys = unpublished.map((item) => ({ id: item.id, public_key: item.public_key }));
 	} finally {
 		db.close();
 	}
@@ -200,7 +226,7 @@ const registrationPayload = async () => {
 export const ensureDeviceIdentity = async ({ deviceLabel = null, oneTimePrekeyCount = 20 } = {}) => {
 	requireCrypto();
 	const existing = await getRecord(META_STORE, DEVICE_META_KEY);
-	if (existing) return registrationPayload();
+	if (existing) return registrationPayload({ verifyPrivateKeys: true });
 
 	const signing = await generateStoredKeyPair('Ed25519', ['sign'], ['verify']);
 	const dh = await generateStoredKeyPair('X25519', ['deriveBits'], []);
@@ -219,7 +245,7 @@ export const ensureDeviceIdentity = async ({ deviceLabel = null, oneTimePrekeyCo
 		...oneTime.map((item) => ({ store: PREKEY_STORE, value: { ...item, uploaded: false } })),
 	];
 	await putRecords(entries);
-	return registrationPayload();
+	return registrationPayload({ verifyPrivateKeys: true });
 };
 
 export const markRegistrationUploaded = async (uploadedIds = []) => {
@@ -251,6 +277,8 @@ export const generateOneTimePrekeys = async (count = 20) => {
 	}
 	const generated = await createOneTimePrekeys(count, new Set(existing.map(Number)));
 	await putRecords(generated.map((item) => ({ store: PREKEY_STORE, value: { ...item, uploaded: false } })));
+	// Ensure readback before publishing newly replenished keys to the server.
+	await registrationPayload({ verifyPrivateKeys: true });
 	return generated.map((item) => ({ id: item.id, public_key: item.public_key }));
 };
 
@@ -263,6 +291,7 @@ export const rotateLocalSignedPrekey = async () => {
 		{ store: KEY_STORE, key: 'signed-prekey-private', value: signedPrekey.privateKey },
 		{ store: KEY_STORE, key: 'signed-prekey-public', value: { id: signedPrekey.id, public_key: signedPrekey.publicKey, signature: signedPrekey.signature, createdAt: signedPrekey.createdAt } },
 	]);
+	await registrationPayload({ verifyPrivateKeys: true });
 	return { id: signedPrekey.id, public_key: signedPrekey.publicKey, signature: signedPrekey.signature };
 };
 

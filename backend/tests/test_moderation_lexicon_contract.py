@@ -30,6 +30,7 @@ class LexiconContractTests(unittest.TestCase):
             "/trust-safety/v1/lexicon/revisions/{revision}",
             "/trust-safety/v1/lexicon/activate",
             "/trust-safety/v1/lexicon/simulate",
+            "/trust-safety/v1/lexicon/compare-batch",
             "/trust-safety/v1/lexicon/audit",
         }
         routes = [route for route in app.routes if route.path in expected]

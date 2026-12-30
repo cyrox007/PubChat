@@ -91,6 +91,78 @@ class MessageFrontIdPostgresIntegrationTests(unittest.TestCase):
         asyncio.run(isolated_scenario())
 
 
+    def test_message_actions_use_public_uid_and_preserve_access(self):
+        """PrivateMessage's ORM primary key is integer, not its exposed UUID."""
+        async def scenario():
+            import httpx
+            from fastapi import HTTPException
+            from app import app
+            from components.identity.model import Account
+            from components.message.actions import load_message, toggle_reaction, edit_message
+            from components.message.reaction_model import MessageReaction
+            from utils.jwt import create_access_token
+
+            ensure_models_registered()
+            owner, peer, outsider, room_uid, dm_uid, room_message_uid = (uuid4() for _ in range(6))
+            users = [owner, peer, outsider]
+            async with Database.sessionmaker()() as db:
+                db.add_all([User(uid=uid, username=f"uid-{uid.hex[:18]}") for uid in users])
+                await db.flush()
+                db.add_all([Account(uid=uid, legacy_user_uid=uid, status="active", trust_level="new") for uid in users])
+                db.add(Room(uid=room_uid, name="Public UID fixture", owner_uid=owner, is_active=True))
+                await db.flush()
+                db.add_all([
+                    PrivateMessage(uid=dm_uid, sender_uid=owner, receiver_uid=peer, content_type="text", text="private fixture"),
+                    Message(uid=room_message_uid, author_uid=owner, room_uid=room_uid, content_type="text", text="room fixture"),
+                ])
+                await db.commit()
+            try:
+                async with Database.sessionmaker()() as db:
+                    message = await load_message(db, "messenger", dm_uid)
+                    self.assertIsInstance(message.id, int)
+                    self.assertEqual(message.uid, dm_uid)
+                    self.assertEqual((await load_message(db, "room", room_message_uid)).uid, room_message_uid)
+                    with self.assertRaises(HTTPException) as missing:
+                        await load_message(db, "messenger", uuid4())
+                    self.assertEqual(missing.exception.status_code, 404)
+                    with self.assertRaises(HTTPException) as forbidden:
+                        await toggle_reaction(db, "messenger", dm_uid, outsider, "👍")
+                    self.assertEqual(forbidden.exception.status_code, 403)
+                    result = await toggle_reaction(db, "messenger", dm_uid, peer, "👍")
+                    self.assertTrue(result["selected"])
+                    self.assertEqual(result["reactions"], [{"emoji":"👍", "count":1, "selected":True}])
+                    with self.assertRaises(HTTPException) as not_author:
+                        await edit_message(db, "messenger", dm_uid, peer, "not owner")
+                    self.assertEqual(not_author.exception.status_code, 403)
+                    changed = await edit_message(db, "messenger", dm_uid, owner, "edited fixture")
+                    self.assertEqual(changed["uid"], str(dm_uid))
+                # Actual HTTP read is the production endpoint that returned
+                # asyncpg.DataError/22000 on every DM message bubble.
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    def auth(uid):
+                        return {"Authorization": "Bearer " + create_access_token({"user_uid":str(uid)})}
+                    url = f"/messages/v2/messenger/{dm_uid}/reactions"
+                    response = await client.get(url, headers=auth(peer))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["reactions"], [{"emoji":"👍", "count":1, "selected":True}])
+                    self.assertEqual((await client.get(url, headers=auth(outsider))).status_code, 403)
+                    self.assertEqual((await client.get(f"/messages/v2/messenger/{uuid4()}/reactions", headers=auth(owner))).status_code, 404)
+            finally:
+                async with Database.sessionmaker()() as db:
+                    await db.execute(delete(MessageReaction).where(MessageReaction.message_uid.in_([dm_uid, room_message_uid])))
+                    await db.execute(delete(PrivateMessage).where(PrivateMessage.uid == dm_uid))
+                    await db.execute(delete(Message).where(Message.uid == room_message_uid))
+                    await db.execute(delete(Room).where(Room.uid == room_uid))
+                    await db.execute(delete(Account).where(Account.uid.in_(users)))
+                    await db.execute(delete(User).where(User.uid.in_(users)))
+                    await db.commit()
+        async def isolated():
+            try:
+                await scenario()
+            finally:
+                await Database.dispose()
+        asyncio.run(isolated())
+
     def test_dialog_snapshot_reads_latest_and_unread_in_one_postgres_statement(self):
         async def scenario():
             ensure_models_registered()

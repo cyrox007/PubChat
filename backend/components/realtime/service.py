@@ -13,6 +13,7 @@ from redis.asyncio import Redis
 from components.realtime.redis_client import RedisClientHandle, create_redis_client
 from settings import config
 from utils.logger import setup_logger, safe_exception
+from utils.realtime_trace import ticket_trace_id, link_ticket
 
 logger = setup_logger(__name__)
 
@@ -370,6 +371,8 @@ class RealtimeService:
             "device_uid": str(device_uid) if device_uid else None,
             "expires_at": time.time() + ttl,
         }
+        if attempt_id := ticket_trace_id():
+            payload["_incident_trace"] = attempt_id
         key = self._ticket_key(raw_ticket)
 
         if self._redis:
@@ -409,6 +412,7 @@ class RealtimeService:
         expected_resource = str(resource_uid) if resource_uid else None
         if payload.get("resource_uid") != expected_resource:
             return None
+        link_ticket(payload.pop("_incident_trace", None))
         return payload
 
     def _purge_fallback_tickets(self) -> None:

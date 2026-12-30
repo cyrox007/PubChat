@@ -9,13 +9,15 @@ from components.realtime import realtime_service
 from middlewares import csrf_middleware, error_handling_middleware, http_observability_middleware, security_headers_middleware
 from settings import config
 from utils.version import PROJECT_VERSION
+from utils.realtime_trace import RealtimeTrace, incident_recorder
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await realtime_service.start()
     try:
-        yield
+        async with incident_recorder():
+            yield
     finally:
         await realtime_service.stop()
 
@@ -77,6 +79,7 @@ def create_app() -> FastAPI:
     # Register last so the observability wrapper sees final HTTP status codes
     # while retaining no request metadata.
     http_observability_middleware(app)
+    app.add_middleware(RealtimeTrace)
 
     csrf_routes.install(app)
     service_routes.install(app)

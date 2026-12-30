@@ -315,7 +315,6 @@ watch(() => store.getters.isAuth, (isAuthenticated, wasAuthenticated) => {
 		<MessageNotifications />
 		<CallOverlay />
 		<HeaderComponent />
-		<PwaInstallPrompt :allow-prompt="!conversationMode" />
 		<PwaUpdateNotice />
 
 		<Transition name="route-progress">
@@ -349,6 +348,7 @@ watch(() => store.getters.isAuth, (isAuthenticated, wasAuthenticated) => {
 				</Transition>
 			</RouterView>
 		</div>
+		<PwaInstallPrompt :allow-prompt="!conversationMode" />
 	</div>
 </template>
 

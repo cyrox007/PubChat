@@ -118,7 +118,14 @@ test('registration, refresh rotation, logout and login survive real browser cook
   await expect(page.locator('.route-view-frame')).toHaveCount(1);
   await expect(page.locator('main')).toHaveCount(1);
 
-  if (testInfo.project.name === 'mobile-chromium') {
+  if (['mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name)) {
+    // The title can render while MainView still opens the realtime session
+    // and loads the member-space list. Check the actual conversation surfaces,
+    // not the intermediate loading skeleton (which deliberately has no composer).
+    await expect(page.locator('.space-loading')).toHaveCount(0);
+    await expect(page.locator('.conversation-area > .composer')).toBeVisible();
+    await expect(page.locator('.app-shell')).toHaveCount(1);
+    await expect(page.locator('.mobile-nav')).toHaveCount(1);
     const viewport = await page.evaluate(() => {
       const root = document.documentElement;
       const room = document.querySelector('.space-shell')?.getBoundingClientRect();
@@ -204,7 +211,7 @@ test('registration, refresh rotation, logout and login survive real browser cook
 
   // Test actual SPA route navigation without tearing down the document:
   // a route switch must preserve auth, realtime lifecycle and the shell.
-  if (testInfo.project.name === 'mobile-chromium') {
+  if (['mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name)) {
     await page.getByRole('button', { name: 'Назад к пространствам' }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
@@ -237,6 +244,29 @@ test('registration, refresh rotation, logout and login survive real browser cook
   );
   expect(permissionRequests).toBe(0);
 
+  if (testInfo.project.name === 'iphone-webkit') {
+    // The promotion used to intercept the actual privacy save in a narrow
+    // profile form. Keep it visible and use the real control/backend.
+    await page.locator('.mobile-nav').getByRole('link', {name:'Профиль'}).tap();
+    await page.getByRole('button', {name:'Настроить образ'}).tap();
+    const prompt = page.getByRole('region', {name:'PubChat можно установить'});
+    await expect(prompt).toBeVisible();
+    await page.getByLabel('Кто может начинать личный диалог').selectOption('everyone');
+    const saveButton = page.getByRole('button', {name:'Сохранить изменения'});
+    const layout = await page.evaluate(() => ({
+      saveBottom: [...document.querySelectorAll('button')].find(el=>el.textContent.trim()==='Сохранить изменения').getBoundingClientRect().bottom,
+      promptTop: document.querySelector('.install-prompt').getBoundingClientRect().top,
+    }));
+    expect(layout.promptTop).toBeGreaterThanOrEqual(layout.saveBottom - 1);
+    const [saved] = await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith('/identity/v2/privacy')&&r.request().method()==='PATCH',{timeout:10000}),
+      saveButton.tap({timeout:5000}),
+    ]);
+    expect(saved.ok()).toBe(true);
+    await expect(page.getByText('Изменения сохранены.',{exact:true})).toBeVisible();
+    await expect(prompt).toBeVisible();
+  }
+
   await logout(page);
   expect((await context.cookies()).some((item) => item.name === 'refresh_token')).toBe(false);
   await assertNoPersistedBearer(page);
@@ -252,4 +282,38 @@ test('registration, refresh rotation, logout and login survive real browser cook
   await assertNoPersistedBearer(page);
 
   expect(pageErrors).toEqual([]);
+});
+
+// Layout-only regression. The full journey above still authenticates against
+// PostgreSQL; here a controlled failing login proves a real tap reached its
+// submit handler without dismissing or bypassing the installation promotion.
+test('iPhone installation guidance never covers guest form controls', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'iphone-webkit', 'iPhone install guidance regression');
+  const prompt = page.getByRole('region', { name: 'PubChat можно установить' });
+  await page.route('**/api/csrf/get', route => route.fulfill({ json: { csrf_token: 'layout-test-proof' } }));
+  await page.route('**/api/identity/v2/login', route => route.fulfill({
+    status: 401, json: { detail: 'Synthetic layout test login rejected' },
+  }));
+  for (const [width, height] of [[320, 568], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/login');
+    await expect(prompt).toBeVisible();
+    await prompt.getByRole('button', { name: 'Как установить' }).tap();
+    await expect(prompt.getByRole('status')).toBeVisible();
+    const card = page.locator('.auth-card');
+    const layout = await page.evaluate(() => {
+      const form = document.querySelector('.auth-card').getBoundingClientRect();
+      const offer = document.querySelector('.install-prompt').getBoundingClientRect();
+      return { formBottom: form.bottom, promptTop: offer.top };
+    });
+    expect(layout.promptTop).toBeGreaterThanOrEqual(layout.formBottom - 1);
+    await card.getByLabel('Логин или email').fill('pwsynthetic');
+    await card.getByLabel('Пароль').fill(PASSWORD);
+    const submission = page.waitForRequest(request =>
+      request.url().endsWith('/api/identity/v2/login') && request.method() === 'POST');
+    await card.getByRole('button', { name: 'Войти', exact: true }).tap({ timeout: 5000 });
+    await submission;
+    await expect(prompt).toBeVisible();
+    await expect(card.getByRole('alert')).toBeVisible();
+  }
 });

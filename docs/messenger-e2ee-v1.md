@@ -2,7 +2,7 @@
 
 PubChat Messenger E2EE v1 encrypts direct-message payloads end-to-end between registered cryptographic devices. Text uses the per-device message envelopes directly; images, video, audio, voice messages and files additionally use the opaque encrypted-attachment transport documented in `messenger-e2ee-attachments-v1.md`.
 
-This protocol builds on `device-cryptographic-identity-v1.md`. Existing historical plaintext messages remain plaintext. When both participants are crypto-capable, new supported Messenger content is not silently downgraded to plaintext after a cryptographic failure.
+This protocol builds on `device-cryptographic-identity-v1.md`. Existing historical plaintext messages remain plaintext. When the current conversation policy selects E2EE, new supported Messenger content is never downgraded to plaintext after a cryptographic failure.
 
 ## Threat boundary
 
@@ -64,13 +64,19 @@ For attachment messages, a separate `encrypted_private_attachments` row points a
 
 Database uniqueness enforces one envelope per `(message, recipient_device)` and one persisted message per `(recipient_device, session_id, counter)`. The second constraint prevents a client from persisting the same ratchet counter as two distinct messages even if it changes its request id.
 
-## Transport and fallback
+## Transport selection and fail-closed behavior
 
 Encrypted messages are sent through authenticated `POST /crypto/v1/messages`. Realtime delivery still uses the existing Messenger user channel, but only the ciphertext envelopes for the receiving Account are included.
 
 Conversation history is loaded through the existing Messenger conversation contract. For rows with `content_type = "e2ee"`, the client then requests only the envelope rows that belong to its authenticated Account and decrypts the envelope addressed to the current device.
 
-Text and supported attachments fall back to the legacy transport **only when the peer has no registered cryptographic devices**. If encryption is expected and cryptographic setup/encryption/upload fails, the client blocks the send rather than silently downgrading it.
+The authenticated conversation-policy API is checked immediately before a send or plaintext retry. The ordinary WebSocket transport is selected only when the server explicitly confirms `effective_mode=plaintext` and that mode is consistent with the system policy. An ordinary conversation does not initialize cryptographic devices just to send text or media. In E2EE mode, missing devices or cryptographic setup/encryption/upload failures block sending; they never select the ordinary transport. Missing, inconsistent or unavailable policy also blocks sending. Already attempted plaintext messages are not replayed after the mode changes to E2EE. Server enforcement remains authoritative, including a policy change between the client's HTTP check and WebSocket submission.
+
+### WebKit IndexedDB limitation
+
+On Linux Playwright WebKit 26.0 a generated nonextractable X25519 private key could not safely round-trip through IndexedDB: storing an object with inline keyPath and a private key failed with DataError, while storing the private key directly under an explicit key appeared to succeed but returned null. Ed25519 direct storage worked in the same experiment. This is not a claim about all native Safari versions or physical iPhones. A failed initialization must not commit a partial key batch, and initial registration, prekey replenishment and signed-prekey rotation check nonextractable private key readback before publishing public data.
+
+No alternate storage of extractable private key material, disabled encryption, or plaintext downgrade is introduced. Full E2EE on an affected browser remains unavailable until a compatible nonextractable key-storage method is independently verified. An existing E2EE conversation can be used from another verified, crypto-capable device; this does not change the conversation's security mode.
 
 ## Notifications
 

@@ -429,10 +429,30 @@ async def _subscription_targets(db: AsyncSession, account_uid: UUID) -> list[Pus
     ]
 
 
-async def _remove_terminal_subscription(session_factory: async_sessionmaker[AsyncSession], uid: UUID) -> None:
+def _target_identity(account_uid: UUID, target: PushSubscriptionTarget):
+    return (
+        WebPushSubscription.uid == target.uid,
+        WebPushSubscription.account_uid == account_uid,
+        WebPushSubscription.endpoint == target.endpoint,
+        WebPushSubscription.p256dh == target.p256dh,
+        WebPushSubscription.auth == target.auth,
+    )
+
+
+async def _target_is_current(db: AsyncSession, account_uid: UUID, target: PushSubscriptionTarget) -> bool:
+    result = await db.execute(select(WebPushSubscription.uid).where(*_target_identity(account_uid, target)))
+    return result.scalar_one_or_none() is not None
+
+
+async def _remove_terminal_subscription(
+    session_factory: async_sessionmaker[AsyncSession], account_uid: UUID, target: PushSubscriptionTarget,
+) -> bool:
     async with session_factory() as db:
-        await db.execute(delete(WebPushSubscription).where(WebPushSubscription.uid == uid))
+        result = await db.execute(delete(WebPushSubscription)
+            .where(*_target_identity(account_uid, target)).returning(WebPushSubscription.uid))
+        removed = result.scalar_one_or_none() is not None
         await db.commit()
+        return removed
 
 
 async def run_web_push_delivery_worker(
@@ -464,10 +484,12 @@ async def run_web_push_delivery_worker(
             break
         stats.claimed += 1
 
+        delivered = 0
+        reply_cancelled = False
+        is_reply = claim.aggregate_key.startswith("space-reply:")
         try:
             # A backgrounded tab retains its websocket connection; online
             # presence is NOT evidence that the user is viewing PubChat.
-            is_reply = claim.aggregate_key.startswith("space-reply:")
             async with session_factory() as db:
                 preference = await db.get(MessageNotificationPreference, claim.account_uid)
                 permitted = preference and (
@@ -491,30 +513,54 @@ async def run_web_push_delivery_worker(
                 stats.suppressed += 1
                 continue
 
-            delivered = 0
             retryable_failure = False
             last_failure = "push_delivery_failed"
             for target in targets:
+                async with session_factory() as db:
+                    if is_reply:
+                        preference = await db.get(MessageNotificationPreference, claim.account_uid)
+                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                        reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
+                    if not reply_cancelled and not await _target_is_current(db, claim.account_uid, target):
+                        continue
+                if reply_cancelled:
+                    break
+                # The current subscription check finishes before provider I/O.
                 try:
                     await provider.send(target, payload_for_claim)
                     delivered += 1
                 except WebPushProviderError as exc:
                     last_failure = exc.failure_class
                     if exc.terminal_subscription:
-                        await _remove_terminal_subscription(session_factory, target.uid)
-                        stats.terminal_subscriptions_removed += 1
+                        removed = await _remove_terminal_subscription(session_factory, claim.account_uid, target)
+                        stats.terminal_subscriptions_removed += int(removed)
                     elif exc.retryable:
                         retryable_failure = True
 
             if delivered:
                 async with session_factory() as db:
-                    await _finish_claim(db, claim, status="delivered", now=current)
+                    await _finish_claim(db, claim, status="delivered", now=current,
+                                        failure="space_reply_no_longer_eligible" if reply_cancelled else None)
                 stats.delivered += 1
+            elif reply_cancelled:
+                async with session_factory() as db:
+                    await _finish_claim(db, claim, status="suppressed", now=current, failure="space_reply_no_longer_eligible")
+                stats.suppressed += 1
             elif retryable_failure:
                 async with session_factory() as db:
-                    retrying = await _retry_claim(db, claim, now=current, failure=last_failure)
-                stats.retried += int(retrying)
-                stats.failed += int(not retrying)
+                    # The last provider call can invalidate an otherwise live
+                    # reply. Never reschedule it without a fresh eligibility check.
+                    if is_reply:
+                        preference = await db.get(MessageNotificationPreference, claim.account_uid)
+                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                        reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
+                    if reply_cancelled:
+                        await _finish_claim(db, claim, status="suppressed", now=current, failure="space_reply_no_longer_eligible")
+                        stats.suppressed += 1
+                    else:
+                        retrying = await _retry_claim(db, claim, now=current, failure=last_failure)
+                        stats.retried += int(retrying)
+                        stats.failed += int(not retrying)
             else:
                 async with session_factory() as db:
                     await _finish_claim(db, claim, status="suppressed", now=current, failure=last_failure)
@@ -522,8 +568,20 @@ async def run_web_push_delivery_worker(
         except Exception:
             logger.exception("Web Push delivery claim failed: delivery=%s", claim.uid)
             async with session_factory() as db:
-                retrying = await _retry_claim(db, claim, now=current, failure="push_worker_error")
-            stats.retried += int(retrying)
-            stats.failed += int(not retrying)
+                if is_reply:
+                    preference = await db.get(MessageNotificationPreference, claim.account_uid)
+                    payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                    reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
+                if delivered:
+                    await _finish_claim(db, claim, status="delivered", now=current,
+                                        failure="space_reply_no_longer_eligible" if reply_cancelled else None)
+                    stats.delivered += 1
+                elif is_reply and reply_cancelled:
+                    await _finish_claim(db, claim, status="suppressed", now=current, failure="space_reply_no_longer_eligible")
+                    stats.suppressed += 1
+                else:
+                    retrying = await _retry_claim(db, claim, now=current, failure="push_worker_error")
+                    stats.retried += int(retrying)
+                    stats.failed += int(not retrying)
 
     return stats

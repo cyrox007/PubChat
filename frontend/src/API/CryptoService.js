@@ -1,4 +1,5 @@
 import $api from '.';
+import { checkEncryptedRequest } from '@/utils/chatMessageBudget';
 import MessengerService from '@/API/MessengerService';
 import { assertDirectoryCheckpoint } from '@/crypto/directoryCheckpoint';
 
@@ -31,13 +32,17 @@ export default class CryptoService {
 		if (policy.effective_mode === 'plaintext') {
 			return { data: { status: 'ok', account_uid: accountUid, devices: [], encryption: policy, directory_checkpoint: null } };
 		}
-		if (policy.effective_mode === 'e2ee' && Number(policy.peer_crypto_devices || 0) < 1) {
+		// Only an explicit ordinary policy permits an empty device list.
+		// Unknown policy or a disappearing protected directory must not downgrade.
+		if (policy.effective_mode !== 'e2ee') throw new Error('e2ee_policy_unconfirmed');
+		if (!(Number(policy.peer_crypto_devices) >= 1)) {
 			const error = new Error('e2ee_devices_not_ready');
 			error.code = 'e2ee_devices_not_ready';
 			throw error;
 		}
 		const response = await $api.get(`/crypto/v1/accounts/${accountUid}/devices`);
-		const devices = response.data?.devices || [];
+		const devices = response.data?.devices;
+		if (!Array.isArray(devices) || !devices.length) throw new Error('e2ee_devices_not_ready');
 		await assertDirectoryCheckpoint({
 			accountUid,
 			checkpoint: response.data?.directory_checkpoint || null,
@@ -77,6 +82,7 @@ export default class CryptoService {
 	}
 
 	static sendEncryptedMessage(payload) {
+		checkEncryptedRequest(payload);
 		return $api.post('/crypto/v1/messages', payload);
 	}
 

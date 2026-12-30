@@ -97,6 +97,10 @@ class AuthLogRedactionTests(unittest.TestCase):
         self.assertIn("200",records[0].getMessage())
         with patch("run_server.config.DEBUG",True):
             options=build_server_options()
+        import inspect
+        import uvicorn
+        self.assertEqual(inspect.signature(uvicorn.Config).parameters['ws_max_size'].default,16*1024*1024)
+        self.assertEqual(options['ws_max_size'],16*1024*1024)
         self.assertIn("safe_transport",options["log_config"]["handlers"]["access"]["filters"])
         self.assertEqual(options["log_config"]["loggers"]["uvicorn.asgi"]["level"],"WARNING")
 

@@ -101,6 +101,11 @@ jobs:
           python -m unittest tests.test_postgres_integration
           python -m unittest tests.test_space_reply_postgres_integration
           python -m unittest tests.test_message_frontid_postgres_integration
+          python -m unittest tests.test_moderation_lexicon_postgres_integration
+      - name: Verify Account media quota and reservation ledger on PostgreSQL
+        env:
+          PUBCHAT_MEDIA_QUOTA_POSTGRES: "1"
+        run: python -m unittest tests.test_media_quota_postgres_integration -v
       - name: Verify real Uvicorn HTTP and WebSocket transport redaction (R23)
         env:
           PUBCHAT_R23_TRANSPORT_INTEGRATION: "1"
@@ -202,7 +207,10 @@ jobs:
       - name: Rehearse multi-process WebSocket rolling restart
         env:
           PUBCHAT_REALTIME_MULTIPROCESS_INTEGRATION: "1"
-        run: python -m unittest tests.test_realtime_multiprocess_integration
+          PUBCHAT_REALTIME_TRACE_INTEGRATION: "1"
+        run: |
+          python -m unittest tests.test_realtime_multiprocess_integration
+          python -m unittest tests.test_realtime_trace_multiprocess_integration
       - name: Rehearse production rolling reload without HTTP outage
         env:
           PUBCHAT_PRODUCTION_RELOAD_INTEGRATION: "1"
@@ -308,6 +316,8 @@ jobs:
           node scripts/check-conversation-drafts.mjs
       - name: Registration live validation regression guard
         run: npm run check:registration
+      - name: Attachment preparation and upload error regression
+        run: node scripts/check-chat-attachments.mjs
       - name: Build frontend
         run: npm run build
 
@@ -391,27 +401,7 @@ jobs:
         working-directory: frontend
         run: npm run build
       - name: Start same-origin browser stack
-        run: |
-          (
-            cd backend
-            nohup python -m uvicorn app:app --host 127.0.0.1 --port 9000 >/tmp/pubchat-browser-backend.log 2>&1 &
-            echo $! >/tmp/pubchat-browser-backend.pid
-          )
-          (
-            cd frontend
-            nohup npm run preview -- --host 127.0.0.1 --port 4173 >/tmp/pubchat-browser-frontend.log 2>&1 &
-            echo $! >/tmp/pubchat-browser-frontend.pid
-          )
-          for i in $(seq 1 60); do
-            if curl --fail --silent http://127.0.0.1:9000/health/ready >/dev/null               && curl --fail --silent http://127.0.0.1:4173/registration >/dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "Browser stack did not become ready"
-          cat /tmp/pubchat-browser-backend.log || true
-          cat /tmp/pubchat-browser-frontend.log || true
-          exit 1
+        run: bash frontend/scripts/start-browser-smoke-stack.sh
       - name: Run Chromium Firefox WebKit and mobile auth/session smoke
         working-directory: frontend
         run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.config.mjs

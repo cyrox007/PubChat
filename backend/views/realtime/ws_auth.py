@@ -13,8 +13,18 @@ from components.realtime.schemas import RealtimeAuthFrame
 from database import Database
 from settings import config
 from utils.logger import setup_logger, safe_exception
+from utils.realtime_trace import phase
 
 logger = setup_logger(__name__)
+
+
+# Application heartbeat acknowledgements are opt-in per frame. Only a small
+# integer is reflected; legacy heartbeats and arbitrary metadata get no reply.
+def heartbeat_ack_frame(data: dict) -> dict | None:
+    heartbeat_id = data.get("heartbeat_id")
+    if data.get("type") == "heartbeat" and type(heartbeat_id) is int and 1 <= heartbeat_id <= 2_147_483_647:
+        return {"type": "heartbeat_ack", "heartbeat_id": heartbeat_id}
+    return None
 
 
 async def authenticate_websocket(
@@ -39,6 +49,7 @@ async def authenticate_websocket(
             timeout=config.REALTIME_AUTH_TIMEOUT_SECONDS,
         )
         frame = RealtimeAuthFrame.model_validate(raw_frame)
+        phase("auth_frame")
     except asyncio.TimeoutError:
         await websocket.close(code=4401, reason="Realtime authentication timed out")
         return None
@@ -66,6 +77,7 @@ async def authenticate_websocket(
             await websocket.close(code=4401, reason="Invalid or expired realtime ticket")
             return None
 
+        phase("ticket_validated")
         session = await Database.get_session()
         try:
             restriction = await active_account_access_restriction(
@@ -126,6 +138,7 @@ async def authenticate_websocket(
     if not ticket_payload:
         return None
 
+    phase("identity_validated")
     user_data = {
         "user_uid": ticket_payload["account_uid"],
         "session_uid": ticket_payload.get("session_uid"),
@@ -160,6 +173,7 @@ async def send_realtime_ready(
                     "target": target,
                     "resource_uid": str(resource_uid) if resource_uid else None,
                     "heartbeat_seconds": config.REALTIME_HEARTBEAT_SECONDS,
+                    "heartbeat_ack": True,
                 }
             ),
             timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
@@ -180,4 +194,5 @@ async def send_realtime_ready(
     except Exception:
         safe_exception(logger, "Realtime ready frame failed: target=%s", target)
         return False
+    phase("ready")
     return True

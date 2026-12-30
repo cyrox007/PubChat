@@ -30,7 +30,8 @@ async def load_message(db: AsyncSession, surface: str, message_uid: UUID | str):
         uid = UUID(str(message_uid))
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=404, detail={"error_type": "message_not_found"}) from exc
-    message = await db.get(_model(surface), uid)
+    model = _model(surface)
+    message = (await db.execute(select(model).where(model.uid == uid))).scalar_one_or_none()
     if not message:
         raise HTTPException(status_code=404, detail={"error_type": "message_not_found"})
     return message
