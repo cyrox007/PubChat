@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as messageIdentity from '../src/utils/messageIdentity.js';
+import { checkedChatJson } from '../src/utils/chatMessageBudget.js';
+globalThis.__checkedChatJson = checkedChatJson;
 import { uploadErrorNotice } from '../src/utils/uploadErrorNotice.js';
 globalThis.__uploadErrorNotice = uploadErrorNotice;
 let resolveTicket;
@@ -13,6 +15,7 @@ globalThis.clearTimeout = key => timers.delete(key);
 globalThis.setInterval = () => ++id;
 globalThis.clearInterval = () => {};
 const source = readFileSync(new URL('../src/stores/chat.js', import.meta.url), 'utf8')
+ .replace(/import \{ checkedChatJson[^;]+;/, 'const checkedChatJson = globalThis.__checkedChatJson;')
  .replace(/import \{ uploadErrorNotice[^;]+;/, 'const uploadErrorNotice = globalThis.__uploadErrorNotice;')
  .replace(/import UsersService[^;]+;/, 'const UsersService = {};')
  .replace(/import RealtimeService[^;]+;/, 'const RealtimeService = globalThis.__roomApi;')

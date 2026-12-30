@@ -117,7 +117,7 @@
 				<SpaceLivePresence />
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
-					:send-message="handleSendMessage" :delivery-messages="messages" :sender-uid="currentUser.uid"
+					:send-message="handleSendMessage" :validate-message="validateOutgoingMessage" :delivery-messages="messages" :sender-uid="currentUser.uid"
 					:isDisabled="isComposerDisabled"
 				/>
 			</div>
@@ -153,6 +153,7 @@ import DOMPurify from 'dompurify';
 import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
+import { checkedChatJson, spaceWireMessage } from '@/utils/chatMessageBudget';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -351,6 +352,10 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
+const buildOutgoingMessage = (payload, scope) => spaceWireMessage({ ...payload, content:DOMPurify.sanitize(payload.content || '') }, {
+    uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar,
+});
+const validateOutgoingMessage = (payload, scope) => checkedChatJson(buildOutgoingMessage(payload,scope));
 const handleSendMessage = (messageData, retry, scope) => {
     const frontId = messageData.frontId;
     scrollToLatest();
@@ -358,15 +363,7 @@ const handleSendMessage = (messageData, retry, scope) => {
         if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
             return store.dispatch('chat/retryMessage', frontId);
         }
-        return store.dispatch('chat/sendMessage', {
-            frontId,
-            content: DOMPurify.sanitize(messageData.content || ''),
-            content_type: messageData.content_type,
-            media_metadata: messageData.media_metadata,
-            sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
-            reply_to_uid: messageData.reply_to_uid,
-            status: 'sending',
-        });
+        return store.dispatch('chat/sendMessage', buildOutgoingMessage(messageData, scope));
     });
 };
 

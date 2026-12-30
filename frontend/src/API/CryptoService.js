@@ -1,4 +1,5 @@
 import $api from '.';
+import { checkEncryptedRequest } from '@/utils/chatMessageBudget';
 import MessengerService from '@/API/MessengerService';
 import { assertDirectoryCheckpoint } from '@/crypto/directoryCheckpoint';
 
@@ -77,6 +78,7 @@ export default class CryptoService {
 	}
 
 	static sendEncryptedMessage(payload) {
+		checkEncryptedRequest(payload);
 		return $api.post('/crypto/v1/messages', payload);
 	}
 

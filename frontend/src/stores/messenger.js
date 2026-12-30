@@ -1,10 +1,11 @@
+import { checkedChatJson, dmWireMessage } from '@/utils/chatMessageBudget';
 import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import RealtimeService from '@/API/RealtimeService';
 import MessengerService from '@/API/MessengerService';
 import { liveDialog, mergeDialogSnapshot, sortedDialogs } from '@/utils/messengerDialogs';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
-import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
+import { sendEncryptedAttachment, assertEncryptedAttachmentFits } from '@/crypto/encryptedAttachment';
 import {
 	decryptMessageForCurrentDevice,
 	hasPeerCryptoDevices,
@@ -606,7 +607,8 @@ export default {
                     }
 					if (result.reason !== 'peer_no_crypto_devices') throw new Error(result.reason || 'e2ee_unavailable');
 				} catch (error) {
-					if (error?.message !== 'peer_no_crypto_devices') {
+					if (error?.localRejected) throw error;
+                    if (error?.message !== 'peer_no_crypto_devices') {
 						commit('SET_REALTIME_NOTICE', {
 							type: 'error',
 							message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
@@ -625,6 +627,11 @@ export default {
 					throw new Error('e2ee_attachment_check_failed');
 				}
 				if (cryptoCapable) {
+                    // All descriptors before the first upload: a rejected later
+                    // attachment must not create a partially sent batch.
+                    for (let index = 0; index < files.length; index++) {
+                        assertEncryptedAttachmentFits(files[index], mediaKindForFile(files[index], contentType), index === 0 ? messageData.content : '');
+                    }
 					try {
 						const results = [];
 						for (let index = 0; index < files.length; index += 1) {
@@ -655,8 +662,8 @@ export default {
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
-            const { attachmentFrontIds, ...wireMessage } = messageData;
-            const outgoing = { action: 'send_message', ...wireMessage };
+            const outgoing = dmWireMessage(messageData);
+            const wire = checkedChatJson(outgoing);
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {
@@ -666,7 +673,7 @@ export default {
                 },
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: messageData.receiver_uid, frontId: messageData.frontId, status: 'uncertain' });
                 throw error;
@@ -680,9 +687,10 @@ export default {
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }
+            const wire = checkedChatJson(item.outgoing);
             commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(item.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'uncertain' });
                 throw error;

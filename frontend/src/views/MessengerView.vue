@@ -150,7 +150,7 @@
 
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
-					:send-message="handleSendMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
+					:send-message="handleSendMessage" :validate-message="validateOutgoingMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
 					:isDisabled="!isRealtimeReady"
 				/>
 			</template>
@@ -177,6 +177,7 @@ import ConversationEncryptionControl from '@/components/Messenger/ConversationEn
 import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
+import { checkedChatJson, spaceWireMessage, dmWireMessage } from '@/utils/chatMessageBudget';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
@@ -334,6 +335,13 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
+const buildOutgoingMessage = (payload, scope) => ({
+    ...spaceWireMessage({ ...payload, content:DOMPurify.sanitize(payload.content || '') }, {
+        uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar,
+    }),
+    attachmentFrontIds:payload.attachmentFrontIds, receiver_uid:scope.target,
+});
+const validateOutgoingMessage = (payload, scope) => checkedChatJson(dmWireMessage(buildOutgoingMessage(payload,scope)));
 const handleSendMessage = (messageData, retry, scope) => {
     const peer = scope.target;
     const frontId = messageData.frontId;
@@ -341,13 +349,7 @@ const handleSendMessage = (messageData, retry, scope) => {
         if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
             return store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId });
         }
-        return store.dispatch('messenger/sendPrivateMessage', {
-            frontId, attachmentFrontIds:messageData.attachmentFrontIds,
-            content: DOMPurify.sanitize(messageData.content || ''),
-            content_type: messageData.content_type, media_metadata: messageData.media_metadata,
-            sender: { uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar },
-            receiver_uid:peer, reply_to_uid:messageData.reply_to_uid, status:'sending',
-        });
+        return store.dispatch('messenger/sendPrivateMessage', buildOutgoingMessage(messageData, scope));
     });
 };
 

@@ -1,3 +1,4 @@
+import { checkedChatJson } from '@/utils/chatMessageBudget';
 import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import UsersService from '@/API/UsersService';
 import RealtimeService from '@/API/RealtimeService';
@@ -432,12 +433,13 @@ export default {
             }
             // Keep the original payload for a user-triggered retry with the SAME frontId.
             const outgoing = { ...message };
+            const wire = checkedChatJson(outgoing);
             commit('addMessage', {
                 ...message, room_uid: state.intendedRoomId, uid: null,
                 created_at: new Date().toISOString(), status: 'sending', outgoing,
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId: message.frontId, status: 'uncertain' });
                 throw error;
@@ -449,9 +451,10 @@ export default {
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Соединение ещё не восстановлено');
             }
+            const wire = checkedChatJson(pending.outgoing);
             commit('SET_MESSAGE_STATUS', { frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(pending.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId, status: 'uncertain' });
                 throw error;

@@ -70,6 +70,7 @@ import {
   subscribePendingSend, startPendingSend, updatePendingSend, completePendingSend, deferPendingSend,
 } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
+import { attachmentSelectionError, mediaFamily } from '@/utils/chatMessageBudget';
 import imageCompression from 'browser-image-compression';
 import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage } from '@/utils/chatAttachmentImages';
 import EmojiPicker from './EmojiPicker.vue';
@@ -81,6 +82,7 @@ const props = defineProps({
   replyTo: { type: Object, default: null },
   isDisabled: { type: Boolean, default: false },
   sendMessage: { type: Function, required: true },
+  validateMessage: { type:Function, required:true },
   deliveryMessages: { type: Array, default: () => [] },
   senderUid: { type: String, default: '' },
 });
@@ -114,6 +116,7 @@ const waveformSamples = ref([]);
 const sending = ref(false);
 const filesPreparing = ref(0);
 const attachmentError = ref('');
+let attachmentErrorVersion = initialPending?.snapshot.attachmentErrorVersion || 0;
 const sendError = ref('');
 let mounted = true;
 
@@ -139,6 +142,7 @@ const handleFileUpload = async (event) => {
   target.value = '';
   const active = () => mounted && generation === readDraftGeneration();
   if (!active() || pendingState.value || sending.value || filesPreparing.value || props.isDisabled) return;
+  attachmentErrorVersion++;
   attachmentError.value = '';
   filesPreparing.value++;
   const errors = new Set();
@@ -147,11 +151,13 @@ const handleFileUpload = async (event) => {
       if (!active()) break;
       if (!file.size || file.size > MAX_CHAT_FILE_BYTES) { errors.add('Файл превышает допустимый размер 10 МБ или пуст.'); continue; }
       if (!allowedMimeTypes.includes(file.type)) { errors.add('Этот тип файла не поддерживается. Для фото выберите JPEG или PNG.'); continue; }
+      const selectionError = attachmentSelectionError(selectedFiles.value,file,JSON.parse(key || '[]')[2]);
+      if (selectionError) { errors.add(selectionError); continue; }
       if (selectedFiles.value.length >= MAX_CHAT_FILES) { errors.add('Слишком много файлов в одном сообщении.'); break; }
       try {
         const prepared = isImage(file) ? await prepareChatImage(file, compressImage) : file;
         if (!active()) break;
-        if (selectedFiles.value.reduce((sum, item) => sum + item.size, 0) + prepared.size > MAX_CHAT_TOTAL_BYTES) { errors.add('Общий размер файлов в сообщении превышает 25 МБ.'); continue; }
+        if (selectedFiles.value.reduce((sum, item) => sum + item.size, 0) + prepared.size > MAX_CHAT_TOTAL_BYTES) { errors.add('Общий размер файлов в сообщении превышает 11 МБ (с учётом кодирования).'); continue; }
         selectedFiles.value.push(prepared);
       } catch (_) {
         errors.add(HEIF_TYPES.includes(file.type) ? 'Не удалось преобразовать HEIC/HEIF. Выберите JPEG или PNG.' : 'Не удалось прочитать файл. Выберите другой файл.');
@@ -246,8 +252,7 @@ const fileAsDataUrl = (file) => new Promise((resolve,reject) => { const reader =
 const determineContentType = ({ recording, files }) => {
   if (recording) return recording.kind;
   if (files.length) {
-    const type = files[0].type || '';
-    return type.startsWith('image/') ? 'image' : type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : 'file';
+    return mediaFamily(files[0].type);
   }
   return 'text';
 };
@@ -255,6 +260,7 @@ const unsubscribePending = subscribePendingSend(key, (entry, completed) => {
   pendingState.value = entry ? { ...entry } : null;
   if (!completed) return;
   const { snapshot } = completed.entry;
+  if (attachmentErrorVersion === snapshot.attachmentErrorVersion) attachmentError.value = '';
   if (completed.clearText && messageInput.value === snapshot.text) messageInput.value = '';
   selectedFiles.value = selectedFiles.value.filter(file => !snapshot.files.includes(file));
   if (recordedMedia.value?.blob && recordedMedia.value.blob === snapshot.recording?.blob) clearRecording();
@@ -280,6 +286,14 @@ const submitPending = async (entry, retry = false) => {
     if (!response?.confirmed) throw Object.assign(new Error('Подтверждение не получено.'), { uncertain:true });
     completePendingSend(key, entry);
   } catch (error) {
+    if (error?.localRejected) {
+      // No frame/upload was started for this local rejection. Unlock editing
+      // without discarding files, quote, text or creating a false uncertain ACK.
+      updatePendingSend(key, entry, {status:'error'});
+      deferPendingSend(key, entry);
+      sendError.value = error.message;
+      return;
+    }
     const retryUnsafe = Boolean(error?.retryUnsafe);
     updatePendingSend(key, entry, {
       status: error?.uncertain || retryUnsafe ? 'uncertain' : 'error',
@@ -313,11 +327,14 @@ const prepareMessage = async () => {
   if (props.isDisabled || sending.value || filesPreparing.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   // Capture the original content before asynchronous file conversion, and do
   // not read mutable controls again to determine the submitted identity.
-  const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value };
+  const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value, attachmentErrorVersion };
   const revision = readDraftRevision(key);
   sending.value = true;
   sendError.value = '';
   try {
+    if (snapshot.recording && snapshot.recording.blob.size > MAX_CHAT_FILE_BYTES) {
+      throw Object.assign(new Error('Запись превышает допустимый размер 10 МБ. Запишите более короткое сообщение.'),{localRejected:true});
+    }
     const type = determineContentType(snapshot);
     const files = await Promise.all(snapshot.files.map(async file => ({ url:await fileAsDataUrl(file),name:file.name,type:file.type,size:file.size })));
     const recording = snapshot.recording;
@@ -339,12 +356,14 @@ const prepareMessage = async () => {
       attachmentFrontIds: Array.from({ length:Math.max(1, media_metadata.files.length) }, (_, index) => index ? uuidv4() : frontId),
     };
     const [, , surface, target] = JSON.parse(key || '[]');
-    const entry = { snapshot, revision, payload, scope:{ surface, target, senderUid:props.senderUid }, status:'sending' };
+    const scope = { surface, target, senderUid:props.senderUid };
+    props.validateMessage(payload,scope);
+    const entry = { snapshot, revision, payload, scope, status:'sending' };
     if (!startPendingSend(key, entry, generation)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
     sending.value = false;
     await submitPending(entry);
-  } catch (_) {
-    sendError.value = 'Не удалось подготовить сообщение. Черновик сохранён.';
+  } catch (error) {
+    sendError.value = error?.localRejected ? error.message : 'Не удалось подготовить сообщение. Черновик сохранён.';
   } finally { sending.value = false; }
 };
 

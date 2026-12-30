@@ -1,7 +1,9 @@
 // The public upload API accepts these raster signatures, not HEIF containers.
 export const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_CHAT_FILES = 10;
-export const MAX_CHAT_TOTAL_BYTES = 25 * 1024 * 1024;
+// Reserve room for Base64 expansion and metadata within 16 MiB WS messages.
+// The exact serialized check also covers text, duplicated voice data and fields.
+export const MAX_CHAT_TOTAL_BYTES = 11 * 1024 * 1024;
 export const HEIF_TYPES = ['image/heic', 'image/heif'];
 const rasterExtensions = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' };
 const MAX_DECODE_PIXELS = 50_000_000; // includes a 48MP iPhone original
