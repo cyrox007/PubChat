@@ -27,7 +27,9 @@ const normalizeAvatarUrl = (value) => {
 
 const normalizePublicAssetFields = (value) => {
     if (Array.isArray(value)) return value.map((item) => normalizePublicAssetFields(item));
-    if (!value || typeof value !== 'object') return value;
+    // Normalize only JSON records. Encrypted attachment downloads arrive
+    // as ArrayBuffer and must retain their exact ciphertext bytes.
+    if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
     return Object.fromEntries(
         Object.entries(value).map(([key, child]) => [
             key,

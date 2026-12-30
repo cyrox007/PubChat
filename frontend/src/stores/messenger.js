@@ -1,15 +1,33 @@
+import { checkedChatJson, dmWireMessage, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import RealtimeService from '@/API/RealtimeService';
 import MessengerService from '@/API/MessengerService';
 import { liveDialog, mergeDialogSnapshot, sortedDialogs } from '@/utils/messengerDialogs';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
-import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
+import { sendEncryptedAttachment, assertEncryptedAttachmentFits } from '@/crypto/encryptedAttachment';
 import {
 	decryptMessageForCurrentDevice,
 	hasPeerCryptoDevices,
 	hydrateConversationEnvelopes,
 	sendEncryptedText,
 } from '@/crypto/messengerE2EE';
+
+// Read the backend's current conversation policy before a transmission. The
+// existence of devices is not a mode decision; ordinary conversations must
+// not initialize cryptography, and E2EE must never fall back to plaintext.
+const confirmedConversationMode = async (peerUid) => {
+	const response = await MessengerService.getConversationEncryption(peerUid);
+	const policy = response.data?.encryption;
+	const mode = policy?.effective_mode;
+	if (!['plaintext', 'e2ee'].includes(mode)
+		|| !['optional', 'disabled', 'required'].includes(policy?.system_policy)
+		|| (policy.system_policy === 'required' && mode !== 'e2ee')
+		|| (policy.system_policy === 'disabled' && mode !== 'plaintext')) {
+		throw new Error('Не удалось подтвердить режим защиты разговора.');
+	}
+	return mode;
+};
 
 let messengerReconnectTimer = null;
 let messengerHeartbeatTimer = null;
@@ -351,6 +369,11 @@ export default {
 				}
 
 				const socket = prepared.socket;
+                // Capability and ACK correlation are scoped to this socket generation.
+                let heartbeatAckEnabled = false;
+                let sentHeartbeatId = 0;
+                let acknowledgedHeartbeatId = 0;
+                let lastHeartbeatAckAt = 0;
 				commit('SET_SOCKET', socket);
 
 				socket.onopen = () => {
@@ -371,6 +394,15 @@ export default {
 					if (generation !== messengerConnectionGeneration) return;
 					try {
 						const data = JSON.parse(event.data);
+                        if (data.type === 'heartbeat_ack') {
+                            // Only the currently outstanding probe proves this path is alive.
+                            if (handshakeStage === 'ready' && heartbeatAckEnabled && sentHeartbeatId > 0
+                                && data.heartbeat_id === sentHeartbeatId && acknowledgedHeartbeatId !== sentHeartbeatId) {
+                                acknowledgedHeartbeatId = sentHeartbeatId;
+                                lastHeartbeatAckAt = Date.now();
+                            }
+                            return;
+                        }
 						if (data.type === 'realtime_ready') {
                             handshakeStage = 'ready';
 							commit('SET_CONNECTION_STATUS', true);
@@ -381,22 +413,38 @@ export default {
                             clearConnectTimer();
                             const heartbeatMs = Math.max(10, data.heartbeat_seconds || 25) * 1000;
                             let lastHeartbeatAt = Date.now();
+                            heartbeatAckEnabled = data.heartbeat_ack === true;
+                            sentHeartbeatId = 0;
+                            acknowledgedHeartbeatId = 0;
+                            lastHeartbeatAckAt = lastHeartbeatAt;
                             messengerHeartbeatTimer = setInterval(() => {
                                 if (generation !== messengerConnectionGeneration) return;
                                 const now = Date.now();
-                                // Detect a local suspension, not a missing server ACK.
-                                // Both server endpoints accept heartbeat without replying.
+                                // Preserve the existing local suspension/legacy-server recovery.
+                                // Only a server that advertises ACK support is subject to the
+                                // bounded missing-reply watchdog.
                                 if (now - lastHeartbeatAt > heartbeatMs + 45000) {
                                     if (globalThis.document?.visibilityState === 'hidden') return;
                                     recoverReadySocket(socket);
                                     return;
                                 }
                                 lastHeartbeatAt = now;
+                                if (heartbeatAckEnabled && globalThis.document?.visibilityState !== 'hidden'
+                                    && now - lastHeartbeatAckAt >= 2 * heartbeatMs + 5000) {
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
                                 if (socket.readyState !== WebSocket.OPEN) {
                                     recoverReadySocket(socket);
                                     return;
                                 }
-                                try { socket.send(JSON.stringify({ type: 'heartbeat', action: 'heartbeat' })); }
+                                const frame = { type: 'heartbeat', action: 'heartbeat' };
+                                if (heartbeatAckEnabled) {
+                                    // Wrap only after years of continuous use; never emit zero.
+                                    sentHeartbeatId = sentHeartbeatId % 2147483647 + 1;
+                                    frame.heartbeat_id = sentHeartbeatId;
+                                }
+                                try { socket.send(JSON.stringify(frame)); }
                                 catch { recoverReadySocket(socket); }
                             }, heartbeatMs);
 							dispatch('restoreStatusSubscriptions');
@@ -615,7 +663,7 @@ export default {
 						type: data.error_type === 'dm_not_allowed' ? 'privacy' : 'error',
 						message: data.error_type === 'dm_not_allowed'
 							? 'Этот человек принимает личные сообщения только в выбранном им режиме общения.'
-							: 'Не удалось выполнить действие.',
+							: uploadErrorNotice(data.error_type) || 'Не удалось выполнить действие.',
 					});
 					break;
 				default:
@@ -627,7 +675,7 @@ export default {
 			commit('SET_ACTIVE_DIALOG', userId);
 		},
 
-		async sendPrivateMessage({ state, commit }, messageData) {
+		async sendPrivateMessage({ state, commit, rootGetters }, messageData) {
 			const contentType = messageData.content_type || 'text';
             const scope = { surface:'dm', target:messageData.receiver_uid, senderUid:messageData.sender?.uid };
 			const deviceLabel = navigator.userAgentData?.platform || navigator.platform || 'Browser';
@@ -635,47 +683,39 @@ export default {
 			const files = Array.isArray(messageData.media_metadata?.files) ? messageData.media_metadata.files : [];
 			const isMedia = mediaTypes.has(contentType) && files.length > 0;
 
-			if (isText) {
-				try {
-					const result = await sendEncryptedText({
-						receiverUid: messageData.receiver_uid,
-						text: messageData.content,
-						frontId: messageData.frontId,
-						deviceLabel,
-					});
-					if (result.encrypted) {
-                        if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
-                            throw new Error('encrypted_delivery_unconfirmed');
-                        }
-                        return result;
-                    }
-					if (result.reason !== 'peer_no_crypto_devices') throw new Error(result.reason || 'e2ee_unavailable');
-				} catch (error) {
-					if (error?.message !== 'peer_no_crypto_devices') {
-						commit('SET_REALTIME_NOTICE', {
-							type: 'error',
-							message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
-						});
-						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
-					}
-				}
+			const mode = await confirmedConversationMode(messageData.receiver_uid);
+			if (!scope.senderUid || String(rootGetters.getUser?.uid) !== String(scope.senderUid)) {
+				throw new Error('Сессия отправителя изменилась.');
 			}
-
-			if (isMedia) {
-				let cryptoCapable = false;
+			if (mode === 'e2ee') {
+                // Validate every descriptor before any upload or ratchet advance.
+                // The ordinary WebSocket budget is irrelevant for binary HTTP.
+                if (isMedia) {
+                    for (let index = 0; index < files.length; index++) {
+                        assertEncryptedAttachmentFits(files[index], mediaKindForFile(files[index], contentType), index === 0 ? messageData.content : '');
+                    }
+                }
 				try {
-					cryptoCapable = await hasPeerCryptoDevices(messageData.receiver_uid);
-				} catch (error) {
-					commit('SET_REALTIME_NOTICE', { type: 'error', message: 'Не удалось проверить защищённую доставку вложения.' });
-					throw error;
-				}
-				if (cryptoCapable) {
-					try {
+					if (isText) {
+						const result = await sendEncryptedText({
+							receiverUid: messageData.receiver_uid,
+							text: messageData.content,
+							frontId: messageData.frontId,
+							deviceLabel,
+						});
+						if (!result.encrypted) throw new Error(result.reason || 'e2ee_unavailable');
+						if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
+							throw new Error('encrypted_delivery_unconfirmed');
+						}
+						return result;
+					}
+					if (isMedia) {
+						if (!(await hasPeerCryptoDevices(messageData.receiver_uid))) throw new Error('peer_no_crypto_devices');
 						const results = [];
 						for (let index = 0; index < files.length; index += 1) {
 							const file = files[index];
 							const attachmentId = messageData.attachmentFrontIds?.[index] || (index === 0 ? messageData.frontId : crypto.randomUUID());
-                            const result = await sendEncryptedAttachment({
+							const result = await sendEncryptedAttachment({
 								receiverUid: messageData.receiver_uid,
 								file,
 								kind: mediaKindForFile(file, contentType),
@@ -683,25 +723,34 @@ export default {
 								frontId: attachmentId,
 								deviceLabel,
 							});
-                            if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
-                            results.push(result);
+							if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
+							results.push(result);
 						}
 						return { encrypted: true, attachments: results.length };
-					} catch (error) {
-						commit('SET_REALTIME_NOTICE', {
-							type: 'error',
-							message: 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.',
-						});
-						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
+					throw new Error('e2ee_unsupported_message_type');
+				} catch (error) {
+                    // Text payload validation may reject before any ratchet advance.
+                    // A media batch may already have partially delivered: never
+                    // classify a later upload/envelope failure as a local rejection.
+                    if (isText && error?.localRejected) throw error;
+                    if (isMedia && error?.localRejected) error.localRejected = false;
+					commit('SET_REALTIME_NOTICE', {
+						type: 'error',
+						message: isMedia ? 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.' : 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
+					});
+					throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 				}
 			}
 
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
-            const { attachmentFrontIds, ...wireMessage } = messageData;
-            const outgoing = { action: 'send_message', ...wireMessage };
+            // Only this ordinary transport serializes the complete WS frame.
+            // Protected media sends above use binary HTTP plus encrypted envelopes.
+            const outgoing = dmWireMessage(messageData);
+            const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {
@@ -711,7 +760,7 @@ export default {
                 },
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: messageData.receiver_uid, frontId: messageData.frontId, status: 'uncertain' });
                 throw error;
@@ -719,15 +768,28 @@ export default {
 			return { encrypted: false };
 		},
 
-        retryPrivateMessage({ state, commit }, { peerUid, frontId }) {
-            const item = (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
+        async retryPrivateMessage({ state, commit, rootGetters }, { peerUid, frontId }) {
+            const pending = () => (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
+            const original = pending();
+            if (!original?.outgoing || !['error','uncertain'].includes(original.status)) return;
+            if (await confirmedConversationMode(peerUid) !== 'plaintext') {
+                // An old plaintext attempt must never be resent after a mode
+                // change, or converted into a second delivery of uncertain text.
+                throw new Error('Режим защиты изменился. Проверьте историю разговора перед новой отправкой.');
+            }
+            const item = pending();
             if (!item?.outgoing || !['error','uncertain'].includes(item.status)) return;
+            if (!item.outgoing.sender?.uid || String(rootGetters.getUser?.uid) !== String(item.outgoing.sender.uid)) {
+                throw new Error('Сессия отправителя изменилась.');
+            }
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }
+            const wire = checkedChatJson(item.outgoing);
+            assertPlaintextTextLength(item.outgoing.content);
             commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(item.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'uncertain' });
                 throw error;

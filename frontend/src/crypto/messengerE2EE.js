@@ -1,4 +1,5 @@
 import CryptoService from '@/API/CryptoService';
+import { assertEncryptedPayload } from '@/utils/chatMessageBudget';
 import { ensureRegisteredDevice } from '@/crypto/deviceIdentitySync';
 import { getDeviceRegistrationPayload, verifySignedPrekey } from '@/crypto/deviceIdentity';
 
@@ -387,13 +388,15 @@ export const sendEncryptedPayload = async ({ receiverUid, payload, frontId, atta
 	const registration = await getDeviceRegistrationPayload();
 	const peers = await peerDirectory(receiverUid);
 	await assertPeerDirectoryAcknowledged(receiverUid, peers);
-	const { own, claimed } = await buildTargets(receiverUid, peers);
 	if (!peers.length) return { encrypted: false, reason: 'peer_no_crypto_devices' };
+    assertEncryptedPayload(payload);
+    const { own, claimed } = await buildTargets(receiverUid, peers);
 
 	const targets = [
 		...own.map((item) => ({ ...item, accountScope: 'self' })),
 		...peers.map((item) => ({ ...(claimed.get(item.device_uid) || item), accountScope: 'peer' })),
 	];
+    if (targets.length > 40) throw Object.assign(new Error('Слишком много устройств для защищённого сообщения.'), {localRejected:true});
 	const createdKeys = [];
 	const touchedSessions = [];
 	try {
@@ -418,6 +421,8 @@ export const sendEncryptedPayload = async ({ receiverUid, payload, frontId, atta
 		return { encrypted: true, response: response.data };
 	} catch (error) {
 		for (const key of createdKeys) await sessionDelete(key);
+        // A failure after an advanced ratchet is not a pre-send rejection.
+        if (touchedSessions.length && error?.localRejected) error.localRejected = false;
 		throw error;
 	}
 };

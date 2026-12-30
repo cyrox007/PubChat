@@ -1,7 +1,9 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
-const props = defineProps({ allowPrompt: { type: Boolean, default: true } });
+const props = defineProps({
+    allowPrompt: { type: Boolean, default: true },
+});
 const installEvent = ref(null);
 const dismissed = ref(false);
 const installed = ref(false);
@@ -73,11 +75,13 @@ onUnmounted(() => {
 
 <style scoped>
 .install-prompt {
-	position: fixed;
-	right: var(--ui-space-4);
-	bottom: var(--ui-space-4);
-	z-index: 950;
-	width: min(26rem, calc(100vw - 2rem));
+	/* Install guidance is optional and must never intercept form controls.
+	   The shell renders it after the route content, above mobile navigation. */
+	position: static;
+	flex: 0 0 auto;
+	margin: var(--ui-space-2) auto var(--ui-space-4);
+	width: min(26rem, calc(100% - 1.2rem));
+	box-sizing: border-box;
 	display: grid;
 	grid-template-columns: auto 1fr;
 	gap: var(--ui-space-3);
@@ -107,7 +111,6 @@ onUnmounted(() => {
 }
 .ui-button--ghost { border: 1px solid var(--ui-border); background: transparent; color: var(--ui-text-muted); }
 @media (max-width: 720px) {
-	.install-prompt { right: .6rem; bottom: calc(5.35rem + env(safe-area-inset-bottom)); width: calc(100vw - 1.2rem); }
 	.install-prompt__actions { display: grid; grid-template-columns: 1fr 1fr; }
 }
 </style>

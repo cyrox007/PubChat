@@ -4,15 +4,55 @@ const WAIT_MS = 16000;
 
 // Run against the CI same-origin backend, not production. The account is
 // isolated to CI PostgreSQL. Mobile WebKit is Safari-like but not iOS hardware.
-test('mobile WebKit: registration -> ticket -> WSS auth -> realtime_ready -> reload', async ({
+test('browser channel: registration -> ticket -> WSS auth -> realtime_ready -> reload', async ({
   browser,
 }, testInfo) => {
-  test.skip(testInfo.project.name !== 'webkit', 'Safari-like realtime contract');
+  const mobileWebKit = ['webkit', 'iphone-webkit'].includes(testInfo.project.name);
+  test.skip(!mobileWebKit && !['chrome', 'edge'].includes(testInfo.project.name), 'Targeted realtime contract');
 
-  const context = await browser.newContext({ ...devices['iPhone 13'] });
+  const context = await browser.newContext({
+    baseURL: testInfo.project.use.baseURL,
+    ...(mobileWebKit ? devices['iPhone 13'] : devices['Desktop Chrome']),
+  });
   const page = await context.newPage();
   const runtimeFailures = [];
   page.on('pageerror', (error) => runtimeFailures.push(String(error)));
+
+  // Realtime is global; its readiness is independent of the authenticated
+  // landing view's discovery + optional appearances request. Finish the real
+  // page data before a deliberate document reload, which otherwise aborts the
+  // in-flight XHR (WebKit may report this as an access-control page error).
+  const landingResponses = [];
+  page.on('response', response => {
+    const path = new URL(response.url()).pathname;
+    if (path === '/api/discovery/v1/spaces' || path === '/api/appearance/v1/spaces/batch') {
+      landingResponses.push(response);
+    }
+  });
+
+  async function expectLandingReady(start) {
+    const responseFor = (path, method) => landingResponses.slice(start).find(response => (
+      new URL(response.url()).pathname === path && response.request().method() === method
+    ));
+    const discoveryPath = '/api/discovery/v1/spaces';
+    await expect.poll(() => !!responseFor(discoveryPath, 'GET'), { timeout: WAIT_MS }).toBe(true);
+    const discovery = responseFor(discoveryPath, 'GET');
+    expect(discovery.status()).toBe(200);
+    expect(await discovery.finished()).toBeNull();
+    const { spaces } = await discovery.json();
+    expect(Array.isArray(spaces)).toBe(true);
+    if (spaces.length) {
+      const appearancePath = '/api/appearance/v1/spaces/batch';
+      await expect.poll(() => !!responseFor(appearancePath, 'POST'), { timeout: WAIT_MS }).toBe(true);
+      const appearance = responseFor(appearancePath, 'POST');
+      expect(appearance.status()).toBe(200);
+      expect(await appearance.finished()).toBeNull();
+      await expect(page.locator('.space-grid .space-card').first()).toBeVisible();
+    } else {
+      await expect(page.getByText('Подходящих пространств пока нет', { exact: true })).toBeVisible();
+    }
+    await expect(page.locator('.discovery-state--error')).toHaveCount(0);
+  }
 
   function nextMessengerReady() {
     return new Promise((resolve, reject) => {
@@ -69,6 +109,9 @@ test('mobile WebKit: registration -> ticket -> WSS auth -> realtime_ready -> rel
       target: 'messenger',
     });
 
+    await expectLandingReady(0);
+    const reloadLandingStart = landingResponses.length;
+
     // Safari reload destroys in-memory access token but preserves a same-origin
     // HttpOnly cookie. The client must refresh then issue a NEW one-time ticket.
     const reloadReady = nextMessengerReady();
@@ -83,6 +126,7 @@ test('mobile WebKit: registration -> ticket -> WSS auth -> realtime_ready -> rel
       protocol: 2,
       target: 'messenger',
     });
+    await expectLandingReady(reloadLandingStart);
     expect(runtimeFailures).toEqual([]);
   } finally {
     await context.close();
