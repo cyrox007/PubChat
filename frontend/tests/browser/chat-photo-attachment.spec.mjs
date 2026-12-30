@@ -249,7 +249,28 @@ test('DM oversized complete wire never dispatches; valid photo ACK clears matchi
   await picker.setInputFiles([{name:'first.pdf',mimeType:'application/pdf',buffer:pdf},{name:'second.pdf',mimeType:'application/pdf',buffer:pdf}]);
   await expect(composer.locator('.composer-file')).toHaveCount(1);
   await expect(composer.getByRole('alert')).toContainText('11 МБ');
+  // Deterministic UI event from the existing PWA registration lifecycle.
+  // This is a layout/interaction regression, not a simulated worker update.
+  await input.fill('draft while updating');
+  await page.evaluate(()=>window.dispatchEvent(new CustomEvent('pubchat:app-update-ready')));
+  const updateNotice=page.locator('.update-notice');
+  await expect(updateNotice).toBeVisible();
+  await expect(updateNotice.getByRole('button',{name:'Обновить',exact:true})).toBeVisible();
+  await expect(updateNotice.getByRole('button',{name:'Скрыть уведомление об обновлении'})).toBeVisible();
+  await expect(input).toHaveValue('draft while updating');
+  await expect(composer.locator('.composer-file')).toHaveCount(1);
+  const updateLayout=await page.evaluate(()=>({
+    noticeBottom:document.querySelector('.update-notice').getBoundingClientRect().bottom,
+    composerTop:document.querySelector('.composer').getBoundingClientRect().top,
+    composerBottom:document.querySelector('.composer').getBoundingClientRect().bottom,
+    viewportHeight:innerHeight,
+  }));
+  expect(updateLayout.noticeBottom).toBeLessThanOrEqual(updateLayout.composerTop+1);
+  expect(updateLayout.composerBottom).toBeLessThanOrEqual(updateLayout.viewportHeight+2);
   await composer.getByRole('button',{name:'Удалить файл'}).click();
+  await expect(composer.locator('.composer-file')).toHaveCount(0);
+  await expect(input).toHaveValue('draft while updating');
+  await expect(updateNotice).toBeVisible();
   const png=Buffer.from(await page.evaluate(()=>{const c=document.createElement('canvas');c.width=c.height=8;c.getContext('2d').fillRect(0,0,8,8);return c.toDataURL('image/png').split(',')[1];}),'base64');
   await picker.setInputFiles([{name:'fixture.png',mimeType:'image/png',buffer:png},{name:'fixture.pdf',mimeType:'application/pdf',buffer:Buffer.from('fixture')}]);
   await expect(composer.getByText('Подготовка файлов…',{exact:true})).toHaveCount(0,{timeout:30000});
@@ -278,6 +299,11 @@ test('DM oversized complete wire never dispatches; valid photo ACK clears matchi
   await expect(composer.getByRole('alert')).toHaveCount(0);
   expect(frames).toBe(before+1);expect(closed).toBe(false);
   await expect.poll(()=>recipientPage.evaluate(me=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters['messenger/getConversation'](me).some(row=>row.content==='dm photo fixture'&&row.uid),me)).toBe(true);
+  await expect(updateNotice).toBeVisible();
+  await input.fill('draft after sending');
+  await updateNotice.getByRole('button',{name:'Скрыть уведомление об обновлении'}).click();
+  await expect(updateNotice).toHaveCount(0);
+  await expect(input).toHaveValue('draft after sending');
   } finally {await recipientContext.close();}
 });
 
