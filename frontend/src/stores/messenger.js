@@ -11,6 +11,22 @@ import {
 	sendEncryptedText,
 } from '@/crypto/messengerE2EE';
 
+// Read the backend's current conversation policy before a transmission. The
+// existence of devices is not a mode decision; ordinary conversations must
+// not initialize cryptography, and E2EE must never fall back to plaintext.
+const confirmedConversationMode = async (peerUid) => {
+	const response = await MessengerService.getConversationEncryption(peerUid);
+	const policy = response.data?.encryption;
+	const mode = policy?.effective_mode;
+	if (!['plaintext', 'e2ee'].includes(mode)
+		|| !['optional', 'disabled', 'required'].includes(policy?.system_policy)
+		|| (policy.system_policy === 'required' && mode !== 'e2ee')
+		|| (policy.system_policy === 'disabled' && mode !== 'plaintext')) {
+		throw new Error('Не удалось подтвердить режим защиты разговора.');
+	}
+	return mode;
+};
+
 let messengerReconnectTimer = null;
 let messengerHeartbeatTimer = null;
 let messengerConnectTimer = null;
@@ -627,7 +643,7 @@ export default {
 			commit('SET_ACTIVE_DIALOG', userId);
 		},
 
-		async sendPrivateMessage({ state, commit }, messageData) {
+		async sendPrivateMessage({ state, commit, rootGetters }, messageData) {
 			const contentType = messageData.content_type || 'text';
             const scope = { surface:'dm', target:messageData.receiver_uid, senderUid:messageData.sender?.uid };
 			const deviceLabel = navigator.userAgentData?.platform || navigator.platform || 'Browser';
@@ -635,47 +651,32 @@ export default {
 			const files = Array.isArray(messageData.media_metadata?.files) ? messageData.media_metadata.files : [];
 			const isMedia = mediaTypes.has(contentType) && files.length > 0;
 
-			if (isText) {
-				try {
-					const result = await sendEncryptedText({
-						receiverUid: messageData.receiver_uid,
-						text: messageData.content,
-						frontId: messageData.frontId,
-						deviceLabel,
-					});
-					if (result.encrypted) {
-                        if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
-                            throw new Error('encrypted_delivery_unconfirmed');
-                        }
-                        return result;
-                    }
-					if (result.reason !== 'peer_no_crypto_devices') throw new Error(result.reason || 'e2ee_unavailable');
-				} catch (error) {
-					if (error?.message !== 'peer_no_crypto_devices') {
-						commit('SET_REALTIME_NOTICE', {
-							type: 'error',
-							message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
-						});
-						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
-					}
-				}
+			const mode = await confirmedConversationMode(messageData.receiver_uid);
+			if (!scope.senderUid || String(rootGetters.getUser?.uid) !== String(scope.senderUid)) {
+				throw new Error('Сессия отправителя изменилась.');
 			}
-
-			if (isMedia) {
-				let cryptoCapable = false;
+			if (mode === 'e2ee') {
 				try {
-					cryptoCapable = await hasPeerCryptoDevices(messageData.receiver_uid);
-				} catch (error) {
-					commit('SET_REALTIME_NOTICE', { type: 'error', message: 'Не удалось проверить защищённую доставку вложения.' });
-					throw error;
-				}
-				if (cryptoCapable) {
-					try {
+					if (isText) {
+						const result = await sendEncryptedText({
+							receiverUid: messageData.receiver_uid,
+							text: messageData.content,
+							frontId: messageData.frontId,
+							deviceLabel,
+						});
+						if (!result.encrypted) throw new Error(result.reason || 'e2ee_unavailable');
+						if (!isCanonicalDelivery(result.response?.message, scope, messageData.frontId) || result.response.duplicate) {
+							throw new Error('encrypted_delivery_unconfirmed');
+						}
+						return result;
+					}
+					if (isMedia) {
+						if (!(await hasPeerCryptoDevices(messageData.receiver_uid))) throw new Error('peer_no_crypto_devices');
 						const results = [];
 						for (let index = 0; index < files.length; index += 1) {
 							const file = files[index];
 							const attachmentId = messageData.attachmentFrontIds?.[index] || (index === 0 ? messageData.frontId : crypto.randomUUID());
-                            const result = await sendEncryptedAttachment({
+							const result = await sendEncryptedAttachment({
 								receiverUid: messageData.receiver_uid,
 								file,
 								kind: mediaKindForFile(file, contentType),
@@ -683,17 +684,18 @@ export default {
 								frontId: attachmentId,
 								deviceLabel,
 							});
-                            if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
-                            results.push(result);
+							if (!isCanonicalDelivery(result.response?.message, scope, attachmentId) || result.response.duplicate) throw new Error('encrypted_delivery_unconfirmed');
+							results.push(result);
 						}
 						return { encrypted: true, attachments: results.length };
-					} catch (error) {
-						commit('SET_REALTIME_NOTICE', {
-							type: 'error',
-							message: 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.',
-						});
-						throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 					}
+					throw new Error('e2ee_unsupported_message_type');
+				} catch (error) {
+					commit('SET_REALTIME_NOTICE', {
+						type: 'error',
+						message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
+					});
+					throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 				}
 			}
 
@@ -719,9 +721,20 @@ export default {
 			return { encrypted: false };
 		},
 
-        retryPrivateMessage({ state, commit }, { peerUid, frontId }) {
-            const item = (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
+        async retryPrivateMessage({ state, commit, rootGetters }, { peerUid, frontId }) {
+            const pending = () => (state.conversations[peerUid] || []).find((m) => m.frontId === frontId && !m.uid);
+            const original = pending();
+            if (!original?.outgoing || !['error','uncertain'].includes(original.status)) return;
+            if (await confirmedConversationMode(peerUid) !== 'plaintext') {
+                // An old plaintext attempt must never be resent after a mode
+                // change, or converted into a second delivery of uncertain text.
+                throw new Error('Режим защиты изменился. Проверьте историю разговора перед новой отправкой.');
+            }
+            const item = pending();
             if (!item?.outgoing || !['error','uncertain'].includes(item.status)) return;
+            if (!item.outgoing.sender?.uid || String(rootGetters.getUser?.uid) !== String(item.outgoing.sender.uid)) {
+                throw new Error('Сессия отправителя изменилась.');
+            }
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }
