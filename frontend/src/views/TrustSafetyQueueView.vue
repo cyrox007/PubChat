@@ -4,118 +4,61 @@
 			<div>
 				<span class="eyebrow">Trust & Safety</span>
 				<h1>Очередь жалоб платформы</h1>
-				<p>Platform-level разбор отделён от модерации конкретного пространства. Evidence открывается только после claim и каждое открытие аудируется.</p>
+				<p>Разбор жалоб платформы, отдельно от модерации пространств.</p>
 			</div>
-			<div class="hero-note"><i class="fas fa-shield-halved"></i><span>Смотрите только тот материал, который был пожалован. Эта очередь не даёт произвольного доступа к личной переписке.</span></div>
+			<div class="hero-note"><i class="fas fa-shield-halved"></i><span>Только пожалованный материал после claim. Каждый просмотр аудируется; доступа к истории личной переписки нет.</span></div>
 		</header>
 
-		<ModerationLexiconPanel />
 
-		<section class="filters" aria-label="Фильтры очереди">
-			<label>Статус<select v-model="filters.status" @change="loadQueue"><option value="">Активные</option><option value="triage">Новые</option><option value="in_review">В работе</option><option value="escalated">Эскалация</option></select></label>
-			<label>Приоритет<select v-model="filters.priority" @change="loadQueue"><option value="">Любой</option><option value="high">Высокий</option><option value="normal">Обычный</option><option value="low">Низкий</option></select></label>
-			<label>Назначение<select v-model="filters.assigned" @change="loadQueue"><option value="any">Все</option><option value="unassigned">Свободные</option><option value="mine">Мои</option></select></label>
-			<button class="ui-button ui-button--ghost" type="button" :disabled="loading" @click="refreshAll"><i class="fas fa-rotate"></i> Обновить</button>
+		<section class="queue-navigation" aria-label="Разделы жалоб">
+			<div class="queue-switch" role="group" aria-label="Активные жалобы или архив">
+				<button class="ui-button ui-button--ghost" type="button" :aria-pressed="!archive" @click="setArchive(false)">Активные жалобы</button>
+				<button class="ui-button ui-button--ghost" type="button" :aria-pressed="archive" @click="setArchive(true)">Архив жалоб</button>
+			</div>
+			<section class="filters" aria-label="Фильтры очереди">
+				<label>Статус<select v-model="filters.status" @change="applyQueueFilters"><template v-if="archive"><option value="resolved">Решено</option><option value="dismissed">Закрыто без действия</option></template><template v-else><option value="">Активные</option><option value="triage">Новые</option><option value="in_review">В работе</option><option value="escalated">Эскалация</option></template></select></label>
+				<label>Приоритет<select v-model="filters.priority" @change="applyQueueFilters"><option value="">Любой</option><option value="high">Высокий</option><option value="normal">Обычный</option><option value="low">Низкий</option></select></label>
+				<label>Категория<select v-model="filters.category" @change="applyQueueFilters"><option value="">Все категории</option><option v-for="(label, code) in categoryLabels" :key="code" :value="code">{{ label }}</option></select></label>
+				<label v-if="!archive">Назначение<select v-model="filters.assigned" @change="applyQueueFilters"><option value="any">Все</option><option value="unassigned">Свободные</option><option value="mine">Мои</option></select></label>
+				<button class="ui-button ui-button--ghost" type="button" :disabled="loading" @click="refreshAll"><i class="fas fa-rotate"></i> Обновить</button>
+			</section>
 		</section>
 
 		<section v-if="notice" class="notice" :class="`notice--${notice.type}`" role="status">{{ notice.message }}</section>
 
-		<section class="appeal-review operations-panel">
-			<header class="section-head">
-				<div><span class="eyebrow">Operations</span><h2>Состояние Trust & Safety</h2></div>
-				<span>Агрегаты за {{ operationsMetrics?.window_hours || 168 }} ч. без Account ID и содержимого жалоб</span>
-			</header>
-			<div v-if="metricsLoading" class="state state--compact">Считаем метрики…</div>
-			<div v-else-if="operationsMetrics" class="metric-grid">
-				<div class="metric-card"><strong>{{ operationsMetrics.queue.open_count }}</strong><span>активных жалоб</span><small>старейшая: {{ durationLabel(operationsMetrics.queue.oldest_age_seconds) }}</small></div>
-				<div class="metric-card"><strong>{{ durationLabel(operationsMetrics.queue.average_decision_seconds) }}</strong><span>среднее время решения</span><small>{{ operationsMetrics.queue.resolved_count }} решений в окне</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.appeals.overturn_rate_percent }}%</strong><span>overturn rate</span><small>апелляции, завершённые в окне</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.restrictions.active_automation_holds }}</strong><span>активных auto-hold</span><small>режим {{ automationModeLabel(operationsMetrics.automation.mode) }} · {{ operationsMetrics.automation.hold_minutes }} мин. · ≥{{ operationsMetrics.automation.min_high_signals }} high signals</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.automation.calibration.data_ready ? 'готово' : 'сбор данных' }}</strong><span>калибровка protective holds</span><small>{{ calibrationSummaryLabel(operationsMetrics.automation.calibration) }}</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.ai.outcome_counts.accepted || 0 }} / {{ operationsMetrics.ai.outcome_counts.modified || 0 }} / {{ operationsMetrics.ai.outcome_counts.rejected || 0 }}</strong><span>AI: принято / изменено / отклонено</span><small>AI остаётся advisory-only</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.abuse_signals.open_count }}</strong><span>открытых abuse signals</span><small>{{ operationsMetrics.abuse_signals.status_counts.dismissed || 0 }} dismissed в окне</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.media_retention.due_count }}</strong><span>evidence ждёт expiry</span><small>{{ operationsMetrics.media_retention.purged_count }} очищено · app policy {{ operationsMetrics.media_retention.removed_retention_days }} дн.</small></div>
-				<div class="metric-card"><strong>{{ operationsMetrics.media_retention.storage_lifecycle.aligned ? 'согласовано' : 'не подтверждено' }}</strong><span>backup / snapshot retention</span><small>{{ storageLifecycleLabel(operationsMetrics.media_retention.storage_lifecycle) }}</small></div>
-			</div>
-		</section>
-
-		<section class="appeal-review">
-			<header class="section-head">
-				<div><span class="eyebrow">Abuse signals</span><h2>Поведенческие сигналы</h2></div>
-				<span>{{ abuseSignals.length }} открытых · human labels калибруют shadow policy; shadow не ограничивает пользователей</span>
-			</header>
-			<div v-if="signalsLoading" class="state state--compact">Загружаем сигналы…</div>
-			<div v-else-if="!abuseSignals.length" class="state state--compact"><strong>Открытых сигналов нет</strong><span>Rate-limit и burst-detectors появятся здесь только после достижения порогов.</span></div>
-			<div v-else class="restriction-history">
-				<article v-for="signal in abuseSignals" :key="signal.uid" class="restriction-row">
-					<div>
-						<strong>{{ abuseSignalLabel(signal.signal_type) }} · {{ abuseSeverityLabel(signal.severity) }}</strong>
-						<span>{{ abuseSurfaceLabel(signal.surface) }} · {{ signal.observed_count }} событий/получателей за {{ abuseWindowLabel(signal.window_seconds) }}</span>
-						<small>Account {{ signal.account_uid }} · {{ formatDate(signal.last_seen_at) }}</small>
-					</div>
-					<div class="review-actions">
-						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'reviewed', 'true_positive')">Подтвердить спам</button>
-						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'dismissed', 'false_positive')">Ложное срабатывание</button>
-						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'reviewed', 'unclear')">Неясно</button>
-					</div>
-				</article>
-			</div>
-		</section>
-
-		<section class="appeal-review">
-			<header class="section-head">
-				<div><span class="eyebrow">Appeals</span><h2>Апелляции на platform-ограничения</h2></div>
-				<span>{{ restrictionAppeals.length }} ожидают решения</span>
-			</header>
-			<div class="appeal-workspace">
-				<div class="appeal-list">
-					<div v-if="appealsLoading" class="state state--compact">Загружаем апелляции…</div>
-					<div v-else-if="!restrictionAppeals.length" class="state state--compact"><strong>Нет ожидающих апелляций</strong><span>Новые обращения появятся здесь.</span></div>
-					<button v-for="appeal in restrictionAppeals" :key="appeal.uid" type="button" class="appeal-card" :class="{ active: selectedAppeal?.uid === appeal.uid }" @click="selectAppeal(appeal)">
-						<strong>{{ capabilityLabel(appeal.restriction?.capability) }}</strong>
-						<span>{{ appeal.reviewer_account_uid ? 'В работе' : 'Свободна' }} · {{ formatDate(appeal.created_at) }}</span>
-					</button>
-				</div>
-				<div class="appeal-detail">
-					<div v-if="!selectedAppeal" class="state state--compact"><i class="fas fa-scale-balanced"></i><strong>Выберите апелляцию</strong></div>
-					<template v-else>
-						<div class="appeal-detail-head"><div><strong>{{ capabilityLabel(selectedAppeal.restriction?.capability) }}</strong><span>{{ selectedAppeal.restriction?.public_explanation }}</span></div><span class="status-pill">{{ selectedAppeal.reviewer_account_uid ? 'В работе' : 'Ожидает claim' }}</span></div>
-						<p class="appeal-body">{{ selectedAppeal.body }}</p>
-						<small>Ограничение: {{ selectedAppeal.restriction?.scope_type === 'space' ? 'пространство' : 'вся платформа' }} · {{ selectedAppeal.restriction?.expires_at ? `до ${formatDate(selectedAppeal.restriction.expires_at)}` : 'без срока' }}</small>
-						<div class="review-actions">
-							<button v-if="!selectedAppeal.reviewer_account_uid" class="ui-button" type="button" :disabled="busy" @click="claimRestrictionAppeal">Взять апелляцию</button>
-							<button v-else-if="ownsSelectedAppeal" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="releaseRestrictionAppeal">Освободить</button>
-						</div>
-						<form v-if="ownsSelectedAppeal" class="appeal-decision" @submit.prevent="resolveRestrictionAppeal">
-							<label>Решение<select v-model="appealDecision.decision"><option value="uphold">Оставить ограничение</option><option value="overturn">Отменить ограничение</option></select></label>
-							<label>Обоснование<textarea v-model.trim="appealDecision.resolution" maxlength="4000" rows="3" required placeholder="Объясните результат независимого пересмотра. Это увидит пользователь."></textarea></label>
-							<button class="ui-button" type="submit" :disabled="busy || appealDecision.resolution.length < 3">Завершить пересмотр</button>
-						</form>
-					</template>
-				</div>
-			</div>
-		</section>
-
 		<div class="workspace">
-			<section class="queue-panel">
-				<div v-if="loading" class="state">Загружаем очередь…</div>
-				<div v-else-if="!reports.length" class="state"><strong>Очередь пуста</strong><span>По выбранным фильтрам активных жалоб нет.</span></div>
-				<button v-for="report in reports" :key="report.uid" type="button" class="report-card" :class="{ active: selected?.uid === report.uid }" @click="selectReport(report)">
-					<span class="priority" :class="`priority--${report.priority}`">{{ priorityLabel(report.priority) }}</span>
-					<span class="report-copy"><strong>{{ categoryLabel(report.category) }}</strong><span>{{ sourceLabel(report.source_type) }} · {{ report.target?.display_name || report.target?.handle || 'Account' }}</span><small>{{ statusLabel(report.status) }} · {{ formatDate(report.created_at) }}</small></span>
-					<i class="fas fa-chevron-right"></i>
-				</button>
+			<section class="queue-panel" aria-label="Список жалоб" :aria-busy="loading">
+				<div v-if="loading" class="state" role="status">Загружаем очередь…</div>
+				<div v-else-if="queueError" class="state" role="alert"><strong>{{ queueError }}</strong><button v-if="canModerate" class="ui-button ui-button--ghost" type="button" @click="loadQueue()">Повторить</button></div>
+				<template v-else>
+					<p class="queue-count" role="status">Найдено: <strong>{{ total }}</strong><span v-if="reports.length"> · {{ offset + 1 }}–{{ offset + reports.length }}</span></p>
+					<div v-if="!reports.length" class="state"><strong>{{ archive ? 'Архив пуст' : 'Очередь пуста' }}</strong><span>По выбранным фильтрам жалоб нет.</span></div>
+					<button v-for="report in reports" :key="report.uid" type="button" class="report-card" :class="{ active: selected?.uid === report.uid }" :aria-current="selected?.uid === report.uid ? 'true' : undefined" @click="selectReport(report)">
+						<span class="priority" :class="`priority--${report.priority}`">{{ priorityLabel(report.priority) }}</span>
+						<span class="report-copy"><strong>{{ categoryLabel(report.category) }}</strong><span>{{ sourceLabel(report.source_type) }} · {{ report.target?.display_name || report.target?.handle || 'Account' }}</span><small>{{ statusLabel(report.status) }}<template v-if="!archive"> · {{ assignmentLabel(report) }}</template></small><small>{{ archive ? 'Закрыто: ' + formatDate(report.resolved_at || report.updated_at) : 'В очереди: ' + queueAgeLabel(report.created_at) }}</small></span>
+						<i class="fas fa-chevron-right" aria-hidden="true"></i>
+					</button>
+					<nav v-if="total > pageSize" class="queue-pagination" aria-label="Страницы жалоб">
+						<button class="ui-button ui-button--ghost" type="button" :disabled="offset === 0" @click="changePage(-1)">Назад</button>
+						<button class="ui-button ui-button--ghost" type="button" :disabled="offset + reports.length >= total" @click="changePage(1)">Далее</button>
+					</nav>
+				</template>
 			</section>
 
 			<section class="review-panel">
-				<div v-if="!selected" class="state state--review"><i class="fas fa-shield"></i><strong>Выберите жалобу</strong><span>Evidence не загружается до того, как вы возьмёте жалобу в работу.</span></div>
+				<div v-if="!selected" class="state state--review"><i class="fas fa-shield"></i><strong>Выберите жалобу</strong><span>{{ archive ? 'В архиве можно просмотреть только итог жалобы.' : 'Evidence не загружается до того, как вы возьмёте жалобу в работу.' }}</span></div>
 				<template v-else>
 					<header class="review-head">
-						<div><span class="eyebrow">{{ sourceLabel(selected.source_type) }}</span><h2>{{ categoryLabel(selected.category) }}</h2><p>{{ selected.description || 'Без комментария пользователя.' }}</p></div>
+						<div><span class="eyebrow">{{ sourceLabel(selected.source_type) }}</span><h2>{{ categoryLabel(selected.category) }}</h2><p v-if="selectedOpen">{{ selected.description || 'Без комментария пользователя.' }}</p></div>
 						<span class="status-pill">{{ statusLabel(selected.status) }}</span>
 					</header>
 
-					<div class="review-actions">
+					<section v-if="!selectedOpen" class="decision archive-summary">
+						<h3>Итог жалобы</h3><span>Закрытая жалоба · только просмотр</span>
+						<p>{{ selected.public_explanation || 'Пояснение отсутствует.' }}</p>
+						<small>{{ formatDate(selected.resolved_at || selected.updated_at) }}</small>
+					</section>
+					<div v-if="selectedOpen" class="review-actions">
 						<button v-if="!selected.assigned_to_account_uid" class="ui-button" type="button" :disabled="busy" @click="claim">Взять в работу</button>
 						<button v-else-if="ownsSelected && selected.status === 'in_review'" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="release">Освободить</button>
 						<button v-if="ownsSelected" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="loadEvidence">Показать evidence</button>
@@ -234,6 +177,85 @@
 				</template>
 			</section>
 		</div>
+
+		<ModerationLexiconPanel />
+		<section class="appeal-review operations-panel">
+			<header class="section-head">
+				<div><span class="eyebrow">Operations</span><h2>Состояние Trust & Safety</h2></div>
+				<span>Агрегаты за {{ operationsMetrics?.window_hours || 168 }} ч. без Account ID и содержимого жалоб</span>
+			</header>
+			<div v-if="metricsLoading" class="state state--compact">Считаем метрики…</div>
+			<div v-else-if="operationsMetrics" class="metric-grid">
+				<div class="metric-card"><strong>{{ operationsMetrics.queue.open_count }}</strong><span>активных жалоб</span><small>старейшая: {{ durationLabel(operationsMetrics.queue.oldest_age_seconds) }}</small></div>
+				<div class="metric-card"><strong>{{ durationLabel(operationsMetrics.queue.average_decision_seconds) }}</strong><span>среднее время решения</span><small>{{ operationsMetrics.queue.resolved_count }} решений в окне</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.appeals.overturn_rate_percent }}%</strong><span>overturn rate</span><small>апелляции, завершённые в окне</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.restrictions.active_automation_holds }}</strong><span>активных auto-hold</span><small>режим {{ automationModeLabel(operationsMetrics.automation.mode) }} · {{ operationsMetrics.automation.hold_minutes }} мин. · ≥{{ operationsMetrics.automation.min_high_signals }} high signals</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.automation.calibration.data_ready ? 'готово' : 'сбор данных' }}</strong><span>калибровка protective holds</span><small>{{ calibrationSummaryLabel(operationsMetrics.automation.calibration) }}</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.ai.outcome_counts.accepted || 0 }} / {{ operationsMetrics.ai.outcome_counts.modified || 0 }} / {{ operationsMetrics.ai.outcome_counts.rejected || 0 }}</strong><span>AI: принято / изменено / отклонено</span><small>AI остаётся advisory-only</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.abuse_signals.open_count }}</strong><span>открытых abuse signals</span><small>{{ operationsMetrics.abuse_signals.status_counts.dismissed || 0 }} dismissed в окне</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.media_retention.due_count }}</strong><span>evidence ждёт expiry</span><small>{{ operationsMetrics.media_retention.purged_count }} очищено · app policy {{ operationsMetrics.media_retention.removed_retention_days }} дн.</small></div>
+				<div class="metric-card"><strong>{{ operationsMetrics.media_retention.storage_lifecycle.aligned ? 'согласовано' : 'не подтверждено' }}</strong><span>backup / snapshot retention</span><small>{{ storageLifecycleLabel(operationsMetrics.media_retention.storage_lifecycle) }}</small></div>
+			</div>
+		</section>
+
+		<section class="appeal-review">
+			<header class="section-head">
+				<div><span class="eyebrow">Abuse signals</span><h2>Поведенческие сигналы</h2></div>
+				<span>{{ abuseSignals.length }} открытых · human labels калибруют shadow policy; shadow не ограничивает пользователей</span>
+			</header>
+			<div v-if="signalsLoading" class="state state--compact">Загружаем сигналы…</div>
+			<div v-else-if="!abuseSignals.length" class="state state--compact"><strong>Открытых сигналов нет</strong><span>Rate-limit и burst-detectors появятся здесь только после достижения порогов.</span></div>
+			<div v-else class="restriction-history">
+				<article v-for="signal in abuseSignals" :key="signal.uid" class="restriction-row">
+					<div>
+						<strong>{{ abuseSignalLabel(signal.signal_type) }} · {{ abuseSeverityLabel(signal.severity) }}</strong>
+						<span>{{ abuseSurfaceLabel(signal.surface) }} · {{ signal.observed_count }} событий/получателей за {{ abuseWindowLabel(signal.window_seconds) }}</span>
+						<small>Account {{ signal.account_uid }} · {{ formatDate(signal.last_seen_at) }}</small>
+					</div>
+					<div class="review-actions">
+						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'reviewed', 'true_positive')">Подтвердить спам</button>
+						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'dismissed', 'false_positive')">Ложное срабатывание</button>
+						<button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="reviewSignal(signal, 'reviewed', 'unclear')">Неясно</button>
+					</div>
+				</article>
+			</div>
+		</section>
+
+		<section class="appeal-review">
+			<header class="section-head">
+				<div><span class="eyebrow">Appeals</span><h2>Апелляции на platform-ограничения</h2></div>
+				<span>{{ restrictionAppeals.length }} ожидают решения</span>
+			</header>
+			<div class="appeal-workspace">
+				<div class="appeal-list">
+					<div v-if="appealsLoading" class="state state--compact">Загружаем апелляции…</div>
+					<div v-else-if="!restrictionAppeals.length" class="state state--compact"><strong>Нет ожидающих апелляций</strong><span>Новые обращения появятся здесь.</span></div>
+					<button v-for="appeal in restrictionAppeals" :key="appeal.uid" type="button" class="appeal-card" :class="{ active: selectedAppeal?.uid === appeal.uid }" @click="selectAppeal(appeal)">
+						<strong>{{ capabilityLabel(appeal.restriction?.capability) }}</strong>
+						<span>{{ appeal.reviewer_account_uid ? 'В работе' : 'Свободна' }} · {{ formatDate(appeal.created_at) }}</span>
+					</button>
+				</div>
+				<div class="appeal-detail">
+					<div v-if="!selectedAppeal" class="state state--compact"><i class="fas fa-scale-balanced"></i><strong>Выберите апелляцию</strong></div>
+					<template v-else>
+						<div class="appeal-detail-head"><div><strong>{{ capabilityLabel(selectedAppeal.restriction?.capability) }}</strong><span>{{ selectedAppeal.restriction?.public_explanation }}</span></div><span class="status-pill">{{ selectedAppeal.reviewer_account_uid ? 'В работе' : 'Ожидает claim' }}</span></div>
+						<p class="appeal-body">{{ selectedAppeal.body }}</p>
+						<small>Ограничение: {{ selectedAppeal.restriction?.scope_type === 'space' ? 'пространство' : 'вся платформа' }} · {{ selectedAppeal.restriction?.expires_at ? `до ${formatDate(selectedAppeal.restriction.expires_at)}` : 'без срока' }}</small>
+						<div class="review-actions">
+							<button v-if="!selectedAppeal.reviewer_account_uid" class="ui-button" type="button" :disabled="busy" @click="claimRestrictionAppeal">Взять апелляцию</button>
+							<button v-else-if="ownsSelectedAppeal" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="releaseRestrictionAppeal">Освободить</button>
+						</div>
+						<form v-if="ownsSelectedAppeal" class="appeal-decision" @submit.prevent="resolveRestrictionAppeal">
+							<label>Решение<select v-model="appealDecision.decision"><option value="uphold">Оставить ограничение</option><option value="overturn">Отменить ограничение</option></select></label>
+							<label>Обоснование<textarea v-model.trim="appealDecision.resolution" maxlength="4000" rows="3" required placeholder="Объясните результат независимого пересмотра. Это увидит пользователь."></textarea></label>
+							<button class="ui-button" type="submit" :disabled="busy || appealDecision.resolution.length < 3">Завершить пересмотр</button>
+						</form>
+					</template>
+				</div>
+			</div>
+		</section>
+
+
 	</main>
 </template>
 
@@ -271,15 +293,24 @@ const aiBusy = ref(false);
 const mediaRecords = ref([]);
 const mediaBusy = ref(false);
 const mediaReason = ref('Reported attachment requires moderator review.');
-const filters = reactive({ status: '', priority: '', assigned: 'any' });
+const filters = reactive({ status: '', priority: '', category: '', assigned: 'any' });
+const archive = ref(false);
+let activeFilters = { ...filters };
+let archiveFilters = { status: 'resolved', priority: '', category: '', assigned: 'any' };
+const pageSize = 20;
+const offset = ref(0);
+const total = ref(0);
+const queueError = ref('');
 const decision = reactive({ status: 'resolved', resolution_code: 'handled', public_explanation: '' });
 const restriction = reactive({ capability: '', scope_type: 'platform', duration: '1440', reason_code: '', public_explanation: '' });
 const appealDecision = reactive({ decision: 'uphold', resolution: '' });
 
 const releasingUid = ref(null);
-const canModerate = computed(() => ['moderator','admin','superadmin'].includes(store.getters.getUser?.global_role));
+const currentRole = computed(() => store.getters.getUser?.global_role || null);
+const canModerate = computed(() => ['moderator','admin','superadmin'].includes(currentRole.value));
 const currentAccountUid = computed(() => store.getters.getAccount?.uid || store.getters.getUser?.uid || null);
-const ownsSelected = computed(() => Boolean(selected.value?.assigned_to_account_uid && selected.value.assigned_to_account_uid === currentAccountUid.value && ['in_review', 'escalated'].includes(selected.value.status) && selected.value.uid !== releasingUid.value && canModerate.value));
+const selectedOpen = computed(() => !archive.value && ['triage', 'in_review', 'escalated'].includes(selected.value?.status));
+const ownsSelected = computed(() => Boolean(selectedOpen.value && selected.value?.assigned_to_account_uid && selected.value.assigned_to_account_uid === currentAccountUid.value && ['in_review', 'escalated'].includes(selected.value.status) && selected.value.uid !== releasingUid.value && canModerate.value));
 const ownsSelectedAppeal = computed(() => Boolean(selectedAppeal.value?.reviewer_account_uid && selectedAppeal.value.reviewer_account_uid === currentAccountUid.value));
 const evidenceMediaFiles = computed(() => Array.isArray(evidence.value?.message?.media_metadata?.files) ? evidence.value.message.media_metadata.files : []);
 const mediaRecordFor = (index) => mediaRecords.value.find((item) => item.attachment_index === index) || null;
@@ -292,7 +323,7 @@ const flash = (message, type = 'success') => {
 const caseScope = createModerationCaseScope();
 const caseKey = computed(() => selected.value?.uid ? JSON.stringify([selected.value.uid, currentAccountUid.value, store.getters.getUser?.global_role, selected.value.assigned_to_account_uid, selected.value.status, selected.value.target?.account_uid]) : null);
 const captureCase = (requireClaim = true) => {
-  const token = canModerate.value ? caseScope.capture(requireClaim) : null;
+  const token = canModerate.value && selectedOpen.value ? caseScope.capture(requireClaim) : null;
   return token ? { ...token, uid: selected.value.uid, targetUid: selected.value?.target?.account_uid } : null;
 };
 const isCurrentCase = token => caseScope.accepts(token);
@@ -324,6 +355,7 @@ const handleCaseError = (token, error) => {
   return true;
 };
 let queueGeneration = 0;
+let queueController = null;
 let scopeMounted = true;
 const queueParams = () => Object.fromEntries(Object.entries(filters).filter(([, value]) => value));
 const loadCapabilities = async () => {
@@ -333,20 +365,67 @@ const loadCapabilities = async () => {
 		if (!restrictionCapabilities.value.includes(restriction.capability)) restriction.capability = restrictionCapabilities.value[0] || '';
 	} catch { restrictionCapabilities.value = []; }
 };
+const invalidateQueue = () => {
+  queueGeneration++;
+  queueController?.abort();
+  queueController = null;
+  reports.value = [];
+  total.value = 0;
+  selected.value = null;
+  queueError.value = '';
+};
 const loadQueue = async () => {
-  if (!scopeMounted || !canModerate.value) return;
+  if (!scopeMounted || !canModerate.value || !currentAccountUid.value) return;
   const generation = ++queueGeneration;
-	loading.value = true;
-	try {
-		const response = await ModerationService.trustSafetyQueue({ ...queueParams(), limit: 100 });
+  queueController?.abort();
+  const controller = new AbortController();
+  queueController = controller;
+  loading.value = true;
+  queueError.value = '';
+  try {
+    const response = await ModerationService.trustSafetyQueue({ ...queueParams(), limit: pageSize, offset: offset.value }, controller.signal);
     if (generation !== queueGeneration) return;
-		reports.value = response.data.reports || [];
-		if (selected.value) selected.value = reports.value.find((item) => item.uid === selected.value.uid) || null;
-	} catch (error) {
+    const items = response.data.reports || [];
+    const count = response.data.pagination?.total;
+    if (!Array.isArray(items) || !Number.isSafeInteger(count) || count < 0) throw new Error('Invalid queue response');
+    // A concurrent decision can empty the last page. Recover to the last
+    // valid offset; never show an impossible page range or stale selected case.
+    if (!items.length && offset.value > 0) {
+      offset.value = Math.max(0, Math.min(offset.value - pageSize, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize));
+      selected.value = null;
+      await loadQueue();
+      return;
+    }
+    reports.value = items;
+    total.value = count;
+    if (selected.value) selected.value = reports.value.find((item) => item.uid === selected.value.uid) || null;
+  } catch (error) {
     if (generation !== queueGeneration) return;
-    if ([401,403].includes(error.response?.status)) { reports.value = []; selected.value = null; }
-		flash(error.response?.status === 403 ? 'Нет platform Trust & Safety permission.' : 'Не удалось загрузить очередь.', 'error');
-	} finally { if (generation === queueGeneration) loading.value = false; }
+    reports.value = [];
+    total.value = 0;
+    selected.value = null;
+    queueError.value = [401, 403].includes(error.response?.status) ? 'Нет доступа к очереди платформы.' : 'Не удалось загрузить очередь.';
+  } finally {
+    if (generation === queueGeneration) { loading.value = false; queueController = null; }
+  }
+};
+const applyQueueFilters = () => { invalidateQueue(); offset.value = 0; return loadQueue(); };
+const setArchive = value => {
+  if (archive.value === value) return;
+  if (archive.value) archiveFilters = { ...filters };
+  else activeFilters = { ...filters };
+  archive.value = value;
+  // Closing a report clears the claim server-side. The archive has no
+  // assignee filter and cannot pretend to show previously owned cases.
+  Object.assign(filters, value ? archiveFilters : activeFilters);
+  return applyQueueFilters();
+};
+const changePage = direction => {
+  const next = offset.value + direction * pageSize;
+  if (loading.value || next < 0 || next >= total.value) return;
+  invalidateQueue();
+  offset.value = next;
+  return loadQueue();
 };
 const loadRestrictionAppeals = async () => {
 	appealsLoading.value = true;
@@ -625,6 +704,7 @@ const claim = async () => {
     const claimed = captureCase();
     if (claimed) await Promise.all([loadAudit(claimed), loadTargetRestrictions(claimed), loadAIAssessments(claimed)]);
     if (isCurrentCase(claimed)) flash('Жалоба закреплена за вами.');
+    await loadQueue();
   } catch (error) {
     if (handleCaseError(token, error)) flash(error.response?.data?.detail?.error_type === 'trust_safety_report_already_claimed' ? 'Жалобу уже взял другой модератор.' : 'Не удалось взять жалобу.', 'error');
     await loadQueue();
@@ -640,7 +720,7 @@ const release = async () => {
   try {
     const response = await ModerationService.releaseTrustSafetyReport(token.uid);
     if (replaceSelected(response.data.report, releaseToken)) flash('Жалоба возвращена в общую очередь.');
-    else await loadQueue();
+    await loadQueue();
   } catch (error) {
     if (handleCaseError(releaseToken, error)) { loseCase(releaseToken); flash('Не удалось освободить жалобу.', 'error'); }
     await loadQueue();
@@ -740,8 +820,13 @@ const decide = async () => {
 watch([caseKey, ownsSelected], ([key, claimed]) => {
   if (caseScope.select(key, claimed)) clearCaseData();
 }, { flush: 'sync' });
-watch(canModerate, allowed => { if (!allowed) { queueGeneration++; reports.value = []; selected.value = null; } }, { flush: 'sync' });
-onBeforeUnmount(() => { scopeMounted = false; caseScope.select(null, false); queueGeneration++; });
+watch([currentAccountUid, currentRole], () => {
+  invalidateQueue();
+  offset.value = 0;
+  if (scopeMounted && canModerate.value && currentAccountUid.value) loadQueue();
+  else { loading.value = false; queueError.value = 'Нет доступа к очереди платформы.'; }
+}, { flush: 'sync' });
+onBeforeUnmount(() => { scopeMounted = false; invalidateQueue(); caseScope.select(null, false); });
 
 watch(() => decision.status, (value) => { if (value === 'escalated') decision.resolution_code = 'needs_platform_action'; else if (decision.resolution_code === 'needs_platform_action') decision.resolution_code = value === 'dismissed' ? 'no_violation' : 'handled'; });
 watch(() => selected.value?.source_space_uid, (value) => { if (!value && restriction.scope_type === 'space') restriction.scope_type = 'platform'; });
@@ -766,7 +851,13 @@ const abuseWindowLabel = (seconds) => seconds % 60 === 0 ? `${Math.round(seconds
 const priorityLabel = (value) => ({ high: 'Высокий', normal: 'Обычный', low: 'Низкий' }[value] || value);
 const statusLabel = (value) => ({ triage: 'Новая', in_review: 'В работе', escalated: 'Эскалация', resolved: 'Решено', dismissed: 'Закрыто' }[value] || value);
 const sourceLabel = (value) => ({ persona: 'Профиль', messenger_message: 'Личное сообщение', space_message: 'Сообщение пространства' }[value] || value);
-const categoryLabel = (value) => ({ spam: 'Спам', harassment: 'Преследование', sexual: 'Сексуальный контент', violence: 'Угрозы / насилие', privacy: 'Приватность', impersonation: 'Выдача себя за другого', fraud: 'Мошенничество', hate: 'Ненависть / травля группы', self_harm: 'Риск самоповреждения', minor_safety: 'Безопасность несовершеннолетних', other: 'Другое' }[value] || value);
+const categoryLabels = { spam: 'Спам', harassment: 'Преследование', sexual: 'Сексуальный контент', violence: 'Угрозы / насилие', privacy: 'Приватность', impersonation: 'Выдача себя за другого', fraud: 'Мошенничество', hate: 'Ненависть / травля группы', self_harm: 'Риск самоповреждения', minor_safety: 'Безопасность несовершеннолетних', other: 'Другое' };
+const categoryLabel = value => categoryLabels[value] || value;
+const assignmentLabel = report => !report.assigned_to_account_uid ? 'Свободна' : report.assigned_to_account_uid === currentAccountUid.value ? 'Моя' : 'Другой модератор';
+const queueAgeLabel = value => {
+  const date = new Date(value && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value + 'Z' : value);
+  return value && Number.isFinite(date.getTime()) ? durationLabel((Date.now() - date.getTime()) / 1000) : '—';
+};
 const capabilityLabel = (value) => ({ 'messenger.send': 'Отправка личных сообщений', 'space.chat.send': 'Сообщения в пространствах', 'media.upload': 'Загрузка медиа' }[value] || value);
 const aiSeverityLabel = (value) => ({ low: 'Низкий риск', medium: 'Средний риск', high: 'Высокий риск', critical: 'Критический риск' }[value] || value);
 const aiActionLabel = (value) => ({ none: 'без санкции', temporary_restriction: 'временное ограничение' }[value] || value);
@@ -791,4 +882,6 @@ onMounted(async () => { await Promise.all([loadQueue(), loadCapabilities(), load
 <style scoped>
 .ts-shell{display:grid;gap:var(--ui-space-5);padding-bottom:var(--ui-space-8)}.ts-hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(15rem,22rem);gap:var(--ui-space-5);padding:clamp(1.25rem,4vw,2.3rem);border:1px solid var(--ui-border);border-radius:var(--ui-radius-xl);background:linear-gradient(135deg,var(--ui-surface),var(--ui-primary-soft))}.eyebrow{color:var(--ui-primary);font-size:var(--ui-text-xs);font-weight:800;letter-spacing:.08em;text-transform:uppercase}.ts-hero h1,.review-head h2,.section-head h2{margin:.3rem 0 0}.ts-hero p,.review-head p{color:var(--ui-text-muted);line-height:1.55}.hero-note{align-self:center;display:flex;gap:.7rem;padding:1rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-lg);background:var(--ui-surface);color:var(--ui-text-muted);line-height:1.45}.hero-note i{color:var(--ui-primary)}.filters{display:flex;gap:.75rem;align-items:end;flex-wrap:wrap}.filters label,.decision label,.restriction-form label,.revoke-form label,.appeal-decision label{display:grid;gap:.35rem;color:var(--ui-text-muted);font-size:var(--ui-text-sm)}select,textarea,input{border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface);color:var(--ui-text);padding:.65rem .75rem}.workspace{display:grid;grid-template-columns:minmax(17rem,25rem) minmax(0,1fr);gap:var(--ui-space-4);align-items:start}.queue-panel,.review-panel{display:grid;gap:.65rem}.review-panel{min-height:24rem;padding:var(--ui-space-4);border:1px solid var(--ui-border);border-radius:var(--ui-radius-xl);background:var(--ui-surface)}.report-card{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:.7rem;width:100%;padding:.8rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-lg);background:var(--ui-surface);color:var(--ui-text);text-align:left;cursor:pointer}.report-card.active{border-color:var(--ui-primary);box-shadow:0 0 0 2px var(--ui-primary-soft)}.report-copy{min-width:0;display:grid;gap:.15rem}.report-copy span,.report-copy small{color:var(--ui-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.priority{padding:.2rem .45rem;border-radius:var(--ui-radius-pill);font-size:.65rem;font-weight:800}.priority--high{background:var(--ui-danger-soft);color:var(--ui-danger)}.priority--normal{background:var(--ui-primary-soft);color:var(--ui-primary)}.priority--low{background:var(--ui-surface-muted);color:var(--ui-text-muted)}.review-head{display:flex;justify-content:space-between;gap:1rem}.review-head>div{min-width:0}.status-pill{align-self:start;padding:.3rem .6rem;border-radius:var(--ui-radius-pill);background:var(--ui-surface-muted);font-size:var(--ui-text-xs);font-weight:800}.review-actions{display:flex;gap:.5rem;flex-wrap:wrap}.evidence,.decision,.audit,.restriction-panel,.appeal-review,.ai-panel{display:grid;gap:.75rem;padding:1rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-lg);background:var(--ui-surface-muted)}.evidence header,.section-head{display:flex;justify-content:space-between;gap:1rem}.section-head h3{margin:.2rem 0 0}.section-head>span{max-width:18rem;color:var(--ui-text-muted);font-size:var(--ui-text-xs);text-align:right}.appeal-workspace{display:grid;grid-template-columns:minmax(15rem,22rem) minmax(0,1fr);gap:.75rem}.appeal-list,.appeal-detail{display:grid;gap:.5rem;align-content:start}.appeal-detail{min-height:9rem;padding:.75rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface)}.appeal-card{display:grid;gap:.2rem;padding:.7rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface);color:var(--ui-text);text-align:left;cursor:pointer}.appeal-card.active{border-color:var(--ui-primary)}.appeal-card span,.appeal-detail small,.appeal-detail-head span{color:var(--ui-text-muted);font-size:var(--ui-text-xs)}.appeal-detail-head{display:flex;justify-content:space-between;gap:.75rem}.appeal-detail-head>div{display:grid;gap:.2rem}.appeal-body{margin:.25rem 0;color:var(--ui-text);line-height:1.5;white-space:pre-wrap}.appeal-decision{display:grid;gap:.6rem;margin-top:.5rem}.message-evidence{padding:.8rem;border-radius:var(--ui-radius-md);background:var(--ui-surface)}.message-evidence p{white-space:pre-wrap;overflow-wrap:anywhere}.media-review{display:grid;gap:.6rem;padding:.75rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface)}.media-review__head,.media-review__item{display:flex;justify-content:space-between;gap:.75rem;align-items:center}.media-review__head span,.media-review__item span{color:var(--ui-text-muted);font-size:var(--ui-text-xs)}.media-review__item>div:first-child{display:grid;gap:.15rem}.media-review label{display:grid;gap:.35rem;color:var(--ui-text-muted);font-size:var(--ui-text-sm)}.decision-grid,.restriction-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}.restriction-form{display:grid;gap:.75rem}.action-note{display:flex;align-items:center;justify-content:space-between;gap:1rem}.action-note span{color:var(--ui-text-muted);font-size:var(--ui-text-xs);line-height:1.45}.restriction-history{display:grid;gap:.55rem;padding-top:.25rem}.restriction-history h4{margin:.25rem 0}.restriction-row{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.75rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface)}.restriction-row>div{display:grid;gap:.15rem}.restriction-row span,.restriction-row small{color:var(--ui-text-muted)}.revoke-form{display:grid;gap:.65rem;padding:.75rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface)}.revoke-form>div{display:flex;justify-content:flex-end;gap:.5rem}.audit-row{display:flex;justify-content:space-between;gap:1rem;padding:.45rem 0;border-bottom:1px solid var(--ui-border)}.state{display:grid;place-items:center;align-content:center;gap:.4rem;min-height:10rem;padding:1rem;color:var(--ui-text-muted);text-align:center}.state--review{min-height:20rem}.state--compact{min-height:7rem}.notice{padding:.75rem 1rem;border-radius:var(--ui-radius-md);background:var(--ui-success-soft);color:var(--ui-success)}.notice--error{background:var(--ui-danger-soft);color:var(--ui-danger)}.metric-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.65rem}.metric-card{display:grid;gap:.2rem;padding:.8rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface)}.metric-card strong{font-size:var(--ui-text-xl)}.metric-card span{font-weight:700}.metric-card small{color:var(--ui-text-muted)}
 @media(max-width:860px){.ts-hero,.workspace,.appeal-workspace{grid-template-columns:1fr}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.queue-panel{max-height:20rem;overflow:auto}.decision-grid,.restriction-grid{grid-template-columns:1fr}.section-head,.action-note{display:grid}.section-head>span{text-align:left;max-width:none}}@media(max-width:560px){.metric-grid{grid-template-columns:1fr}.filters>*{width:100%}.review-head,.appeal-detail-head{display:grid}.review-actions{display:grid}.review-actions .ui-button{width:100%}.restriction-row{align-items:stretch;display:grid}.revoke-form>div{display:grid}.action-note .ui-button{width:100%}}
+.ts-hero{padding:clamp(.9rem,2vw,1.3rem);gap:1rem}.ts-hero p{margin:.4rem 0}.hero-note{padding:.75rem}.queue-navigation{display:grid;gap:.75rem;min-width:0}.queue-switch,.queue-pagination{display:flex;gap:.5rem;flex-wrap:wrap}.queue-switch button[aria-pressed="true"]{border-color:var(--ui-primary);background:var(--ui-primary);color:var(--ui-primary-contrast)}.queue-switch button[aria-pressed="false"]{border-color:var(--ui-border);background:var(--ui-surface);color:var(--ui-text)}.queue-switch button:focus-visible{outline:2px solid var(--ui-primary);outline-offset:2px}.queue-count{margin:.25rem 0;color:var(--ui-text-muted);font-size:var(--ui-text-sm)}.queue-panel,.review-panel{min-width:0}.queue-pagination{justify-content:space-between}.archive-summary p{white-space:pre-wrap;overflow-wrap:anywhere}.review-head p{overflow-wrap:anywhere}
+@media(max-width:560px){.ts-shell{gap:1rem}.ts-hero{gap:.65rem}.ts-hero h1{font-size:clamp(1.25rem,5vw,1.5rem);line-height:1.2}.ts-hero p,.hero-note{font-size:var(--ui-text-sm);line-height:1.4}.hero-note{padding:.6rem}.queue-switch>*{flex:1;min-width:0}.queue-navigation .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}.queue-navigation .filters>*{min-width:0;width:100%}.queue-navigation .filters select{min-width:0;max-width:100%;width:100%}.queue-navigation .filters>button{grid-column:1/-1}}
 </style>

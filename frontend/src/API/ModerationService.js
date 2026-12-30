@@ -53,8 +53,8 @@ export default class ModerationService {
 		return $api.get('/trust-safety/v1/me/reports', { params });
 	}
 
-	static trustSafetyQueue(params = {}) {
-		return $api.get('/trust-safety/v1/queue', { params });
+	static trustSafetyQueue(params = {}, signal) {
+		return $api.get('/trust-safety/v1/queue', { params, signal });
 	}
 
 	static abuseSignals(params = {}) {
