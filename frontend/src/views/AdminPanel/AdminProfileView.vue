@@ -21,6 +21,7 @@
 				<div v-for="item in statCards" :key="item.label" class="stat-card ui-surface"><span>{{ item.label }}</span><strong>{{ item.value }}</strong></div>
 			</div>
 
+			<MediaQuotaPolicyPanel v-if="profile.account?.uid && profile.uid === route.params.uid" :account-uid="profile.account.uid" />
 			<div class="content-grid">
 				<section class="panel ui-surface">
 					<div class="panel-title"><div><h2>Профиль и доступ</h2><p>Основные данные и административные параметры.</p></div><button v-if="!editing" class="ui-button ui-button--secondary" @click="beginEdit"><i class="fas fa-pen"></i> Редактировать</button></div>
@@ -56,6 +57,7 @@
 <script setup>
 import { computed, defineComponent, h, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import MediaQuotaPolicyPanel from '@/components/AdminComponents/MediaQuotaPolicyPanel.vue';
 import ProfileService from '@/API/Admin/ProfileService';
 
 const Info = defineComponent({ props: { label: String, value: [String, Number], mono: Boolean }, setup(props) { return () => h('div', { class: 'detail-item' }, [h('dt', props.label), h('dd', { class: props.mono ? 'mono' : '' }, props.value || '—')]); } });

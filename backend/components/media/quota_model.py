@@ -1,5 +1,5 @@
 """Durable accounting for media reservations, separate from legacy uploads."""
-from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, ForeignKey, Identity, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import UUID
 
 from database import Database
@@ -53,4 +53,23 @@ class MediaUploadReservation(Database.Base):
             name="ck_media_reservation_closed",
         ),
         Index("ix_media_reservation_account_expiry", "account_uid", "status", "expires_at"),
+    )
+
+
+class MediaQuotaAudit(Database.Base):
+    """Append-only changes to quota configuration (not object access)."""
+
+    __tablename__ = "media_quota_audit"
+    uid = Column(BigInteger, Identity(), primary_key=True)
+    scope = Column(String(16), nullable=False)
+    actor_account_uid = Column(UUID(as_uuid=True), ForeignKey("accounts.uid", ondelete="SET NULL"), nullable=True)
+    target_account_uid = Column(UUID(as_uuid=True), ForeignKey("accounts.uid", ondelete="SET NULL"), nullable=True)
+    old_limit_bytes = Column(BigInteger, nullable=True)
+    new_limit_bytes = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+    __table_args__ = (
+        CheckConstraint("scope IN ('default', 'account')", name="ck_media_quota_audit_scope"),
+        CheckConstraint("scope <> 'default' OR target_account_uid IS NULL", name="ck_media_quota_audit_default"),
+        CheckConstraint("(old_limit_bytes IS NULL OR old_limit_bytes >= 0) AND (new_limit_bytes IS NULL OR new_limit_bytes >= 0)", name="ck_media_quota_audit_bytes"),
+        Index("ix_media_quota_audit_scope_target_uid", "scope", "target_account_uid", "uid"),
     )
