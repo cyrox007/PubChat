@@ -19,16 +19,16 @@ const spaceRequest = (promise) => promise.then((response) => {
 });
 
 export default class SpacesService {
-	static list(params = {}) {
-		return spaceRequest($api.get('/spaces/v1', { params }));
+	static list(params = {}, signal) {
+		return spaceRequest($api.get('/spaces/v1', { params, signal }));
 	}
 
 	static categories() {
 		return $api.get('/spaces/v1/categories');
 	}
 
-	static get(spaceUid) {
-		return spaceRequest($api.get(`/spaces/v1/${spaceUid}`));
+	static get(spaceUid, signal) {
+		return spaceRequest($api.get(`/spaces/v1/${spaceUid}`, { signal }));
 	}
 
 	static pulse(spaceUid) {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
     isViewingNotificationTarget,
-    shouldShowForegroundNotice,
+    shouldShowForegroundNotice, spaceReplyLocation,
 } from '../src/utils/notificationAttention.js';
 
 const spaceReply = { uid: 'space-reply:1', surface: 'space', roomUid: 'room-1' };
@@ -32,6 +32,9 @@ assert.equal(shouldShowForegroundNotice(dm, {
     ...visible, routeName: 'messenger', activeDialog: 'peer-2',
 }), true);
 
+assert.deepEqual(spaceReplyLocation('room-1', 'notice-1'), {name:'space', params:{uid:'room-1'}, query:{reply:'notice-1'}});
+assert.deepEqual(spaceReplyLocation('room-1', null), {name:'space', params:{uid:'room-1'}});
+
 const source = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const app = source('../src/App.vue');
 const webPush = source('../public/service-worker.js');
@@ -48,8 +51,10 @@ assert.match(toast, /deep: true/,
     'Vuex in-place notification pushes must trigger the toast observer');
 assert.doesNotMatch(app, /<ReplyNotifications\s*\/>/,
     'Do not mount the old duplicate notification overlay');
-assert.match(notificationView, /item\.kind === 'space_reply' \? 'space' : 'space-life'/,
-    'Clicking a direct reply must open the Space conversation, not its Life tab');
+assert.match(notificationView, /item\.kind === 'space_reply'\s*\? spaceReplyLocation\(item\.context_space_uid, item\.uid\)/,
+    'Clicking a direct reply must pass the durable recipient notification, not its Life tab');
+assert.match(toast, /spaceReplyLocation\(notice\.roomUid, notice\.uid\?\.startsWith\('space-reply:'\) \? notice\.serverNotificationUid : null\)/,
+    'Foreground reply uses the same opaque notification target, generic notices stay room-only');
 assert.match(store, /POLL_INTERVAL_MS = 30000/,
     'Foreground fallback updates should run within a reasonable interval');
 assert.match(store, /dispatch\('pollInbox'\)/,

@@ -84,6 +84,7 @@
 					>
 						{{ joining ? 'Отправляем…' : 'Подать заявку' }}
 					</button>
+                    <button v-if="accessGate.action === 'retry-reply'" type="button" class="ui-button" @click="retryReply">Повторить</button>
 					<button type="button" class="ui-button ui-button--ghost" @click="goToDiscovery">К пространствам</button>
 				</div>
 			</section>
@@ -97,10 +98,12 @@
 						<span>Можно начать разговор без формальностей.</span>
 					</div>
 
+                    <p v-if="replyOutsideWindow" class="reply-context-note" role="status">Показан ответ из уведомления отдельно от последних сообщений. Промежуточная история не загружена.</p>
 					<Message
 						v-for="msg in messages"
 						:key="msg.frontId || msg.uid || msg.tempId"
 						:message="msg"
+                        :highlighted="Boolean(currentReply && msg.uid === currentReply.uid)"
 						@reply="handleMessageReply"
                         @retry="handleRetryMessage"
 					/>
@@ -157,6 +160,8 @@ import { checkedChatJson, spaceWireMessage, assertPlaintextTextLength } from '@/
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
+import NotificationService from '@/API/NotificationService';
+import { mergeReplyTarget } from '@/utils/messageIdentity';
 import LeftSidebar from '@/components/LeftSidebar/index.vue';
 import RightSidebar from '@/components/RightSidebar/index.vue';
 import Message from '@/components/Message/ChatMessage.vue';
@@ -174,16 +179,30 @@ const accessGate = ref(null);
 const joining = ref(false);
 const messageComposer = ref(null);
 let loadGeneration = 0;
+let loadController = null;
+let focusedReply = null;
+let replyNeedsRefresh = false;
+const replyTarget = ref(null);
+const accountScope = computed(() => store.getters.getAccount?.uid || store.getters.getUser?.uid || null);
 
 const currentRoom = computed(() => store.getters['chat/getCurrentRoom']);
-const messages = computed(() => store.getters['chat/getMessages']);
-const messagesContainer = ref(null);
-const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messagesContainer, () => route.params.uid, () => messages.value);
-const connectedUsers = computed(() => store.getters['chat/getConnectedUsers']);
 const connectionState = computed(() => store.getters['chat/getConnectionState']);
+const isRealtimeReady = computed(() => connectionState.value === 'connected');
+const liveMessages = computed(() => store.getters['chat/getMessages']);
+const currentReply = computed(() => (
+    replyTarget.value?.account === accountScope.value
+    && replyTarget.value?.room === String(route.params.uid || '')
+    && replyTarget.value?.notification === route.query.reply
+    && currentRoom.value?.uid === replyTarget.value?.room
+    && isRealtimeReady.value
+) ? replyTarget.value.message : null);
+const messages = computed(() => mergeReplyTarget(liveMessages.value, currentReply.value));
+const replyOutsideWindow = computed(() => currentReply.value && !liveMessages.value.some(row => row.uid === currentReply.value.uid));
+const messagesContainer = ref(null);
+const { pinned, hasNew, onScroll, scrollToLatest, scrollToMessage } = useConversationScroll(messagesContainer, () => route.params.uid, () => messages.value);
+const connectedUsers = computed(() => store.getters['chat/getConnectedUsers']);
 const realtimeNotice = computed(() => store.getters['chat/getRealtimeNotice']);
 const isUserMuted = computed(() => store.getters['chat/isUserMuted']);
-const isRealtimeReady = computed(() => connectionState.value === 'connected');
 const isComposerDisabled = computed(() => isUserMuted.value || !isRealtimeReady.value);
 const currentUser = computed(() => store.getters.getUser || {});
 const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'space', currentRoom.value?.uid));
@@ -245,12 +264,21 @@ const buildGate = (space, errorType = null) => {
 	return null;
 };
 
-const loadMemberSpaces = async () => {
+const replyGate = (retry = false) => ({
+    icon: 'fas fa-info-circle', eyebrow: 'Ответ из уведомления',
+    title: retry ? 'Не удалось открыть ответ' : 'Ответ недоступен',
+    message: retry ? 'Проверьте соединение и попробуйте ещё раз.' : 'Сообщение или уведомление больше недоступно, либо у вас нет доступа к пространству.',
+    action: retry ? 'retry-reply' : null,
+});
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const discardTarget = () => { replyTarget.value = null; focusedReply = null; replyNeedsRefresh = false; };
+const loadMemberSpaces = async (signal = undefined) => {
 	try {
-		const response = await SpacesService.list({ limit: 50 });
+		const response = await SpacesService.list({ limit: 50 }, signal);
+        if (signal?.aborted) return;
 		memberSpaces.value = (response.data.spaces || []).filter((space) => isActiveMember(space));
 	} catch (error) {
-		console.error('Не удалось загрузить навигацию пространств:', error);
+		if (!signal?.aborted) console.error('Не удалось загрузить навигацию пространств:', error);
 	}
 };
 
@@ -264,46 +292,97 @@ const openRealtimeSpace = async (space) => {
 	isRightSidebarActive.value = false;
 };
 
-const loadRouteSpace = async (spaceUid) => {
-	const generation = ++loadGeneration;
-	isLoading.value = true;
-	accessGate.value = null;
-	isLeftSidebarActive.value = false;
+const loadRouteSpace = async (spaceUid, notification = route.query.reply, account = accountScope.value) => {
+    const generation = ++loadGeneration;
+    loadController?.abort();
+    const controller = new AbortController();
+    loadController = controller;
+    const { signal } = controller;
+    const isCurrent = () => !signal.aborted && generation === loadGeneration
+        && account === accountScope.value && spaceUid === String(route.params.uid || '')
+        && notification === route.query.reply;
+    const targeted = notification !== undefined;
+    discardTarget();
+    isLoading.value = true;
+    accessGate.value = null;
+    isLeftSidebarActive.value = false;
 
-	try {
-		let response = await SpacesService.get(spaceUid);
-		if (generation !== loadGeneration) return;
-		let space = response.data.space;
-
-		if (!isActiveMember(space)) {
-			if (space.join_policy === 'open') {
-				response = await SpacesService.join(space.uid);
-				if (generation !== loadGeneration) return;
-				space = response.data.space;
-			} else {
-				await store.dispatch('chat/disconnectSocket');
-				store.commit('chat/setCurrentRoom', space);
-				accessGate.value = buildGate(space);
-				return;
-			}
-		}
-
-		await openRealtimeSpace(space);
-		await loadMemberSpaces();
-	} catch (error) {
-		if (generation !== loadGeneration) return;
-		await store.dispatch('chat/disconnectSocket');
-		store.commit('chat/clearCurrentRoom');
-		const errorType = error.response?.data?.detail?.error_type;
-		if (['space_private', 'space_access_denied', 'space_membership_required'].includes(errorType)) {
-			accessGate.value = buildGate(null, errorType);
-		} else {
-			console.error('Не удалось открыть пространство:', error);
-		}
-	} finally {
-		if (generation === loadGeneration) isLoading.value = false;
-	}
+    const rejectReply = async (retry = false) => {
+        if (!isCurrent()) return;
+        await store.dispatch('chat/disconnectSocket');
+        if (!isCurrent()) return;
+        store.commit('chat/clearMessages');
+        store.commit('chat/clearCurrentRoom');
+        accessGate.value = replyGate(retry);
+    };
+    try {
+        let target = null;
+        if (targeted) {
+            if (typeof notification !== 'string' || !uuidPattern.test(notification)) {
+                await rejectReply();
+                return;
+            }
+            const resolved = await NotificationService.spaceReplyTarget(notification, spaceUid, signal);
+            if (!isCurrent()) return;
+            target = resolved.data?.message;
+            if (!target?.uid || target.room_uid !== spaceUid || target.content_type === 'deleted') {
+                await rejectReply();
+                return;
+            }
+        }
+        let response = await SpacesService.get(spaceUid, signal);
+        if (!isCurrent()) return;
+        let space = response.data.space;
+        // A notification never grants membership or triggers an automatic join.
+        if (targeted && space.viewer_membership?.status !== 'active') {
+            await rejectReply();
+            return;
+        }
+        if (!isActiveMember(space)) {
+            if (space.join_policy === 'open') {
+                response = await SpacesService.join(space.uid);
+                if (!isCurrent()) return;
+                space = response.data.space;
+            } else {
+                await store.dispatch('chat/disconnectSocket');
+                if (!isCurrent()) return;
+                store.commit('chat/setCurrentRoom', space);
+                accessGate.value = buildGate(space);
+                return;
+            }
+        }
+        await openRealtimeSpace(space);
+        if (!isCurrent()) return;
+        if (targeted) {
+            if (connectionState.value === 'restricted') {
+                await rejectReply();
+                return;
+            }
+            replyTarget.value = { account, room: spaceUid, notification, message: target };
+        }
+        await loadMemberSpaces(signal);
+    } catch (error) {
+        if (!isCurrent()) return;
+        if (targeted) {
+            const status = error.response?.status;
+            await rejectReply(!status || status >= 500);
+            return;
+        }
+        await store.dispatch('chat/disconnectSocket');
+        if (!isCurrent()) return;
+        store.commit('chat/clearCurrentRoom');
+        const errorType = error.response?.data?.detail?.error_type;
+        if (['space_private', 'space_access_denied', 'space_membership_required'].includes(errorType)) {
+            accessGate.value = buildGate(null, errorType);
+        } else {
+            console.error('Не удалось открыть пространство:', error);
+        }
+    } finally {
+        if (isCurrent()) isLoading.value = false;
+        if (loadController === controller) loadController = null;
+    }
 };
+const retryReply = () => loadRouteSpace(String(route.params.uid || ''));
 
 const requestMembership = async () => {
 	if (!currentRoom.value?.uid || joining.value) return;
@@ -430,12 +509,45 @@ const closeRightSidebar = () => {
 };
 
 watch(
-	() => route.params.uid,
-	(spaceUid) => {
-		if (spaceUid) loadRouteSpace(String(spaceUid));
-	},
-	{ immediate: true },
+    [() => route.params.uid, () => route.query.reply, accountScope],
+    ([spaceUid, notification, account]) => {
+        if (spaceUid && account) loadRouteSpace(String(spaceUid), notification, account);
+        else {
+            loadGeneration += 1;
+            loadController?.abort();
+            discardTarget();
+        }
+    },
+    { immediate: true },
 );
+
+watch([currentReply, isLoading, messagesContainer], async ([message, loading, container]) => {
+    if (!message || loading || !container || focusedReply === replyTarget.value?.notification) return;
+    const scope = replyTarget.value;
+    await nextTick();
+    if (replyTarget.value !== scope || currentReply.value?.uid !== message.uid || messagesContainer.value !== container) return;
+    const element = Array.from(container.querySelectorAll('[data-message-uid]')).find(row => row.dataset.messageUid === message.uid);
+    if (!element) return;
+    focusedReply = scope.notification;
+    scrollToMessage(element);
+});
+watch(connectionState, (state, previous) => {
+    if (route.query.reply === undefined || currentRoom.value?.uid !== String(route.params.uid || '')) return;
+    if (state === 'restricted') {
+        discardTarget();
+        store.commit('chat/clearMessages');
+        store.commit('chat/clearCurrentRoom');
+        accessGate.value = replyGate();
+    } else if (previous === 'connected' && state !== 'connected' && replyTarget.value) {
+        // Do not display an old out-of-window snapshot after a disconnected interval.
+        replyTarget.value = null;
+        focusedReply = null;
+        replyNeedsRefresh = true;
+    } else if (state === 'connected' && replyNeedsRefresh) {
+        replyNeedsRefresh = false;
+        retryReply();
+    }
+});
 
 const handlePanelEscape = (event) => {
 	if (event.key !== 'Escape') return;
@@ -446,6 +558,8 @@ window.addEventListener('keydown', handlePanelEscape);
 onBeforeUnmount(() => {
 	window.removeEventListener('keydown', handlePanelEscape);
 	loadGeneration += 1;
+    loadController?.abort();
+    discardTarget();
 	store.dispatch('chat/disconnectSocket');
 });
 </script>
@@ -479,6 +593,7 @@ onBeforeUnmount(() => {
 .space-loading__bubble--right { align-self: flex-end; width: min(52%, 23rem); }
 .space-loading__bubble--short { width: min(38%, 16rem); height: 2.6rem; }
 .conversation-area { min-height: 0; flex: 1; display: flex; flex-direction: column; }
+.reply-context-note { align-self: center; margin: .25rem 0; color: var(--ui-text-muted); font-size: .8rem; text-align: center; }
 .message-stream { min-height: 0; flex: 1; overflow-y: auto; padding: var(--ui-space-4) clamp(var(--ui-space-3), 3vw, var(--ui-space-6)); scroll-behavior: auto; }
 .stream-empty { min-height: 100%; display: grid; place-items: center; align-content: center; gap: var(--ui-space-2); text-align: center; color: var(--ui-text-muted); }
 .stream-empty__icon { width: 3.25rem; height: 3.25rem; display: grid; place-items: center; border-radius: 50%; background: var(--ui-primary-soft); color: var(--ui-primary); font-size: var(--ui-text-xl); }

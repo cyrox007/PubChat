@@ -1,5 +1,5 @@
 <template>
-  <article v-if="safeMessage" :class="['message', messageType, { 'has-reply': safeMessage.reply_to, deleted: isDeleted }]">
+  <article v-if="safeMessage" :class="['message', messageType, { 'has-reply': safeMessage.reply_to, deleted: isDeleted, 'message--notification-target': highlighted }]" :data-message-uid="safeMessage.uid || undefined" :tabindex="highlighted ? -1 : undefined">
     <div v-if="safeMessage.reply_to" class="reply-preview">
       <div class="reply-header"><i class="fas fa-reply"></i><span>{{ safeMessage.reply_to.sender.name }}</span></div>
       <div class="reply-content">{{ truncate(safeMessage.reply_to.content, 70) }}</div>
@@ -30,7 +30,7 @@ import MessageActions from '@/components/Message/MessageActions.vue';
 import { formatUTCDate } from '@/utils/dateFormatter';
 
 const emit = defineEmits(['reply', 'retry']);
-const props = defineProps({ message: { type: Object, required: true } });
+const props = defineProps({ message: { type: Object, required: true }, highlighted: { type: Boolean, default: false } });
 const store = useStore();
 const apiBaseUrl = String(import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const mediaTypes = new Set(['image', 'video', 'audio', 'voice', 'file']);
@@ -87,6 +87,7 @@ const handleReply = () => emit('reply',{uid:safeMessage.value.uid,content:safeMe
 </style>
 
 <style scoped>
+.message--notification-target { outline: 2px solid var(--ui-primary); outline-offset: 3px; }
 .message-retry { border: 1px solid var(--ui-border); background: var(--ui-surface); color: var(--ui-text); border-radius: 8px; padding: .25rem .45rem; font-size: .73rem; cursor: pointer; }
 .message-retry:hover, .message-retry:focus-visible { border-color: var(--ui-primary); }
 </style>

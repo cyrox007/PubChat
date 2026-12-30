@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { upsertMessage, sameMessage, stableMessageKey } from '../src/utils/messageIdentity.js';
+import { upsertMessage, sameMessage, stableMessageKey, mergeReplyTarget } from '../src/utils/messageIdentity.js';
 
 const pending = { frontId: 'draft-a', uid: null, sender: {uid:'a'}, room_uid:'room1', content:'Hi', status:'sending' };
 const saved = { frontId: 'draft-a', uid: 'server-1', sender:{uid:'a'}, room_uid:'room1', content:'Hi', type:'message' };
@@ -20,3 +20,14 @@ assert.match(room, /upsertMessage\(/);
 assert.match(dm, /upsertMessage\(/);
 assert.match(view, /:key="msg\.frontId \|\| msg\.uid/);
 console.log('Message frontId correlation and stable row contract: OK');
+
+const target = { uid: 'old', content: 'old', created_at: '2026-01-01T10:00:00Z', reply_to: {uid: 'parent'}, media_metadata: {fixture: 1} };
+const latest = [{uid: 'new', content: 'old', created_at: '2026-01-01T11:00:00Z'}];
+assert.deepEqual(mergeReplyTarget(latest, target).map(row => row.uid), ['old','new']);
+assert.deepEqual(mergeReplyTarget([{uid:'new',created_at:'2026-01-01T10:00:00.002'}], {...target,created_at:'2026-01-01T10:00:00.001Z'}).map(row=>row.uid),['old','new'], 'legacy realtime UTC and normalized HTTP timestamps must share chronology');
+assert.deepEqual(latest.map(row => row.uid), ['new'], 'notification does not mutate live timeline');
+assert.equal(mergeReplyTarget([{...target, content:'live edit'}], target)[0].content,'live edit');
+const deleted = mergeReplyTarget([{uid:'old', content_type:'deleted'}], target);
+assert.equal(deleted.length,1);
+assert.deepEqual([deleted[0].content, deleted[0].reply_to, deleted[0].media_metadata], ['',null,null]);
+assert.equal(mergeReplyTarget(latest,null),latest);

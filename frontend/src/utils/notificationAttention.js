@@ -20,3 +20,9 @@ export const shouldShowForegroundNotice = (
     && routeName !== 'notifications'
     && !isViewingNotificationTarget(notice, routeName, roomUid, activeDialog)
 );
+
+// Opaque durable notification reference; never trust a client-supplied message UID.
+export const spaceReplyLocation = (roomUid, notificationUid) => ({
+    name: 'space', params: { uid: roomUid },
+    ...(notificationUid ? { query: { reply: notificationUid } } : {}),
+});
