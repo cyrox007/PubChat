@@ -238,6 +238,11 @@ export default {
 				}
 
 				const socket = prepared.socket;
+                // Capability and ACK correlation are scoped to this socket generation.
+                let heartbeatAckEnabled = false;
+                let sentHeartbeatId = 0;
+                let acknowledgedHeartbeatId = 0;
+                let lastHeartbeatAckAt = 0;
 				commit('setSocket', socket);
 
 				socket.onopen = () => {
@@ -259,6 +264,15 @@ export default {
 					if (generation !== roomConnectionGeneration) return;
 					try {
 						const data = JSON.parse(event.data);
+                        if (data.type === 'heartbeat_ack') {
+                            // Only the currently outstanding probe proves this path is alive.
+                            if (handshakeStage === 'ready' && heartbeatAckEnabled && sentHeartbeatId > 0
+                                && data.heartbeat_id === sentHeartbeatId && acknowledgedHeartbeatId !== sentHeartbeatId) {
+                                acknowledgedHeartbeatId = sentHeartbeatId;
+                                lastHeartbeatAckAt = Date.now();
+                            }
+                            return;
+                        }
 						if (data.type === 'realtime_ready') {
                             handshakeStage = 'ready';
 							commit('setConnectionStatus', true);
@@ -269,22 +283,38 @@ export default {
 							clearConnectTimer();
 							const heartbeatMs = Math.max(10, data.heartbeat_seconds || 25) * 1000;
                             let lastHeartbeatAt = Date.now();
+                            heartbeatAckEnabled = data.heartbeat_ack === true;
+                            sentHeartbeatId = 0;
+                            acknowledgedHeartbeatId = 0;
+                            lastHeartbeatAckAt = lastHeartbeatAt;
                             roomHeartbeatTimer = setInterval(() => {
                                 if (generation !== roomConnectionGeneration) return;
                                 const now = Date.now();
-                                // Detect a local suspension, not a missing server ACK.
-                                // Both server endpoints accept heartbeat without replying.
+                                // Preserve the existing local suspension/legacy-server recovery.
+                                // Only a server that advertises ACK support is subject to the
+                                // bounded missing-reply watchdog.
                                 if (now - lastHeartbeatAt > heartbeatMs + 45000) {
                                     if (globalThis.document?.visibilityState === 'hidden') return;
                                     recoverReadySocket(socket);
                                     return;
                                 }
                                 lastHeartbeatAt = now;
+                                if (heartbeatAckEnabled && globalThis.document?.visibilityState !== 'hidden'
+                                    && now - lastHeartbeatAckAt >= 2 * heartbeatMs + 5000) {
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
                                 if (socket.readyState !== WebSocket.OPEN) {
                                     recoverReadySocket(socket);
                                     return;
                                 }
-                                try { socket.send(JSON.stringify({ type: 'heartbeat' })); }
+                                const frame = { type: 'heartbeat' };
+                                if (heartbeatAckEnabled) {
+                                    // Wrap only after years of continuous use; never emit zero.
+                                    sentHeartbeatId = sentHeartbeatId % 2147483647 + 1;
+                                    frame.heartbeat_id = sentHeartbeatId;
+                                }
+                                try { socket.send(JSON.stringify(frame)); }
                                 catch { recoverReadySocket(socket); }
                             }, heartbeatMs);
 							return;

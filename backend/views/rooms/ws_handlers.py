@@ -26,7 +26,7 @@ from utils.file_handler import (
 )
 from utils.logger import setup_logger, safe_exception
 
-from views.realtime.ws_auth import send_realtime_ready
+from views.realtime.ws_auth import heartbeat_ack_frame, send_realtime_ready
 
 logger = setup_logger(__name__)
 
@@ -290,6 +290,8 @@ async def process_incoming_messages(
 
         if frame_type in {"heartbeat", "pong"}:
             await manager.touch_connection(websocket)
+            if ack := heartbeat_ack_frame(data):
+                await manager.send_to_specific_user(websocket, ack)
             continue
 
         await manager.touch_connection(websocket)

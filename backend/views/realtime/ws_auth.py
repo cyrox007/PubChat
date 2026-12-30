@@ -17,6 +17,15 @@ from utils.logger import setup_logger, safe_exception
 logger = setup_logger(__name__)
 
 
+# Application heartbeat acknowledgements are opt-in per frame. Only a small
+# integer is reflected; legacy heartbeats and arbitrary metadata get no reply.
+def heartbeat_ack_frame(data: dict) -> dict | None:
+    heartbeat_id = data.get("heartbeat_id")
+    if data.get("type") == "heartbeat" and type(heartbeat_id) is int and 1 <= heartbeat_id <= 2_147_483_647:
+        return {"type": "heartbeat_ack", "heartbeat_id": heartbeat_id}
+    return None
+
+
 async def authenticate_websocket(
     websocket: WebSocket,
     target: str,
@@ -160,6 +169,7 @@ async def send_realtime_ready(
                     "target": target,
                     "resource_uid": str(resource_uid) if resource_uid else None,
                     "heartbeat_seconds": config.REALTIME_HEARTBEAT_SECONDS,
+                    "heartbeat_ack": True,
                 }
             ),
             timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS),
