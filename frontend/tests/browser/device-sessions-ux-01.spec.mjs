@@ -1,0 +1,150 @@
+import { expect, test, devices, request } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+const password='BrowserGate-2026!';
+test('Device sessions: real current and remote controls, privacy and responsive layout',async({browser},testInfo)=>{
+  test.setTimeout(120000);
+  const baseline=process.env.PUBCHAT_DEVICES_BASELINE==='1';
+  const base=process.env.PUBCHAT_BROWSER_BASE_URL||'http://127.0.0.1:4173';
+  expect(['127.0.0.1','localhost']).toContain(new URL(base).hostname);
+  const handle='qadevice'+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+  const device=testInfo.project.name==='iphone-webkit'?devices['iPhone 13']:testInfo.project.name==='mobile-chromium'?devices['Pixel 5']:{};
+  const context=await browser.newContext({...device,baseURL:base,viewport:{width:390,height:844},reducedMotion:'reduce',serviceWorkers:'block'});
+  const page=await context.newPage();const peers=[];
+  const shot=async name=>{await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));await page.screenshot({path:testInfo.outputPath(`${baseline?'before':'after'}-devices-${name}.png`)});};
+  const seedSession=async userAgent=>{
+    const api=await request.newContext({baseURL:base,extraHTTPHeaders:{'X-PubChat-Device-ID':randomUUID(),'User-Agent':userAgent}});
+    peers.push(api);
+    const csrf=(await (await api.get('/api/csrf/get')).json()).csrf_token;
+    const login=await api.post('/api/identity/v2/login',{headers:{'X-CSRF-Token':csrf},data:{identifier:handle,password}});
+    expect(login.ok(),await login.text()).toBe(true);
+    const data=await login.json(), headers={'X-CSRF-Token':csrf,Authorization:`Bearer ${data.access_token}`};
+    const list=await api.get('/api/identity/v2/sessions',{headers});expect(list.ok()).toBe(true);
+    return {api,headers,session:(await list.json()).current_session_uid};
+  };
+  const openDevices=async()=>{await page.locator('.persona-trigger').click();await page.getByRole('menuitem',{name:'Устройства и сеансы'}).click();await expect(page).toHaveURL(/\/settings\/devices/);};
+  try {
+    await page.goto('/registration');
+    await page.getByLabel('Как вас называть?').fill('Проверка устройств');
+    await page.getByLabel('Уникальный адрес').fill(handle);
+    await page.getByRole('button',{name:'Продолжить'}).click();
+    await page.getByLabel('Пароль',{exact:true}).fill(password);
+    await page.getByLabel('Повторите пароль').fill(password);
+    await page.getByRole('button',{name:'Войти в PubChat'}).click();
+    await expect(page).toHaveURL(/\/$/);
+    const peer1=await seedSession('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36');
+    const peer2=await seedSession('Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0');
+    const stranger=await request.newContext({baseURL:base,extraHTTPHeaders:{'X-PubChat-Device-ID':randomUUID(),'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 13_5) AppleWebKit/605.1.15 Version/17.1 Safari/605.1.15'}});
+    peers.push(stranger);
+    const csrf=(await (await stranger.get('/api/csrf/get')).json()).csrf_token;
+    const strangerLogin=await stranger.post('/api/identity/v2/register',{headers:{'X-CSRF-Token':csrf},data:{handle:handle+'other',display_name:'Независимый аккаунт',password}});
+    expect(strangerLogin.status(),await strangerLogin.text()).toBe(201);
+    const strangerHeaders={'X-CSRF-Token':csrf,Authorization:`Bearer ${(await strangerLogin.json()).access_token}`};
+    const foreign=await stranger.delete('/api/identity/v2/sessions/'+peer1.session,{headers:strangerHeaders});
+    expect(foreign.status()).toBe(404);
+    expect((await peer1.api.get('/api/identity/v2/me',{headers:peer1.headers})).ok()).toBe(true);
+    await openDevices();
+    await expect(page.locator('.device-card')).toHaveCount(3);
+    for(const theme of ['light','dark']){
+      if(theme==='dark')await page.getByRole('button',{name:'Включить тёмную тему'}).click();
+      await expect(page.locator('html')).toHaveClass(new RegExp(`${theme}-theme`));
+      for(const width of ['iphone-webkit','mobile-chromium'].includes(testInfo.project.name)?[320,390,430]:[320,390,1440]){
+        await page.setViewportSize({width,height:844});await page.evaluate(()=>window.scrollTo(0,0));
+        const measure=()=>page.locator('.device-settings').evaluate(el=>({width:innerWidth,scrollWidth:document.documentElement.scrollWidth,first:Math.round(el.querySelector('.device-card').getBoundingClientRect().top),firstBottom:Math.round(el.querySelector('.device-card').getBoundingClientRect().bottom),currentFirst:el.querySelector('.device-card').classList.contains('device-card--current'),currentTop:Math.round(el.querySelector('.device-card--current').getBoundingClientRect().top),surface:getComputedStyle(el.querySelector('.device-card')).backgroundColor,targets:[...el.querySelectorAll('button,a')].filter(b=>b.getClientRects().length).map(b=>({w:b.getBoundingClientRect().width,h:b.getBoundingClientRect().height}))}));
+        if(!baseline)await expect.poll(async()=>{const m=await measure();return m.surface===(theme==='dark'?'rgb(25, 31, 53)':'rgb(255, 255, 255)');}).toBe(true);
+        const m=await measure();console.log('DEVICES_LAYOUT',theme,JSON.stringify(m));
+        if(!baseline){expect(m.scrollWidth).toBeLessThanOrEqual(width+1);expect(m.currentFirst).toBe(true);expect(m.first).toBeLessThan(370);expect(m.targets.every(b=>b.w>=44&&b.h>=44)).toBe(true);}
+        await shot(`${theme}-${width}`);
+      }
+    }
+    if(baseline)return;
+    await page.setViewportSize({width:390,height:844});
+    const listPattern='**/api/identity/v2/sessions';
+    const refresh=page.locator('.device-settings__header').getByRole('button',{name:'Обновить',exact:true});
+    // Real response held out of order: initial skeleton on return, no old
+    // private list, then retryable refresh preserves only same-account rows.
+    await page.getByRole('link',{name:'‹ Профиль'}).click();
+    await expect(page).toHaveURL(/\/profile\//);
+    let releaseList, listReady=false;
+    await page.route(listPattern,async route=>{
+      if(route.request().method()!=='GET')return route.continue();
+      const response=await route.fetch();listReady=true;await new Promise(r=>releaseList=r);await route.fulfill({response});
+    });
+    await openDevices();
+    await expect.poll(()=>listReady).toBe(true);
+    await expect(page.getByRole('status',{name:'Загружаем активные сеансы'})).toBeVisible();
+    await expect(page.locator('.device-card')).toHaveCount(0);
+    releaseList();await expect(page.locator('.device-card')).toHaveCount(3);
+    await page.unroute(listPattern);
+    await page.route(listPattern,route=>route.fulfill({status:503,contentType:'application/json',body:'{}'}));
+    await refresh.click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await expect(page.locator('.device-card')).toHaveCount(3);
+    await expect(page.getByText('Показан последний загруженный список.',{exact:false})).toBeVisible();
+    await expect(page.locator('.device-card button').first()).toBeDisabled();
+    await page.unroute(listPattern);
+    await page.getByRole('button',{name:'Повторить'}).click();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.locator('.device-card button').first()).toBeEnabled();
+    // Terminal denial must erase IP/session rows instead of leaving stale data.
+    await page.route(listPattern,route=>route.fulfill({status:403,contentType:'application/json',body:'{}'}));
+    await refresh.click();
+    await expect(page.getByText('Нет доступа к списку сеансов.')).toBeVisible();
+    await expect(page.locator('.device-card')).toHaveCount(0);
+    await expect(page.locator('.device-summary')).toHaveCount(0);
+    await page.unroute(listPattern);
+    await page.getByRole('link',{name:'‹ Профиль'}).click();await openDevices();
+    await expect(page.locator('.device-card')).toHaveCount(3);
+    const other=page.locator('.device-card:not(.device-card--current)');
+    const firefox=other.filter({hasText:'Firefox'});
+    const chrome=other.filter({hasText:'Chrome'});
+    await expect(firefox).toHaveCount(1);await expect(chrome).toHaveCount(1);
+    const single=chrome.getByRole('button',{name:'Завершить',exact:true});
+    let mutationCount=0;
+    page.on('request',r=>{if(r.method()==='DELETE'&&r.url().includes('/identity/v2/sessions/'))mutationCount++;});
+    page.once('dialog',dialog=>dialog.dismiss());await single.click();
+    expect(mutationCount).toBe(0);await expect(other).toHaveCount(2);
+    // Hold the real DELETE until global action busy guard is observable.
+    let releaseDelete, deleteReady=false;
+    await page.route('**/api/identity/v2/sessions/'+peer1.session,async route=>{
+      deleteReady=true;await new Promise(r=>releaseDelete=r);await route.continue();
+    });
+    page.once('dialog',dialog=>dialog.accept());await single.click();
+    await expect.poll(()=>deleteReady).toBe(true);
+    await expect(firefox.getByRole('button',{name:'Завершить все сеансы'})).toBeDisabled();
+    await expect(refresh).toBeDisabled();
+    releaseDelete();await expect(other).toHaveCount(1);
+    await expect(page.getByText('Сеанс завершён.',{exact:true})).toBeVisible();
+    expect(mutationCount).toBe(1);
+    expect((await peer1.api.get('/api/identity/v2/me',{headers:peer1.headers})).status()).toBe(401);
+    await page.unroute('**/api/identity/v2/sessions/'+peer1.session);
+    page.once('dialog',dialog=>dialog.accept());await firefox.getByRole('button',{name:'Завершить все сеансы'}).click();
+    await expect(other).toHaveCount(0);await expect(page.getByText('Сеансы устройства завершены.')).toBeVisible();
+    expect((await peer2.api.get('/api/identity/v2/me',{headers:peer2.headers})).status()).toBe(401);
+    const peer3=await seedSession('Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0');
+    const peer4=await seedSession('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36');
+    await refresh.click();await expect(other).toHaveCount(2);
+    const bulk=page.getByRole('button',{name:'Завершить остальные сеансы'});
+    page.once('dialog',dialog=>dialog.accept());await bulk.click();
+    await expect(page.getByText('Остальные сеансы завершены.')).toBeVisible();
+    await expect(other).toHaveCount(0);
+    for(const p of [peer3,peer4])expect((await p.api.get('/api/identity/v2/me',{headers:p.headers})).status()).toBe(401);
+    await expect(bulk).toBeDisabled();
+    await expect(page.locator('.device-card--current')).toHaveCount(1);
+    // Current session logout is also explicit confirmation and actual endpoint.
+    page.once('dialog',dialog=>dialog.accept());await page.getByRole('button',{name:'Выйти здесь'}).click();
+    await expect(page).toHaveURL(/\/login/);
+    await expect(page.locator('.device-card')).toHaveCount(0);
+    // Reenter the same screen with another real Account; no previous rows
+    // from the old account, even if the browser Device ID is reused.
+    await page.getByLabel('Логин или email').fill(handle+'other');
+    await page.getByPlaceholder('Ваш пароль').fill(password);
+    await page.getByRole('button',{name:'Войти',exact:true}).click();
+    await expect(page).toHaveURL(/\/$/);
+    await openDevices();
+    await expect(page.locator('.device-card')).toHaveCount(2);
+    await expect(page.locator('.device-card--current')).toHaveCount(1);
+    await expect(page.locator('.device-card:not(.device-card--current)').filter({hasText:'Safari'})).toHaveCount(1);
+    await expect(page.locator('.device-card:not(.device-card--current)').filter({hasText:'Firefox'})).toHaveCount(0);
+    expect((await stranger.get('/api/identity/v2/me',{headers:strangerHeaders})).ok()).toBe(true);
+  }finally{for(const peer of peers)await peer.dispose();await context.close();}
+});
