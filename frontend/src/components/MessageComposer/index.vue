@@ -82,7 +82,7 @@ const props = defineProps({
   replyTo: { type: Object, default: null },
   isDisabled: { type: Boolean, default: false },
   sendMessage: { type: Function, required: true },
-  validateMessage: { type:Function, required:true },
+  validateMessage: { type:Function, default:null },
   deliveryMessages: { type: Array, default: () => [] },
   senderUid: { type: String, default: '' },
 });
@@ -357,7 +357,7 @@ const prepareMessage = async () => {
     };
     const [, , surface, target] = JSON.parse(key || '[]');
     const scope = { surface, target, senderUid:props.senderUid };
-    props.validateMessage(payload,scope);
+    props.validateMessage?.(payload,scope);
     const entry = { snapshot, revision, payload, scope, status:'sending' };
     if (!startPendingSend(key, entry, generation)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
     sending.value = false;

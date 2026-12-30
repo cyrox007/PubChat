@@ -1,9 +1,10 @@
 import { test, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 
 // Drive real composer controls with synthetic capture, not a fabricated WS
 // frame. A 7 MiB voice recording is within the raw 10 MiB limit, but the
 // existing protocol carries the data URL in both `files[0].url` and `voice`.
-async function rejectOversizedRecording(page,composer,frames,socketState) {
+async function prepareOversizedRecording(page,composer) {
   await page.evaluate(()=>{
     const raw=new Uint8Array(7*1024*1024), view=new DataView(raw.buffer);
     const put=(offset,text)=>raw.set([...text].map(c=>c.charCodeAt(0)),offset);
@@ -50,6 +51,10 @@ async function rejectOversizedRecording(page,composer,frames,socketState) {
   });
   console.log('VOICE_WIRE_FIXTURE',JSON.stringify(sizes));
   expect(sizes.raw).toBe(7*1024*1024);expect(sizes.wireLowerBound).toBeGreaterThan(16*1024*1024);
+  return preview;
+}
+async function rejectOversizedRecording(page,composer,frames,socketState) {
+  const preview=await prepareOversizedRecording(page,composer);
   const before=frames();
   await composer.getByRole('button',{name:'Отправить запись',exact:true}).click();
   await expect(composer.locator('.composer__error')).toContainText('16 МБ');
@@ -274,4 +279,108 @@ test('DM oversized complete wire never dispatches; valid photo ACK clears matchi
   expect(frames).toBe(before+1);expect(closed).toBe(false);
   await expect.poll(()=>recipientPage.evaluate(me=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters['messenger/getConversation'](me).some(row=>row.content==='dm photo fixture'&&row.uid),me)).toBe(true);
   } finally {await recipientContext.close();}
+});
+
+// This fixture changes only the conversation preference of two accounts just
+// registered by the test; no privileged app endpoint, policy mocking or real user.
+function setProtectedFixturePair(me,peer,handle) {
+  execFileSync(process.env.PUBCHAT_TEST_PYTHON || 'python',['-c',`
+import os, sys, uuid, psycopg2
+assert os.environ.get('DB_HOST') == '127.0.0.1'
+assert os.environ.get('DB_NAME') in ('chat_browser_ci','pubchat_193')
+me, peer = [uuid.UUID(x) for x in sys.argv[1:3]]
+handle = sys.argv[3]
+assert handle.startswith('pweev') and me != peer
+with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbname=os.environ['DB_NAME'],user=os.environ['DB_USER'],password=os.environ['DB_PASSWORD']) as conn:
+    with conn.cursor() as cur:
+        cur.execute('SELECT handle FROM personas WHERE account_uid IN (%s,%s)', (str(me),str(peer)))
+        assert sorted(row[0] for row in cur.fetchall()) == sorted([handle,handle+'r'])
+        low, high = sorted([me,peer])
+        cur.execute("INSERT INTO private_conversation_encryption (account_low_uid,account_high_uid,mode,set_by_account_uid,created_at,updated_at) VALUES (%s,%s,'e2ee',%s,now(),now())",(str(low),str(high),str(me)))
+`,me,peer,handle],{stdio:'pipe'});
+}
+
+test('protected DM voice uses actual encrypted binary HTTP instead of oversized ordinary WS',async({page,browser,browserName})=>{
+  // WebKit's independent CryptoKey/IndexedDB prekey registration defect is
+  // tracked separately; this actual crypto regression uses Chromium, while
+  // ordinary transport cases above run on every engine.
+  test.skip(browserName!=='chromium','Actual protected transport requires working IndexedDB CryptoKey registration');
+  test.setTimeout(180000);
+  const base=new URL(process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173');
+  expect(['127.0.0.1','localhost']).toContain(base.hostname);
+  const handle='pweev'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  const recipientContext=await browser.newContext({baseURL:base.href});
+  try {
+    const recipientPage=await recipientContext.newPage();
+    const peer=await registerFixture(recipientPage,handle+'r','Protected voice receiver');
+    await recipientPage.goto('/profile');
+    await recipientPage.getByRole('button',{name:'Настроить образ'}).click();
+    await recipientPage.getByLabel('Кто может начинать личный диалог').selectOption('everyone');
+    const saved=recipientPage.waitForResponse(r=>r.url().endsWith('/identity/v2/privacy')&&r.request().method()==='PATCH');
+    await recipientPage.getByRole('button',{name:'Сохранить изменения'}).click();
+    expect((await saved).ok()).toBe(true);
+    const me=await registerFixture(page,handle,'Protected voice sender');
+    await page.goto('/profile');
+    await page.getByRole('button',{name:'Настроить образ'}).click();
+    await page.getByLabel('Кто может начинать личный диалог').selectOption('everyone');
+    const senderSaved=page.waitForResponse(r=>r.url().endsWith('/identity/v2/privacy')&&r.request().method()==='PATCH');
+    await page.getByRole('button',{name:'Сохранить изменения'}).click();
+    expect((await senderSaved).ok()).toBe(true);
+    // Existing plaintext text-send path registers the actual browser device
+    // before checking the ordinary policy. Both devices and seed rows persist.
+    async function seed(sender,receiver) {
+      await expect.poll(()=>sender.evaluate(()=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.state.messenger.connectionState)).toBe('connected');
+      const id=await sender.evaluate(async receiver=>{
+        const store=document.querySelector('#app').__vue_app__.config.globalProperties.$store,id=crypto.randomUUID();
+        const result=await store.dispatch('messenger/sendPrivateMessage',{frontId:id,receiver_uid:receiver,sender:{uid:store.getters.getUser.uid},content:'protected transport seed',content_type:'text'});
+        if(result.encrypted!==false)throw new Error('Seed must be ordinary');return id;
+      },receiver);
+      await expect.poll(()=>sender.evaluate(({receiver,id})=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters['messenger/getConversation'](receiver).some(row=>row.frontId===id&&row.uid),{receiver,id})).toBe(true);
+    }
+    await seed(page,peer);await seed(recipientPage,me);
+    setProtectedFixturePair(me,peer,handle);
+    const link=page.locator('a[href="/messenger"]:visible').first();
+    await link.click();await expect(page).toHaveURL(/\/messenger$/);
+    await page.locator(`[data-peer="${peer}"]`).click();
+    const composer=page.locator('.composer');
+    await expect(page.locator('.conversation-encryption__copy strong')).toHaveText('E2EE');
+    // Plaintext seeds intentionally observed an empty directory. Acknowledge
+    // the new real peer device through the existing security UI; never bypass it.
+    await expect(page.locator('.security-panel__copy strong')).toHaveText('Ключи устройств изменились');
+    await page.locator('.security-panel__summary').click();
+    await page.getByRole('button',{name:'Я просмотрел',exact:true}).click();
+    await expect(page.locator('.security-panel__copy strong')).toHaveText('Проверьте E2EE-устройства');
+    await expect(composer.getByPlaceholder('Сообщение',{exact:true})).toBeEnabled();
+    let ordinaryFrames=0; // Attach to existing live socket without changing its behavior.
+    await page.evaluate(()=>{
+      const socket=document.querySelector('#app').__vue_app__.config.globalProperties.$store.state.messenger.socket;
+      const send=socket.send.bind(socket);window.__protectedOrdinaryFrames=0;
+      socket.send=data=>{if(JSON.parse(data).action==='send_message')window.__protectedOrdinaryFrames++;return send(data);};
+    });
+    const preview=await prepareOversizedRecording(page,composer);
+    const upload=page.waitForResponse(r=>/\/crypto\/v1\/attachments\/[^/]+$/.test(r.url())&&r.request().method()==='POST');
+    const envelope=page.waitForResponse(r=>r.url().endsWith('/crypto/v1/messages')&&r.request().method()==='POST');
+    await composer.getByRole('button',{name:'Отправить запись',exact:true}).click();
+    const uploadResponse=await upload;expect(uploadResponse.status()).toBe(201);
+    const uploaded=await uploadResponse.json();expect(Number(uploaded.ciphertext_size)).toBe(7*1024*1024+16);
+    const response=await envelope;expect(response.ok()).toBe(true);const data=await response.json();
+    expect(data.message?.uid).toBeTruthy();expect(data.duplicate).not.toBe(true);
+    await expect(preview).toHaveCount(0);
+    await expect(composer.locator('.composer__delivery')).toHaveCount(0);
+    await expect(composer.locator('.composer__error')).toHaveCount(0);
+    ordinaryFrames=await page.evaluate(()=>window.__protectedOrdinaryFrames);expect(ordinaryFrames).toBe(0);
+    // Receiver decrypts the actual envelope. Check byte-for-byte known WAV size
+    // and a valid header after downloading and decrypting the protected blob.
+    await expect.poll(()=>recipientPage.evaluate(({me,uid})=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters['messenger/getConversation'](me).some(row=>row.uid===uid&&row.encrypted&&!row.e2ee_locked),{me,uid:data.message.uid})).toBe(true);
+    await recipientPage.locator('a[href="/messenger"]:visible').first().click();
+    await recipientPage.locator(`[data-peer="${me}"]`).click();
+    const audio=recipientPage.locator('.media-message audio').last();
+    await expect(audio).toHaveAttribute('src',/^blob:/,{timeout:30000});
+    const decrypted=await audio.evaluate(async el=>{
+      const blob=await(await fetch(el.src)).blob();const bytes=new Uint8Array(await blob.arrayBuffer());
+      return {size:bytes.length,header:new TextDecoder().decode(bytes.subarray(0,4)),validBody:bytes.subarray(44).every(byte=>byte===128)};
+    });
+    expect(decrypted).toEqual({size:7*1024*1024,header:'RIFF',validBody:true});
+    console.log('PROTECTED_VOICE_HTTP',JSON.stringify({raw:7*1024*1024,ciphertext:Number(uploaded.ciphertext_size),ordinaryFrames}));
+  }finally{await recipientContext.close();}
 });

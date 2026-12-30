@@ -133,3 +133,46 @@ assert.equal(frames.length,beforeFrames);assert.equal(notices.length,beforeNotic
 // An E2EE attachment caption is not subject to the plaintext DB column length.
 peerCrypto=true;assert.equal((await sandbox.action({state,commit},{...msg,content:'Ж'.repeat(1001)})).encrypted,true);
 console.log('Plaintext 1000 Unicode character schema boundary without E2EE restriction: PASS');
+
+// The DM view must never impose an ordinary transport budget before the
+// store has resolved the encryption policy. Space retains its own validator.
+const dmView=readFileSync(new URL('../src/views/MessengerView.vue',import.meta.url),'utf8');
+assert.doesNotMatch(dmView,/:validate-message=|checkedChatJson/);
+const spaceView=readFileSync(new URL('../src/views/MainView.vue',import.meta.url),'utf8');
+assert.match(spaceView,/:validate-message=/);
+const actualEncryptedAttachment=readFileSync(new URL('../src/crypto/encryptedAttachment.js',import.meta.url),'utf8');
+const fitSource=actualEncryptedAttachment.slice(actualEncryptedAttachment.indexOf('const VERSION'),actualEncryptedAttachment.indexOf('export const sendEncryptedAttachment')).replace('export function','function');
+const fitContext={TextEncoder,Uint8Array,atob,btoa,crypto:globalThis.crypto,assertEncryptedPayload};
+vm.createContext(fitContext);vm.runInContext(fitSource+'\nthis.assertFits=assertEncryptedAttachmentFits;',fitContext);
+sandbox.assertEncryptedAttachmentFits=fitContext.assertFits;sandbox.mediaTypes.add('voice');
+const recordingUrl='data:audio/wav;base64,'+Buffer.alloc(7*1024*1024).toString('base64');
+const recording={...msg,content:'voice fixture',content_type:'voice',media_metadata:{files:[{url:recordingUrl,type:'audio/wav',name:'voice.wav',size:7*1024*1024}],voice:recordingUrl}};
+assert.throws(()=>checkedChatJson(dmWireMessage(recording)),error=>error.localRejected===true);
+const frameCount=frames.length;
+peerCrypto=false;await assert.rejects(sandbox.action({state,commit},recording),error=>error.localRejected===true);
+peerCrypto=true;assert.equal((await sandbox.action({state,commit},recording)).encrypted,true);
+failCheck=true;await assert.rejects(sandbox.action({state,commit},recording),/e2ee_attachment_check_failed/);failCheck=false;
+failUpload=true;await assert.rejects(sandbox.action({state,commit},recording),error=>error.retryUnsafe===true);failUpload=false;
+assert.equal(frames.length,frameCount);
+refs.props.validateMessage=null;refs.messageInput.value='protected voice fixture';refs.selectedFiles.value=[];
+refs.recordedMedia.value={kind:'voice',blob:{type:'audio/wav',size:7*1024*1024},duration:1,waveform:[]};
+composerContext.determineContentType=()=> 'voice';composerContext.fileAsDataUrl=async()=>recordingUrl;
+await composerContext.prepareMessage();assert.equal(sent.length,3);assert.equal(sent.at(-1).payload.media_metadata.voice,recordingUrl);
+console.log('Transport-aware actual DM view/composer, real encrypted descriptor, ordinary/failed/unknown no-fallback: PASS');
+
+// Current policy helper may return an empty device list only for an explicit
+// plaintext choice. A malformed successful response or disappearing E2EE
+// directory must not select the ordinary transport. Test the exact helper.
+const cryptoServiceSource=readFileSync(new URL('../src/API/CryptoService.js',import.meta.url),'utf8');
+const directoryMethod=cryptoServiceSource.slice(cryptoServiceSource.indexOf('static async accountDevices('),cryptoServiceSource.indexOf('static directoryHistory('));
+let policyResult={},directoryResult=[],directoryReads=0;
+const directoryContext={MessengerService:{getConversationEncryption:async()=>({data:{encryption:policyResult}})},$api:{get:async()=>{directoryReads++;return {data:{devices:directoryResult}};}},assertDirectoryCheckpoint:async()=>{}};
+vm.createContext(directoryContext);vm.runInContext(`this.CryptoService=class {${directoryMethod}}`,directoryContext);
+for(const unknown of [{},{effective_mode:null},{effective_mode:'unexpected'}]){policyResult=unknown;await assert.rejects(directoryContext.CryptoService.accountDevices('fixture'),/e2ee_policy_unconfirmed/);}
+assert.equal(directoryReads,0);
+policyResult={effective_mode:'plaintext'};assert.equal((await directoryContext.CryptoService.accountDevices('fixture')).data.devices.length,0);assert.equal(directoryReads,0);
+for(const peerCount of [undefined,0,'unknown']){policyResult={effective_mode:'e2ee',peer_crypto_devices:peerCount};await assert.rejects(directoryContext.CryptoService.accountDevices('fixture'),/e2ee_devices_not_ready/);}
+policyResult={effective_mode:'e2ee',peer_crypto_devices:1};
+for(const empty of [[],null,{}]){directoryResult=empty;await assert.rejects(directoryContext.CryptoService.accountDevices('fixture'),/e2ee_devices_not_ready/);}
+directoryResult=[{device_uid:'synthetic'}];assert.equal((await directoryContext.CryptoService.accountDevices('fixture')).data.devices.length,1);
+console.log('Actual device policy helper accepts explicit plaintext only, missing/unknown/empty protected directory fail closed: PASS');

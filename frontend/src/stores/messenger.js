@@ -708,6 +708,8 @@ export default {
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
+            // Only this ordinary transport serializes the complete WS frame.
+            // Protected media sends above use binary HTTP plus encrypted envelopes.
             const outgoing = dmWireMessage(messageData);
             const wire = checkedChatJson(outgoing);
             assertPlaintextTextLength(outgoing.content);

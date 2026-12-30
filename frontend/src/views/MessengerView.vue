@@ -150,7 +150,7 @@
 
 				<MessageComposer
 					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
-					:send-message="handleSendMessage" :validate-message="validateOutgoingMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
+					:send-message="handleSendMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
 					:isDisabled="!isRealtimeReady"
 				/>
 			</template>
@@ -177,7 +177,7 @@ import ConversationEncryptionControl from '@/components/Messenger/ConversationEn
 import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
-import { checkedChatJson, spaceWireMessage, dmWireMessage } from '@/utils/chatMessageBudget';
+import { spaceWireMessage } from '@/utils/chatMessageBudget';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
@@ -341,13 +341,8 @@ const buildOutgoingMessage = (payload, scope) => ({
     }),
     attachmentFrontIds:payload.attachmentFrontIds, receiver_uid:scope.target,
 });
-const validateOutgoingMessage = (payload, scope) => {
-    const wire=dmWireMessage(buildOutgoingMessage(payload,scope));
-    checkedChatJson({...wire,content:payload.content});
-    checkedChatJson(wire);
-    // Plaintext length is enforced in the store only after existing policy
-    // resolution. Protected HTTP messages retain their own envelope limit.
-};
+// The store resolves the DM encryption policy before validating the selected
+// transport. A protected binary upload never serializes the ordinary WS frame.
 const handleSendMessage = (messageData, retry, scope) => {
     const peer = scope.target;
     const frontId = messageData.frontId;
