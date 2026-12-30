@@ -3,6 +3,7 @@ import { test, expect } from '@playwright/test';
 // Real built Vue composer, same-origin local PostgreSQL/WS stack. Never send
 // files to production. Linux WebKit is Safari-like, not native iOS Photos.
 test('photo composer rejects unsupported inputs, sends PNG and shows precise WS upload error', async ({page}, testInfo) => {
+  test.setTimeout(120000);
   const base = new URL(process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173');
   expect(['127.0.0.1','localhost']).toContain(base.hostname);
   let frontId;
@@ -68,8 +69,7 @@ test('photo composer rejects unsupported inputs, sends PNG and shows precise WS 
     await expect(composer.getByRole('alert')).toContainText('отдельными сообщениями');
     await expect(composer.locator('.composer-file')).toHaveCount(1);
   }
-  if (testInfo.project.name === 'chromium') {
-    test.setTimeout(120000);
+  { // Identical whole-frame regression on every configured browser/device.
     const before=roomFrames;
     // Exact UTF-8 (not JS string length): caption alone is >16 MiB with
     // serialization. Keep the existing valid photo and text in the real UI.
@@ -126,7 +126,6 @@ test('photo composer rejects unsupported inputs, sends PNG and shows precise WS 
 // Real authenticated Messenger socket; the self-conversation avoids sending
 // anything to another person. Only the list fixture is overridden, not WS.
 test('DM oversized complete wire never dispatches; valid photo ACK clears matching warning', async ({page},testInfo)=>{
-  test.skip(testInfo.project.name!=='chromium','Large UTF-8 regression on Chromium');
   test.setTimeout(120000);
   const base=new URL(process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173');
   expect(['127.0.0.1','localhost']).toContain(base.hostname);
@@ -149,7 +148,10 @@ test('DM oversized complete wire never dispatches; valid photo ACK clears matchi
   const user=await page.evaluate(()=>document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters.getUser);
   await page.route('**/api/messenger/dialogs',route=>route.fulfill({json:{status:'ok',dialogs:[{partner_id:user.uid,partner:{username:handle,display_name:'Self fixture'},last_message:'Fixture',unread_count:0}]}}));
   // Use the actual server's encryption policy and ACL for this own dialog.
-  await page.locator('.desktop-nav a[href="/messenger"]').click();
+  const messengerLink=page.locator('a[href="/messenger"]:visible').first();
+  await expect(messengerLink).toBeVisible();
+  await messengerLink.click();
+  await expect(page).toHaveURL(/\/messenger$/);
   await page.locator(`[data-peer="${user.uid}"]`).click();
   const composer=page.locator('.composer'),input=composer.getByPlaceholder('Сообщение',{exact:true});
   await expect(input).toBeEnabled();
