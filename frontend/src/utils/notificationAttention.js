@@ -26,3 +26,18 @@ export const spaceReplyLocation = (roomUid, notificationUid) => ({
     name: 'space', params: { uid: roomUid },
     ...(notificationUid ? { query: { reply: notificationUid } } : {}),
 });
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const validUuid = value => typeof value === 'string' && uuid.test(value);
+
+// Login preserves a validated opaque reply pair only, not a general return URL.
+export function spaceReplyLoginQuery(route) {
+    if (route.name === 'notifications') return { replyInbox: '1' };
+    return route.name === 'space' && validUuid(route.params?.uid) && validUuid(route.query?.reply)
+        ? { replyRoom: route.params.uid, reply: route.query.reply } : {};
+}
+export function spaceReplyAfterLogin(query) {
+    return validUuid(query?.replyRoom) && validUuid(query?.reply)
+        ? spaceReplyLocation(query.replyRoom, query.reply)
+        : query?.replyInbox === '1' ? { name: 'notifications' } : null;
+}

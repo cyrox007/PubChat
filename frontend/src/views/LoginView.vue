@@ -63,14 +63,16 @@
 
 <script setup>
 import { onMounted, ref } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
 import AuthService from '@/API/AuthService';
 import CSRFService from '@/API/CSRFService';
 import { useAuthRetryCooldown } from '@/utils/authRetryCooldown';
+import { spaceReplyAfterLogin } from '@/utils/notificationAttention';
 
 const router = useRouter();
+const route = useRoute();
 const store = useStore();
 
 const identifier = ref('');
@@ -90,7 +92,7 @@ const handleLogin = async () => {
 			password: password.value,
 		});
 		await store.dispatch('applyIdentitySession', response.data);
-		await router.replace({ name: 'chats' });
+		await router.replace(spaceReplyAfterLogin(route.query) || { name: 'chats' });
 	} catch (error) {
 		const errorType = error.response?.data?.detail?.error_type;
 		if (errorType === 'invalid_credentials' || error.response?.status === 401) {

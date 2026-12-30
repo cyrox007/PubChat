@@ -58,3 +58,5 @@ if (process.exitCode) process.exit(process.exitCode);
 console.log('PWA manifest/service-worker/Web Push guard passed');
 
 await import('./check-pwa-offline.mjs');
+
+await import('./check-web-push-exact-link.mjs');

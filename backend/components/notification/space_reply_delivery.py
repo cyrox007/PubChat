@@ -31,12 +31,15 @@ logger = setup_logger(__name__)
 SPACE_REPLY_KIND = "space_reply"
 
 
-def space_reply_push_payload(room_uid: UUID) -> dict[str, str]:
+def space_reply_push_payload(room_uid: UUID, *, web_notification_uid: UUID | None = None) -> dict[str, str]:
+    route = f"/spaces/{room_uid}"
+    if web_notification_uid is not None:
+        route += f"?reply={web_notification_uid}"
     return {
         "type": "space_reply",
         "title": "Ответ в пространстве PubChat",
         "body": "Ответили на ваше сообщение.",
-        "url": f"/spaces/{room_uid}",
+        "url": route,
         "room_uid": str(room_uid),
         "tag": f"pubchat-space-reply:{room_uid}",
     }
@@ -283,7 +286,8 @@ async def queue_space_reply(
     return recipient_account
 
 
-async def space_reply_claim_payload(db: AsyncSession, aggregate_key: str, account_uid: UUID) -> dict | None:
+async def space_reply_claim_payload(db: AsyncSession, aggregate_key: str, account_uid: UUID, *,
+                                    exact_web_link: bool = False) -> dict | None:
     """Re-check live room membership, block and user-read state before external delivery."""
     if not aggregate_key.startswith("space-reply:"):
         return None
@@ -306,4 +310,4 @@ async def space_reply_claim_payload(db: AsyncSession, aggregate_key: str, accoun
     )
     if accounts is None:
         return None
-    return space_reply_push_payload(item.context_room_uid)
+    return space_reply_push_payload(item.context_room_uid, web_notification_uid=uid if exact_web_link else None)

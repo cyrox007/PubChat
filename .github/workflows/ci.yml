@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Temporary stacked base for #217; remove when retargeted to main.
+    branches: [main, feature/156-exact-space-reply-link]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
