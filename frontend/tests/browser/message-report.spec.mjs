@@ -79,6 +79,13 @@ test('Space and encrypted DM report only the selected source and explicit commen
   const expected = { source_type: 'space_message', source_uid: roomUid, category: 'privacy', description: 'Explicit fixture comment' };
   expect(requests).toEqual([expected, expected]);
 
+  // On mobile, the full-screen Space intentionally hides global navigation.
+  // Use the real back action before navigating to Messenger, just as a user would.
+  const backToSpaces = page.getByRole('button', { name: 'Назад к пространствам' });
+  if (await backToSpaces.isVisible()) {
+    await backToSpaces.click();
+    await expect(page).toHaveURL(/\/$/);
+  }
   await page.locator('a[href="/messenger"]:visible').first().click();
   await expect(page).toHaveURL(/\/messenger$/);
   await expect(page.locator('.dm-shell')).toBeVisible();
