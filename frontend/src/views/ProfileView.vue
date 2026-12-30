@@ -62,6 +62,7 @@
 			</section>
 
 			<PersonaSwitcher v-if="profile.is_self" @activated="refreshActivePersona" />
+			<AccountMediaQuota v-if="profile.is_self && !isEditing && profile.uid === currentUser.uid && route.params.uid === currentUser.uid" />
 
 			<AchievementShelf :account-uid="profile.uid" :is-self="profile.is_self" />
 
@@ -166,6 +167,7 @@ import AuthService from '@/API/AuthService';
 import CSRFService from '@/API/CSRFService';
 import EngagementService from '@/API/EngagementService';
 import AchievementShelf from '@/components/Profile/AchievementShelf.vue';
+import AccountMediaQuota from '@/components/Profile/AccountMediaQuota.vue';
 import PersonaSwitcher from '@/components/Profile/PersonaSwitcher.vue';
 
 const route = useRoute();
