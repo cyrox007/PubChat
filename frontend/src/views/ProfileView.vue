@@ -1,6 +1,6 @@
 <template>
 	<main class="profile-page">
-		<section v-if="isLoading" class="profile-card profile-card--loading" aria-live="polite">
+		<section v-if="isLoading && !profile" class="profile-card profile-card--loading" role="status" aria-label="Загружаем профиль">
 			<div class="profile-skeleton profile-skeleton--avatar"></div>
 			<div class="profile-skeleton profile-skeleton--title"></div>
 			<div class="profile-skeleton"></div>
@@ -9,15 +9,15 @@
 		<section v-else-if="errorMessage" class="profile-card profile-empty" role="alert">
 			<h1>Профиль недоступен</h1>
 			<p>{{ errorMessage }}</p>
+			<button v-if="retryableError" class="ui-button ui-button--primary" type="button" @click="resolveProfileUid">Повторить</button>
 			<RouterLink class="ui-button ui-button--secondary" to="/">Вернуться к пространствам</RouterLink>
 		</section>
 
 		<template v-else-if="profile">
-			<section class="profile-card profile-hero" :class="profileAppearanceClasses">
+			<section class="profile-card profile-hero" :class="profileAppearanceClasses" :aria-busy="isLoading">
 				<div class="profile-avatar" :class="avatarFrameClass" aria-hidden="true">
 					<img v-if="profile.avatar" :src="avatarUrl" alt="" />
 					<span v-else>{{ avatarFallback }}</span>
-					<span class="presence-dot" :class="{ 'presence-dot--self': profile.is_self }"></span>
 				</div>
 
 				<div class="profile-main">
@@ -40,7 +40,7 @@
 				</div>
 
 				<div class="profile-actions">
-					<button v-if="profile.is_self" class="ui-button ui-button--primary" @click="toggleEdit">
+					<button v-if="profile.is_self" ref="editToggle" class="ui-button ui-button--primary" type="button" :disabled="isSaving" :aria-expanded="isEditing" aria-controls="profile-edit" @click="toggleEdit">
 						{{ isEditing ? 'Закрыть настройки' : 'Настроить образ' }}
 					</button>
 					<RouterLink v-if="profile.is_self" class="ui-button ui-button--secondary" :to="{ name: 'persona-style' }">Стиль образа</RouterLink>
@@ -61,25 +61,22 @@
 				<p>{{ contactPolicyDescription }}</p>
 			</section>
 
-			<PersonaSwitcher v-if="profile.is_self" @activated="refreshActivePersona" />
-
-			<AchievementShelf :account-uid="profile.uid" :is-self="profile.is_self" />
-
 			<Transition name="ui-state">
-			<section v-if="profile.is_self && isEditing" class="profile-card settings-card">
+			<section v-if="profile.is_self && isEditing" id="profile-edit" class="profile-card settings-card" aria-labelledby="profile-edit-title">
 				<header class="settings-header">
 					<div>
 						<p class="section-eyebrow">Persona</p>
-						<h2>Как вас видят люди</h2>
+						<h2 id="profile-edit-title" ref="editHeading" tabindex="-1">Как вас видят люди</h2>
 					</div>
 					<p>Account, вход и безопасность сюда не смешиваются — это отдельные настройки.</p>
 				</header>
 
-				<div v-if="saveMessage" :class="['ui-notice', saveState === 'error' ? 'ui-notice--danger' : 'ui-notice--success']" role="status">
+				<div v-if="saveMessage" :class="['ui-notice', saveState === 'error' ? 'ui-notice--danger' : 'ui-notice--success']" :role="saveState === 'error' ? 'alert' : 'status'">
 					{{ saveMessage }}
 				</div>
 
 				<form class="settings-grid" @submit.prevent="saveProfile">
+					<fieldset class="settings-fields" :disabled="isSaving">
 					<label class="field">
 						<span>Отображаемое имя</span>
 						<input v-model.trim="editForm.display_name" class="ui-input" maxlength="80" required />
@@ -144,6 +141,7 @@
 					<p v-if="identity.persona?.is_primary === false" class="field--wide">
 						Дополнительный образ пока приватен. Политика личных сообщений остаётся у основного Persona.
 					</p>
+					</fieldset>
 					<div class="settings-actions field--wide">
 						<button class="ui-button ui-button--primary" type="submit" :disabled="isSaving" :aria-busy="isSaving ? 'true' : 'false'">
 							<span v-if="isSaving" class="button-pending"><span class="ui-spinner" aria-hidden="true"></span>Сохраняем…</span>
@@ -153,12 +151,14 @@
 				</form>
 			</section>
 			</Transition>
+			<PersonaSwitcher v-if="profile.is_self && !isEditing" :key="profile.uid" @activated="refreshActivePersona" />
+			<AchievementShelf v-if="!isEditing" :key="profile.uid" :account-uid="profile.uid" :is-self="profile.is_self" />
 		</template>
 	</main>
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
@@ -176,6 +176,12 @@ const profile = ref(null);
 const appearance = ref(null);
 const isLoading = ref(true);
 const errorMessage = ref('');
+const retryableError = ref(false);
+const editToggle = ref(null);
+const editHeading = ref(null);
+let loadGeneration = 0;
+let saveGeneration = 0;
+let subscribedUid = null;
 const isEditing = ref(false);
 const isSaving = ref(false);
 const saveMessage = ref('');
@@ -243,47 +249,65 @@ const hydrateEditForms = () => {
 	privacyForm.share_birthday_with_friends = Boolean(identity.value.privacy?.share_birthday_with_friends);
 };
 
-const loadProfileAppearance = async () => {
-	appearance.value = null;
-	if (!profile.value?.persona_uid) return;
-	try {
-		const response = await EngagementService.personaAppearance(profile.value.persona_uid);
-		appearance.value = response.data.appearance || null;
-	} catch (error) {
-		console.error('Не удалось загрузить оформление Persona:', error);
-	}
-};
-
-const loadProfile = async (uid) => {
+const scope = () => [currentUser.value.uid, identity.value.persona?.uid, route.params.uid].join('|');
+const loadProfile = async (uid, { preserveEditor = false } = {}) => {
 	if (!uid) return;
+	const generation = ++loadGeneration;
+	const requestedScope = scope();
+	const current = () => generation === loadGeneration && requestedScope === scope();
+	if (!preserveEditor) {
+		profile.value = null;
+		appearance.value = null;
+	}
 	isLoading.value = true;
 	errorMessage.value = '';
+	retryableError.value = false;
 	try {
+		let nextProfile;
 		if (uid === currentUser.value.uid && identity.value.persona?.is_primary === false) {
 			const persona = identity.value.persona;
-			profile.value = {
+			nextProfile = {
 				...persona, uid, persona_uid: persona.uid,
 				is_self: true, contact_policy: identity.value.privacy?.dm_policy || 'nobody',
 			};
 		} else {
 			const response = await AuthService.getProfile(uid);
-			profile.value = response.data.profile;
+			nextProfile = response.data.profile;
 		}
-		document.title = `${profile.value.display_name} — PubChat`;
-		hydrateEditForms();
-		await loadProfileAppearance();
+		if (!current()) return;
+		profile.value = nextProfile;
+		document.title = `${nextProfile.display_name} — PubChat`;
+		if (!preserveEditor) hydrateEditForms();
+		try {
+			const response = nextProfile.persona_uid && await EngagementService.personaAppearance(nextProfile.persona_uid);
+			if (current()) appearance.value = response?.data?.appearance || null;
+		} catch {
+			if (current()) appearance.value = null;
+		}
 	} catch (error) {
+		if (!current()) return;
 		profile.value = null;
 		appearance.value = null;
-		if (error.response?.status === 403) errorMessage.value = 'Этот образ доступен только выбранному кругу людей.';
-		else if (error.response?.status === 404) errorMessage.value = 'Такого профиля больше нет.';
+		const status = error.response?.status;
+		if (preserveEditor && ![401, 403, 404].includes(status)) {
+			const persona = identity.value.persona || {};
+			profile.value = { uid, persona_uid: persona.uid, is_self: true, display_name: persona.display_name, handle: persona.handle, avatar: persona.avatar, bio: persona.bio, city: persona.city, country: persona.country, social_intent: persona.social_intent, contact_policy: identity.value.privacy?.dm_policy };
+			saveState.value = 'success';
+			saveMessage.value = 'Изменения сохранены. Не удалось обновить отображение профиля.';
+			return;
+		}
+		retryableError.value = ![401, 403, 404].includes(status);
+		if (status === 401) errorMessage.value = 'Сессия истекла. Войдите снова.';
+		else if (status === 403) errorMessage.value = 'Этот образ доступен только выбранному кругу людей.';
+		else if (status === 404) errorMessage.value = 'Такого профиля больше нет.';
 		else errorMessage.value = 'Не удалось загрузить профиль.';
 	} finally {
-		isLoading.value = false;
+		if (current()) isLoading.value = false;
 	}
 };
 
 const resolveProfileUid = async () => {
+	if (!['Profile', 'UserProfile'].includes(route.name)) return;
 	const uid = route.params.uid || currentUser.value.uid;
 	if (!uid) return;
 	if (!route.params.uid) {
@@ -296,42 +320,53 @@ const resolveProfileUid = async () => {
 const refreshActivePersona = async () => {
 	isEditing.value = false;
 	saveMessage.value = '';
-	await loadProfile(currentUser.value.uid);
+	// The identity-scope watcher reloads the profile on actual Persona change.
 };
 
-const toggleEdit = () => {
+const toggleEdit = async () => {
+	if (isSaving.value) return;
 	isEditing.value = !isEditing.value;
 	saveMessage.value = '';
 	if (isEditing.value) hydrateEditForms();
+	await nextTick();
+	(isEditing.value ? editHeading.value : editToggle.value)?.focus();
 };
 
 const saveProfile = async () => {
+	if (isSaving.value || !profile.value?.is_self) return;
+	const generation = ++saveGeneration;
+	const requestedScope = scope();
+	const current = () => generation === saveGeneration && requestedScope === scope();
+	const isPrimary = identity.value.persona?.is_primary !== false;
+	const { date_of_birth, ...personaFields } = editForm;
+	const privacy = { ...privacyForm };
 	isSaving.value = true;
 	saveMessage.value = '';
 	try {
 		await CSRFService.getCSRF();
-		const { date_of_birth, ...personaFields } = editForm;
-		const personaPayload = identity.value.persona?.is_primary === false
-			? personaFields : { ...personaFields, date_of_birth: date_of_birth || null };
+		if (!current()) return;
+		const personaPayload = isPrimary ? { ...personaFields, date_of_birth: date_of_birth || null } : personaFields;
 		const personaResponse = await AuthService.updatePersona(personaPayload);
-		const data = identity.value.persona?.is_primary === false
-			? personaResponse.data
-			: (await AuthService.updatePrivacy({ ...privacyForm })).data;
+		if (!current()) return;
+		const data = isPrimary ? (await AuthService.updatePrivacy(privacy)).data : personaResponse.data;
+		if (!current()) return;
 		store.commit('setUser', data.user || personaResponse.data.user);
 		store.commit('setIdentity', {
 			account: data.account,
 			persona: data.persona,
 			privacy: data.privacy,
 			role: data.role,
+			access_restriction: Object.hasOwn(data, 'access_restriction') ? data.access_restriction : identity.value.access_restriction,
 		});
 		saveState.value = 'success';
 		saveMessage.value = 'Изменения сохранены.';
-		await loadProfile(currentUser.value.uid);
+		await loadProfile(currentUser.value.uid, { preserveEditor: true });
 	} catch {
+		if (!current()) return;
 		saveState.value = 'error';
-		saveMessage.value = 'Не удалось сохранить изменения.';
+		saveMessage.value = 'Не удалось сохранить все изменения. Проверьте поля и повторите попытку.';
 	} finally {
-		isSaving.value = false;
+		if (current()) isSaving.value = false;
 	}
 };
 
@@ -342,24 +377,38 @@ const openChatWithUser = async () => {
 };
 const openAdminPanel = () => router.push(`/admin/profile/${profile.value.uid}`);
 
-watch(() => route.params.uid, async (uid) => {
-	if (uid) {
-		await loadProfile(uid);
-		if (uid !== currentUser.value.uid) store.dispatch('messenger/subscribeToStatuses', [uid]);
-	}
+const syncStatusSubscription = () => {
+	const uid = ['Profile', 'UserProfile'].includes(route.name) && route.params.uid !== currentUser.value.uid ? route.params.uid : null;
+	if (subscribedUid === uid) return;
+	if (subscribedUid) store.dispatch('messenger/unsubscribeFromStatuses', [subscribedUid]);
+	subscribedUid = uid;
+	if (subscribedUid) store.dispatch('messenger/subscribeToStatuses', [subscribedUid]);
+};
+
+watch(scope, async () => {
+	++saveGeneration;
+	isSaving.value = false;
+	isEditing.value = false;
+	saveMessage.value = '';
+	syncStatusSubscription();
+	await resolveProfileUid();
 });
 
-onMounted(resolveProfileUid);
+onMounted(() => {
+	syncStatusSubscription();
+	resolveProfileUid();
+});
 onUnmounted(() => {
-	const uid = route.params.uid;
-	if (uid && uid !== currentUser.value.uid) store.dispatch('messenger/unsubscribeFromStatuses', [uid]);
+	++loadGeneration;
+	++saveGeneration;
+	if (subscribedUid) store.dispatch('messenger/unsubscribeFromStatuses', [subscribedUid]);
 });
 </script>
 
 <style scoped>
-.profile-page { width: min(100%, 62rem); margin: 0 auto; padding: var(--ui-space-5) 0 var(--ui-space-10); display: grid; gap: var(--ui-space-4); }
+.profile-page { min-width: 0; width: min(100%, 52rem); margin: 0 auto; padding: var(--ui-space-5) 0 var(--ui-space-10); display: grid; gap: var(--ui-space-4); }
 .profile-card { background: var(--ui-surface); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-xl); box-shadow: var(--ui-shadow-sm); padding: clamp(1rem, 3vw, 1.5rem); }
-.profile-hero { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--ui-space-5); overflow: hidden; }
+.profile-hero { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--ui-space-3); overflow: hidden; }
 .profile-hero--background-soft { background: linear-gradient(145deg, var(--ui-surface) 45%, var(--ui-primary-soft) 190%); }
 .profile-hero--background-paper { background: color-mix(in srgb, var(--ui-surface) 92%, var(--ui-warning-soft)); }
 .profile-hero--background-mist { background: color-mix(in srgb, var(--ui-surface) 90%, var(--ui-info-soft)); }
@@ -375,12 +424,12 @@ onUnmounted(() => {
 .profile-avatar--frame-badge::before { content: '✦'; position: absolute; top: -.45rem; right: -.45rem; z-index: 2; width: 1.65rem; height: 1.65rem; display: grid; place-items: center; border: 2px solid var(--ui-surface); border-radius: 50%; background: var(--ui-primary); color: var(--ui-primary-contrast); font-size: .72rem; }
 .presence-dot { position: absolute; right: 0.35rem; bottom: 0.35rem; width: 0.9rem; height: 0.9rem; border-radius: 50%; background: var(--ui-success); border: 3px solid var(--ui-surface); }
 .presence-dot--self { background: var(--ui-primary); }
-.profile-main { min-width: 0; }
+.profile-main { min-width: 0; overflow-wrap: anywhere; }
 .profile-title-row { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--ui-space-3); }
 .profile-handle, .section-eyebrow { margin: 0; color: var(--ui-text-muted); font-size: var(--ui-text-sm); }
-h1 { margin: 0.1rem 0 0; font-size: clamp(1.5rem, 4vw, 2rem); line-height: var(--ui-leading-tight); }
+h1 { margin: 0.1rem 0 0; font-size: clamp(1.375rem, 4vw, 1.875rem); line-height: var(--ui-leading-tight); }
 h2 { margin: 0.15rem 0 0; font-size: var(--ui-text-lg); }
-.profile-bio { margin: var(--ui-space-3) 0; color: var(--ui-text-muted); white-space: pre-wrap; }
+.profile-bio { margin: var(--ui-space-2) 0; color: var(--ui-text-muted); white-space: pre-wrap; }
 .persona-status { display: inline-flex; align-items: center; gap: var(--ui-space-2); margin: 0 0 var(--ui-space-3); padding: .45rem .7rem; border: 1px solid color-mix(in srgb, var(--ui-primary) 22%, var(--ui-border)); border-radius: var(--ui-radius-pill); background: color-mix(in srgb, var(--ui-surface) 82%, transparent); color: var(--ui-text); font-size: var(--ui-text-sm); font-weight: 650; }
 .persona-status i { color: var(--ui-primary); }
 .profile-meta { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); align-items: center; color: var(--ui-text-muted); font-size: var(--ui-text-sm); }
@@ -390,17 +439,20 @@ h2 { margin: 0.15rem 0 0; font-size: var(--ui-text-lg); }
 .self-chip { background: var(--ui-surface-muted); color: var(--ui-text-muted); }
 .profile-actions { display: flex; flex-direction: column; gap: var(--ui-space-2); min-width: 10rem; }
 .profile-actions a { text-decoration: none; }
+.profile-actions .ui-button, .settings-actions .ui-button, .profile-empty .ui-button { min-height: 44px; min-width: 44px; white-space: normal; text-align: center; justify-content: center; }
 .button-pending { display: inline-flex; align-items: center; gap: var(--ui-space-2); }
 .ui-button:disabled { cursor: not-allowed; opacity: 0.55; }
 .contact-context { display: grid; grid-template-columns: minmax(12rem, 0.8fr) 1.2fr; gap: var(--ui-space-5); align-items: center; }
 .contact-context p { margin: 0; color: var(--ui-text-muted); }
 .settings-header { display: flex; justify-content: space-between; gap: var(--ui-space-6); margin-bottom: var(--ui-space-5); }
 .settings-header > p { max-width: 28rem; margin: 0; color: var(--ui-text-muted); }
-.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-space-4); }
+.settings-grid { display: grid; gap: var(--ui-space-4); }
+.settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ui-space-4); }
+.field .ui-input { min-width: 0; width: 100%; min-height: 44px; }
 .field { display: grid; gap: var(--ui-space-2); font-size: var(--ui-text-sm); font-weight: 650; }
 .field--wide { grid-column: 1 / -1; }
 .toggle-row { display: flex; gap: var(--ui-space-3); align-items: flex-start; padding: var(--ui-space-3); border-radius: var(--ui-radius-md); background: var(--ui-surface-soft); font-weight: 400; }
-.toggle-row input { margin-top: 0.25rem; width: 1.1rem; height: 1.1rem; accent-color: var(--ui-primary); }
+.toggle-row input { flex-shrink: 0; margin-top: 0.25rem; width: 1.2rem; height: 1.2rem; accent-color: var(--ui-primary); }
 .toggle-row strong, .toggle-row small { display: block; }
 .toggle-row small { margin-top: var(--ui-space-1); color: var(--ui-text-muted); }
 .settings-actions { display: flex; justify-content: flex-end; }
@@ -416,15 +468,21 @@ h2 { margin: 0.15rem 0 0; font-size: var(--ui-text-lg); }
 @keyframes pulse { to { opacity: 0.45; } }
 @media (max-width: 760px) {
 	.profile-page { padding: var(--ui-space-3) 0 var(--ui-space-8); }
-	.profile-hero { grid-template-columns: auto 1fr; align-items: start; }
+	.profile-hero { grid-template-columns: 64px minmax(0,1fr); align-items: start; }
+	.profile-avatar { width: 64px; }
+	.profile-main { display: contents; }
+	.profile-title-row { min-width: 0; overflow-wrap: anywhere; }
+	.profile-bio, .profile-meta, .persona-status { grid-column: 1 / -1; margin: 0; }
+	.profile-meta { overflow-wrap: anywhere; }
 	.profile-actions { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; min-width: 0; }
 	.profile-actions .ui-button { flex: 1; }
 	.profile-title-row { display: block; }
 	.intent-chip { margin-top: var(--ui-space-2); }
-	.contact-context, .settings-grid { grid-template-columns: 1fr; }
+	.contact-context, .settings-fields { grid-template-columns: 1fr; }
 	.field--wide { grid-column: auto; }
 	.settings-header { display: block; }
 	.settings-header > p { margin-top: var(--ui-space-2); }
+	.settings-actions .ui-button { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .profile-skeleton { animation: none; } }
 </style>
