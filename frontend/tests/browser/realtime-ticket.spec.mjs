@@ -4,12 +4,16 @@ const WAIT_MS = 16000;
 
 // Run against the CI same-origin backend, not production. The account is
 // isolated to CI PostgreSQL. Mobile WebKit is Safari-like but not iOS hardware.
-test('mobile WebKit: registration -> ticket -> WSS auth -> realtime_ready -> reload', async ({
+test('browser channel: registration -> ticket -> WSS auth -> realtime_ready -> reload', async ({
   browser,
 }, testInfo) => {
-  test.skip(testInfo.project.name !== 'webkit', 'Safari-like realtime contract');
+  const mobileWebKit = ['webkit', 'iphone-webkit'].includes(testInfo.project.name);
+  test.skip(!mobileWebKit && !['chrome', 'edge'].includes(testInfo.project.name), 'Targeted realtime contract');
 
-  const context = await browser.newContext({ ...devices['iPhone 13'] });
+  const context = await browser.newContext({
+    baseURL: testInfo.project.use.baseURL,
+    ...(mobileWebKit ? devices['iPhone 13'] : devices['Desktop Chrome']),
+  });
   const page = await context.newPage();
   const runtimeFailures = [];
   page.on('pageerror', (error) => runtimeFailures.push(String(error)));

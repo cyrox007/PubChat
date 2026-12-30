@@ -81,3 +81,34 @@ Automated WebKit существенно сильнее API-only теста, но
 Playwright browser smoke является отдельным обязательным gate. Network trace и video выключены, чтобы CI artifacts не становились новым местом хранения auth/private data; при падении сохраняется только screenshot.
 
 Production dependency security также является gate: frontend проверяется `npm audit --omit=dev --audit-level=high`, backend — pinned `pip-audit`. Известные production vulnerabilities не маскируются allow-list исключениями в этом checkpoint.
+
+## Дополнительная матрица: бренды браузеров и настоящий Safari
+
+Запуск: автоматически для PR в `main` с изменениями frontend, backend или
+browser CI; вручную: GitHub Actions → **Extended browser validation** → **Run workflow**.
+Обычный PR-gate не меняется: bundled Chromium, Firefox, desktop WebKit и
+mobile Chromium. Расширенный запуск выполняется отдельно, с лимитом 18 минут
+на задачу и только на одноразовых локальных данных. В приложении нет
+специальных тестовых переключателей, внешних аккаунтов или отправок в production.
+
+- **Google Chrome и Microsoft Edge**: установленные стабильные каналы
+  `chrome` и `msedge`, а не переименованный Chromium. Общие сценарии проверяют
+  регистрацию, смену маршрутов, сессию после reload и новый realtime ticket.
+- **iPhone WebKit**: профиль iPhone 13 в Playwright, проверка touch-viewport,
+  WebSocket, мобильной вёрстки чата и подсказки установки. Это эмуляция:
+  не Safari.app и не проверка установленной iOS PWA.
+- **Нативный Safari на macOS**: отдельный smoke на `macos-15` через Apple
+  `/usr/bin/safaridriver`. Проверяется реальная регистрация, переход в личные
+  сообщения, новое подключение после reload, сохранение черновика и
+  вложения при работе с панелью пространства, отправка и повторная отрисовка
+  синтетического изображения после загрузки истории. Версия Safari
+  выводится из WebDriver capabilities; недоступный Safari означает
+  ошибку проверки, а не успешный WebKit-прогон.
+
+На физическом iPhone отдельно проверяются запуск с экрана «Домой»,
+фоновые переходы, системная клавиатура и медиапикер, системные уведомления,
+а также смена Wi-Fi/сотовой сети. Ничего из этого не подтверждается этим CI.
+
+Документация: [Apple WebDriver](https://developer.apple.com/documentation/safari-developer-tools/macos-enabling-webdriver),
+[GitHub macOS runner](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md),
+[Playwright browsers](https://playwright.dev/docs/browsers).

@@ -1,0 +1,286 @@
+"""A small W3C WebDriver smoke using Apple's own macOS safaridriver."""
+import base64
+import json
+import struct
+import tempfile
+import time
+import uuid
+import zlib
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+DRIVER = "http://127.0.0.1:4444"
+# Do not allow this test to register users or create content on a public host.
+APP = "http://127.0.0.1:4173"
+ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
+
+
+def command(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = Request(DRIVER + path, data=data, method=method,
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.load(response)["value"]
+    except HTTPError as exc:
+        # Keep driver response bodies (which could carry session data) out of CI.
+        code = json.load(exc).get("value", {}).get("error", "unknown error")
+        raise RuntimeError(f"WebDriver: {code}") from None
+
+
+def wait(description, predicate):
+    until = time.monotonic() + 16
+    while time.monotonic() < until:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.2)
+    raise AssertionError(f"Safari timed out: {description}")
+
+
+
+def fixture_png():
+    """Deterministic 32×32 RGB image; no real user file or image dependency."""
+    def chunk(name, data):
+        payload = name + data
+        return struct.pack("!I", len(data)) + payload + struct.pack("!I", zlib.crc32(payload))
+
+    size = 32
+    scanline = b"\0" + bytes([34, 120, 200]) * size
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanline * size))
+            + chunk(b"IEND", b""))
+
+
+def matching_raster_signature(probe):
+    """Only public fixture MIME and a 12-byte raster signature are considered."""
+    signature = probe.get("header", "")
+    mime = probe.get("mime", "")
+    return ((mime == "image/png" and signature.startswith("89504e470d0a1a0a"))
+            or (mime == "image/jpeg" and signature.startswith("ffd8ff"))
+            or (mime == "image/webp" and signature.startswith("52494646") and signature[16:24] == "57454250")
+            or (mime == "image/gif" and signature[:12] in ("474946383761", "474946383961")))
+
+def main():
+    def driver_ready():
+        try:
+            return command("GET", "/status").get("ready")
+        except URLError:
+            return False
+
+    wait("driver readiness", driver_ready)
+    session = command("POST", "/session", {"capabilities": {
+        "alwaysMatch": {"browserName": "safari"},
+    }})
+    prefix = "/session/" + session["sessionId"]
+
+    def wd(method, path, body=None):
+        return command(method, prefix + path, body)
+
+    def js(script, *args):
+        return wd("POST", "/execute/sync", {"script": script, "args": args})
+
+    def fixture_image_probe():
+        # The source and preview were created solely by the synthetic scenario.
+        # Never return a Blob URL, full file contents, filename, or user data.
+        return wd("POST", "/execute/async", {"script": """
+            const finish = arguments[arguments.length - 1];
+            const el = document.querySelector('.composer-file img');
+            const preview = {present: !!el, complete: el?.complete ?? false,
+                width: el?.naturalWidth ?? 0, height: el?.naturalHeight ?? 0};
+            const inspect = async blob => ({mime: blob.type, size: blob.size,
+                header: [...new Uint8Array(await blob.slice(0,12).arrayBuffer())]
+                    .map(n => n.toString(16).padStart(2,'0')).join('')});
+            const work = async () => {
+                let source = window.__nativeSyntheticPhoto ?? null;
+                if (window.__nativeSyntheticPhotoPending) {
+                    source = await Promise.race([window.__nativeSyntheticPhotoPending,
+                        new Promise(resolve => setTimeout(() => resolve({error:'source_timeout'}), 3000))]);
+                }
+                if (el) {
+                    const abort = new AbortController();
+                    const timer = setTimeout(() => abort.abort(), 3000);
+                    try {
+                        const response = await fetch(el.currentSrc || el.src, {signal:abort.signal});
+                        Object.assign(preview, await inspect(await response.blob()));
+                    } catch(error) { preview.error = error?.name || 'blob_read_failed'; }
+                    finally { clearTimeout(timer); }
+                }
+                return {source, preview};
+            };
+            Promise.race([work(),new Promise(resolve=>setTimeout(()=>resolve({
+                source:window.__nativeSyntheticPhoto??null,preview,error:'probe_timeout'}),8000))])
+                .then(finish, error=>finish({source:window.__nativeSyntheticPhoto??null,preview,error:error?.name||'probe_failed'}));
+        """, "args": []})
+
+    def enter(selector, text, visible=True):
+        element = wait(selector, lambda: js("""
+          const el = document.querySelector(arguments[0]);
+          return el && !el.disabled && (!arguments[1] || el.getClientRects().length) ? el : null;
+        """, selector, visible))
+        return wd("POST", "/element/" + element[ELEMENT] + "/value", {"text": text})
+
+    def click(selector, text=None):
+        element = wait(text or selector, lambda: js("""
+          return [...document.querySelectorAll(arguments[0])].find(el =>
+              el.getClientRects().length && getComputedStyle(el).visibility === 'visible' && !el.disabled &&
+              (arguments[1] === null || el.textContent.trim() === arguments[1])) || null;
+        """, selector, text))
+        return wd("POST", "/element/" + element[ELEMENT] + "/click", {})
+
+    try:
+        caps = session["capabilities"]
+        assert caps["browserName"].lower() == "safari"
+        print(f"Native Safari {caps['browserVersion']}", flush=True)
+        wd("POST", "/window/rect", {"width": 1280, "height": 800})
+        wd("POST", "/url", {"url": APP + "/registration"})
+        enter('input[autocomplete="nickname"]', "Native Safari CI")
+        enter('input[autocomplete="username"]', "safari" + uuid.uuid4().hex[:12])
+        click("form.auth-form button[type=submit]", "Продолжить")
+        enter('input[aria-label="Пароль"]', "BrowserGate-2026!")
+        enter('input[type=password]:not([aria-label])', "BrowserGate-2026!")
+        click("form.auth-form button[type=submit]", "Войти в PubChat")
+        wait("authenticated shell", lambda: js(
+            "return location.pathname === '/' && !!document.querySelector('.persona-trigger')"))
+        click('a[href="/messenger"]')
+        connected = "return !!document.querySelector('.dm-shell .connection-chip--connected')"
+        wait("Messenger realtime ready", lambda: js(connected))
+        wd("POST", "/refresh", {})
+        wait("Messenger realtime ready after full reload", lambda: js(connected))
+        assert js("return location.pathname") == "/messenger"
+        wd("POST", "/url", {"url": APP + "/"})
+        click("button", "Создать пространство")
+        enter('[role=dialog] input', "Native Safari draft check")
+        click('[role=dialog] button', "Создать пространство")
+        wait("Space realtime ready", lambda: js(
+            "return location.pathname.startsWith('/spaces/') && !!document.querySelector('.connection-chip--connected')"))
+        composer = '.composer [placeholder="Сообщение"]'
+        enter(composer, "Unsent Safari draft")
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp, "native-safari.png")
+            image.write_bytes(fixture_png())
+            js("""
+                window.__nativeSyntheticPhoto = null;
+                window.__nativeSyntheticPhotoPending = null;
+                const readSource = event => {
+                    const input = event.target;
+                    const file = input.matches?.('.composer input[type=file]') && input.files?.[0];
+                    if (!file || file.name !== 'native-safari.png') return;
+                    document.removeEventListener('change', readSource, true);
+                    window.__nativeSyntheticPhoto = {mime:file.type,size:file.size};
+                    window.__nativeSyntheticPhotoPending = file.slice(0,12).arrayBuffer()
+                        .then(bytes=>Object.assign(window.__nativeSyntheticPhoto,{header:
+                            [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('')}))
+                        .catch(error=>Object.assign(window.__nativeSyntheticPhoto,{error:error?.name||'source_read_failed'}));
+                };
+                document.addEventListener('change', readSource, true);
+            """)
+            enter('.composer input[type=file]', str(image), visible=False)
+            wait("selected image draft decoded", lambda: js("""
+                const image = document.querySelector('.composer-file img');
+                return !!image && image.complete && image.naturalWidth > 0;
+            """))
+            probe = fixture_image_probe()
+            print("Synthetic native Safari photo probe:", json.dumps(probe), flush=True)
+            assert probe.get("source", {}).get("mime") == "image/png", "Synthetic source MIME mismatch"
+            assert probe["source"]["size"] == len(fixture_png()), "Synthetic source size mismatch"
+            assert matching_raster_signature(probe["source"]), "Synthetic source signature mismatch"
+            assert matching_raster_signature(probe["preview"]), "Prepared preview MIME/signature mismatch"
+            assert probe["preview"]["width"] > 0 and probe["preview"]["height"] > 0
+            info = 'button[aria-label="Открыть информацию о пространстве"]'
+            close = '.space-panel button[aria-label="Закрыть панель"]'
+
+            def panel_open(expected):
+                return js("""
+                    const toggle = document.querySelector(arguments[0]);
+                    const panel = document.querySelector('.space-panel');
+                    return !!toggle && !!panel &&
+                        (toggle.getAttribute('aria-expanded') === 'true') === arguments[1] &&
+                        (getComputedStyle(panel).visibility === 'visible') === arguments[1];
+                """, info, expected)
+
+            def assert_draft():
+                assert js("return document.querySelector(arguments[0]).value", composer) == "Unsent Safari draft"
+                assert js("return document.querySelectorAll('.composer-file').length") == 1
+
+            # Desktop sidebar is docked. Its in-panel close control is
+            # intentionally hidden above 1100px (messaging-ux.css).
+            wait("desktop viewport >1100", lambda: js("return innerWidth > 1100"))
+            click(info)
+            wait("desktop sidebar open", lambda: panel_open(True))
+            assert js("return getComputedStyle(document.querySelector(arguments[0])).display", close) == "none"
+            click(info)
+            wait("desktop sidebar closed", lambda: panel_open(False))
+            assert_draft()
+            print("PASS desktop sidebar toggle preserves draft and selected image", flush=True)
+
+            # A narrow *native Safari window*, not a claimed physical iPhone:
+            # the overlay exposes its own real close control.
+            wd("POST", "/window/rect", {"width": 900, "height": 800})
+            wait("narrow viewport <=1100", lambda: js("return innerWidth <= 1100"))
+            click(info)
+            wait("narrow sidebar open", lambda: panel_open(True))
+            click(close)
+            wait("narrow sidebar closed", lambda: panel_open(False))
+            assert_draft()
+            print("PASS narrow sidebar close preserves draft and selected image", flush=True)
+            click('.composer button[aria-label="Отправить"]')
+            wait("attachment send acknowledged", lambda: js(
+                "return document.querySelector(arguments[0])?.value === '' && "
+                "!document.querySelector('.composer__delivery, .composer-file')", composer))
+            wd("POST", "/refresh", {})
+            wait("server-persisted image visible after reload", lambda: js("""
+                return [...document.querySelectorAll('.message')].some(message =>
+                    message.textContent.includes('Unsent Safari draft') &&
+                    [...message.querySelectorAll('.media-message__images img')].some(image =>
+                        image.complete && image.naturalWidth > 0));
+            """))
+        print("PASS registration, route, realtime reload, draft retention and persisted image")
+    except Exception:
+        # Only synthetic accounts and fixture image are used. Do not collect
+        # DOM text, IDs, storage, URLs with object identifiers, or network logs.
+        # Record the small set of structural states needed to explain a failure.
+        try:
+            state = js("""
+                const visible = el => !!el && el.getClientRects().length > 0 &&
+                    getComputedStyle(el).visibility === 'visible';
+                const describe = selector => {
+                    const el = document.querySelector(selector);
+                    return {present: !!el, visible: visible(el),
+                        display: el ? getComputedStyle(el).display : null,
+                        expanded: el?.getAttribute('aria-expanded') ?? null};
+                };
+                return {viewport: [innerWidth, innerHeight],
+                    onSpace: location.pathname.startsWith('/spaces/'),
+                    onMessenger: location.pathname === '/messenger',
+                    onRegistration: location.pathname === '/registration',
+                    info: describe('button[aria-label="Открыть информацию о пространстве"]'),
+                    panel: describe('.space-panel'),
+                    close: describe('.space-panel button[aria-label="Закрыть панель"]'),
+                    composer: describe('.composer'),
+                    selectedImages: document.querySelectorAll('.composer-file').length,
+                    storedImages: document.querySelectorAll('.media-message__images img').length,
+                    deliveryNotice: !!document.querySelector('.composer__delivery')};
+            """)
+            # Probe only the synthetic selection, never an arbitrary image.
+            if state.get("onSpace"):
+                try:
+                    state["syntheticPhoto"] = fixture_image_probe()
+                except Exception as probe_error:
+                    state["syntheticPhoto"] = {"error":type(probe_error).__name__}
+            evidence = Path("native-safari-failure")
+            evidence.mkdir(exist_ok=True)
+            (evidence / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2))
+            print("Safari failure structure:", json.dumps(state, ensure_ascii=False), flush=True)
+            (evidence / "page.png").write_bytes(base64.b64decode(wd("GET", "/screenshot")))
+        except Exception as diagnostic_error:
+            print("Safari failure diagnostic unavailable:", type(diagnostic_error).__name__, flush=True)
+        raise
+    finally:
+        wd("DELETE", "")
+
+
+if __name__ == "__main__":
+    main()
