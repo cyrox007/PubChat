@@ -90,3 +90,39 @@ class LexiconSimulate(BaseModel):
     surface: LexiconSurface = "space_chat"
     revision: int | None = Field(default=None, ge=0)
     rules: list[LexiconRuleInput] | None = Field(default=None, max_length=MAX_RULES)
+
+
+# Small manually entered synthetic QA batch, not a bulk corpus interface.
+MAX_BATCH_SAMPLES = 10
+MAX_BATCH_SAMPLE_CHARS = 160
+MAX_BATCH_TOTAL_CHARS = 1000
+
+
+class LexiconBatchSample(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=MAX_BATCH_SAMPLE_CHARS)
+    expected: Literal["unmarked", "no_match", "match"] = "unmarked"
+
+    @model_validator(mode="after")
+    def nonblank(self):
+        if not self.text.strip():
+            raise ValueError("lexicon_batch_blank_sample")
+        return self
+
+
+class LexiconBatchCompare(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_active_revision: int = Field(ge=0)
+    surface: LexiconSurface = "space_chat"
+    samples: list[LexiconBatchSample] = Field(min_length=1, max_length=MAX_BATCH_SAMPLES)
+    rules: list[LexiconRuleInput] = Field(max_length=MAX_RULES)
+
+    @model_validator(mode="after")
+    def validate_batch(self):
+        if self.surface == "all":
+            raise ValueError("lexicon_batch_concrete_surface_required")
+        if sum(len(sample.text) for sample in self.samples) > MAX_BATCH_TOTAL_CHARS:
+            raise ValueError("lexicon_batch_total_too_large")
+        if len({rule.uid for rule in self.rules}) != len(self.rules):
+            raise ValueError("lexicon_duplicate_rule_uid")
+        return self

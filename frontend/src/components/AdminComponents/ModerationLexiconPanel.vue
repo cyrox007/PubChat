@@ -128,6 +128,47 @@
           </ul>
         </div>
       </section>
+      <section class="lexicon__simulator" aria-labelledby="lexicon-batch-title">
+        <h3 id="lexicon-batch-title">Сравнение на тестовых примерах</h3>
+        <p>Проверьте, как меняется действие правил относительно активной ревизии. Вводите только придуманные примеры, без настоящих сообщений и персональных данных. Результат агрегированный, ничего не публикуется и правила не активируются.</p>
+        <label>Область сравнения
+          <select v-model="batchSurface">
+            <option v-for="option in surfaceOptions.filter(item => item.value !== 'all')" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </label>
+        <div v-for="(row, index) in batchRows" :key="row.id" class="lexicon__batch-row">
+          <label>Тестовый пример {{ index + 1 }}
+            <textarea v-model="row.text" rows="2" maxlength="160" placeholder="Придуманная фраза" />
+          </label>
+          <label>Ожидание {{ index + 1 }}
+            <select v-model="row.expected">
+              <option value="unmarked">Без оценки</option>
+              <option value="no_match">Не должно быть совпадения</option>
+              <option value="match">Ожидается совпадение</option>
+            </select>
+          </label>
+          <button type="button" class="ui-button ui-button--ghost" :disabled="batchRows.length === 1" :aria-label="'Удалить пример ' + (index + 1)" @click="batchRows.splice(index, 1)">Удалить</button>
+        </div>
+        <div class="lexicon__toolbar">
+          <button type="button" class="ui-button ui-button--ghost" :disabled="batchRows.length >= 10" @click="addBatchRow">Добавить пример</button>
+          <span>{{ batchRows.length }} из 10 · {{ batchChars }} из 1000 символов</span>
+          <button type="button" class="ui-button" :disabled="busy || !batchValid" @click="compareBatch">{{ busy ? 'Подождите…' : 'Сравнить активные правила и черновик' }}</button>
+        </div>
+        <p v-if="batchError" role="alert">{{ batchError }}</p>
+        <div v-if="batchComparison" class="lexicon__result lexicon__batch-result" role="status">
+          <strong>Изменилось воздействие: {{ batchComparison.changed }} из {{ batchComparison.total }}</strong>
+          <p>Без изменений: {{ batchComparison.unchanged }}. Примеров с ручной оценкой: {{ batchComparison.labeled }}.</p>
+          <p>Активная ревизия #{{ batchComparison.active_revision }} ({{ batchComparison.active_mode === 'shadow' ? 'shadow' : 'выключена' }}). Это только сравнение предполагаемого действия, не реальная фильтрация.</p>
+          <table>
+            <caption>Сводка тестовых примеров</caption>
+            <thead><tr><th scope="col">Показатель</th><th scope="col">Активные</th><th scope="col">Черновик</th></tr></thead>
+            <tbody><tr v-for="metric in batchMetrics" :key="metric.key">
+              <th scope="row">{{ metric.label }}</th><td>{{ batchComparison.active[metric.key] }}</td><td>{{ batchComparison.draft[metric.key] }}</td>
+            </tr></tbody>
+          </table>
+          <p>Ложные совпадения и пропуски считаются только по вашим ручным ожиданиям. Этот небольшой набор не подтверждает качество правил на реальных сообщениях.</p>
+        </div>
+      </section>
       <details>
         <summary>Журнал изменений политики</summary>
         <button class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="loadAudit">Обновить журнал</button>
@@ -143,7 +184,7 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import ModerationService from '@/API/ModerationService';
 
 const allowed = ref(false);
@@ -163,6 +204,26 @@ const audit = ref([]);
 const importText = ref('');
 const compareSummary = ref('');
 const sampleSurface = ref('space_chat');
+const batchSurface = ref('space_chat');
+let nextBatchRow = 1;
+const batchRows = ref([{ id: nextBatchRow++, text: '', expected: 'unmarked' }]);
+const batchComparison = ref(null);
+const batchError = ref('');
+const batchMetrics = [
+  { key: 'matched', label: 'Совпадение' },
+  { key: 'display_changed', label: 'Изменился бы текст' },
+  { key: 'would_block', label: 'Была бы остановлена публикация' },
+  { key: 'false_positive', label: 'Ложное совпадение' },
+  { key: 'false_negative', label: 'Пропущенное совпадение' },
+];
+const batchChars = computed(() => batchRows.value.reduce((sum, row) => sum + Array.from(row.text).length, 0));
+const batchValid = computed(() => batchRows.value.length >= 1 && batchRows.value.length <= 10
+  && batchChars.value <= 1000 && batchRows.value.every(row => row.text.trim() && Array.from(row.text).length <= 160));
+const addBatchRow = () => { if (batchRows.value.length < 10) batchRows.value.push({ id: nextBatchRow++, text: '', expected: 'unmarked' }); };
+let batchGeneration = 0;
+const invalidateBatch = () => { batchGeneration++; batchComparison.value = null; batchError.value = ''; };
+watch([batchSurface, batchRows, () => policy.value.active_revision, () => policy.value.mode], invalidateBatch, { deep: true, flush: 'sync' });
+onBeforeUnmount(invalidateBatch);
 const surfaceOptions = [
   { value: 'all', label: 'Везде (plaintext)' }, { value: 'space_chat', label: 'Сообщения Space' },
   { value: 'messenger_plaintext', label: 'Обычные личные сообщения' }, { value: 'profile', label: 'Профили' },
@@ -187,7 +248,7 @@ const toWire = (item) => ({
   exceptions: item.exceptionsText.split('\n').map(x => x.trim()).filter(Boolean),
 });
 const wireRules = () => draft.value.map(toWire);
-const markDirty = () => { draftDirty.value = true; simulation.value = null; compareSummary.value = ''; };
+const markDirty = () => { draftDirty.value = true; simulation.value = null; compareSummary.value = ''; invalidateBatch(); };
 const importRules = () => {
   try {
     const parsed = JSON.parse(importText.value);
@@ -227,6 +288,7 @@ const refresh = async () => {
     policy.value = response.data.policy;
     selectedRevision.value = policy.value.active_revision;
     savedRevision.value = policy.value.active_revision;
+    invalidateBatch();
     draft.value = (policy.value.active_rules || []).map(toEditor);
     draftDirty.value = false;
     simulation.value = null;
@@ -240,6 +302,7 @@ const loadRevision = async () => {
   busy.value = true;
   try {
     const res = await ModerationService.lexiconRevision(selectedRevision.value);
+    invalidateBatch();
     draft.value = (res.data.revision.rules || []).map(toEditor);
     savedRevision.value = selectedRevision.value;
     draftDirty.value = false;
@@ -281,6 +344,36 @@ const simulate = async () => {
   } catch { flash('Проверка не выполнена: проверьте корректность правил и соединение.', true); }
   finally { busy.value = false; }
 };
+const compareBatch = async () => {
+  if (busy.value || !batchValid.value) return;
+  const payload = {
+    expected_active_revision: policy.value.active_revision,
+    surface: batchSurface.value,
+    samples: batchRows.value.map(({ text, expected }) => ({ text, expected })),
+    rules: wireRules(),
+  };
+  const generation = ++batchGeneration;
+  batchComparison.value = null;
+  batchError.value = '';
+  busy.value = true;
+  try {
+    const response = await ModerationService.compareLexiconBatch(payload);
+    if (generation !== batchGeneration) return;
+    const comparison = response.data?.comparison;
+    if (!comparison || comparison.active_revision !== payload.expected_active_revision || comparison.enforced !== false) {
+      batchError.value = 'Не удалось подтвердить результат сравнения.';
+      return;
+    }
+    batchComparison.value = comparison;
+  } catch (error) {
+    if (generation !== batchGeneration) return;
+    batchError.value = error.response?.status === 409
+      ? 'Активная ревизия изменилась. Обновите словарь и повторите сравнение.'
+      : error.response?.data?.detail?.error_type === 'lexicon_batch_work_budget_exceeded'
+        ? 'Для большого словаря уменьшите число или длину тестовых примеров.'
+        : 'Сравнение не выполнено. Проверьте правила, примеры и соединение.';
+  } finally { busy.value = false; }
+};
 const loadAudit = async () => {
   busy.value = true;
   try { audit.value = (await ModerationService.lexiconAudit({ limit: 50 })).data.events || []; }
@@ -306,6 +399,9 @@ onMounted(refresh);
 .lexicon .lexicon__toggle{display:flex;align-items:center}.lexicon__toggle input{width:auto}
 .lexicon__notice{padding:.65rem;border-radius:var(--ui-radius-md);background:var(--ui-primary-soft)}.lexicon__notice--error{background:var(--ui-danger-soft);color:var(--ui-danger)}
 .lexicon__result{padding:.85rem;border-radius:var(--ui-radius-md);background:var(--ui-surface-muted)}
+.lexicon__batch-row{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) auto;gap:.65rem;align-items:end}
+.lexicon__batch-result{overflow-x:auto}.lexicon__batch-result table{width:100%;border-collapse:collapse;font-size:.85rem}.lexicon__batch-result caption{text-align:left;font-weight:600;margin-bottom:.35rem}.lexicon__batch-result th,.lexicon__batch-result td{border-bottom:1px solid var(--ui-border);padding:.45rem;text-align:left}.lexicon__batch-result td{text-align:center}
+@media(max-width:680px){.lexicon__batch-row{grid-template-columns:1fr}}
 .lexicon__preview{white-space:pre-wrap;overflow-wrap:anywhere}
 .lexicon__empty{color:var(--ui-text-muted)}
 @media(max-width:700px){.lexicon__head{display:grid}.lexicon__head button{justify-self:start}.lexicon__toolbar>*{max-width:100%}}

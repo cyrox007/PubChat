@@ -9,9 +9,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from components.identity.model import Account, AccountRelationship
 from components.message.model import Message
@@ -39,26 +40,18 @@ def space_reply_push_payload(room_uid: UUID) -> dict[str, str]:
     }
 
 
-async def eligible_space_reply(
-    db: AsyncSession, room_uid: UUID, sender_account_uid: UUID, recipient_account_uid: UUID,
-) -> bool:
-    if sender_account_uid == recipient_account_uid:
-        return False
-    # Room has an integer primary key; public room references use Room.uid.
-    room = await Room.get_room_by_uid(db, room_uid)
-    if room is None or not room.is_active:
-        return False
-    membership = (await db.execute(
-        select(SpaceMembership.uid).where(
+def _eligibility_predicates(room_uid, sender_account_uid, recipient_account_uid):
+    # Use Room.uid (public UUID), not its integer primary key. These predicates
+    # also join the canonical reply/parent and unread event in one snapshot.
+    return (
+        sender_account_uid != recipient_account_uid,
+        exists(select(Room.uid).where(Room.uid == room_uid, Room.is_active.is_(True))),
+        exists(select(SpaceMembership.uid).where(
             SpaceMembership.room_uid == room_uid,
             SpaceMembership.account_uid == recipient_account_uid,
             SpaceMembership.status == "active",
-        ).limit(1)
-    )).scalar_one_or_none()
-    if membership is None:
-        return False
-    blocked = (await db.execute(
-        select(AccountRelationship.id).where(
+        )),
+        ~exists(select(AccountRelationship.id).where(
             AccountRelationship.relation_type == "block",
             or_(
                 and_(AccountRelationship.from_account_uid == sender_account_uid,
@@ -66,9 +59,66 @@ async def eligible_space_reply(
                 and_(AccountRelationship.from_account_uid == recipient_account_uid,
                      AccountRelationship.to_account_uid == sender_account_uid),
             ),
-        ).limit(1)
-    )).scalar_one_or_none()
-    return blocked is None
+        )),
+    )
+
+
+async def eligible_space_reply(
+    db: AsyncSession, room_uid: UUID, sender_account_uid: UUID, recipient_account_uid: UUID,
+) -> bool:
+    if sender_account_uid == recipient_account_uid:
+        return False
+    return (await db.execute(select(literal(True)).where(*_eligibility_predicates(
+        room_uid, sender_account_uid, recipient_account_uid,
+    )))).scalar_one_or_none() is True
+
+
+async def _live_reply_accounts(
+    db: AsyncSession, *, room_uid: UUID, message_uid: UUID,
+    parent_uid: UUID | None = None, sender_legacy_uid: UUID | None = None,
+    recipient_account_uid: UUID | None = None, notification_uid: UUID | None = None,
+) -> tuple[UUID, UUID] | None:
+    """Resolve authoritative live reply, parent and recipient in one SQL snapshot.
+
+    No locks are held across provider IO. A committed deletion/read before the
+    final per-target check suppresses future sends; an already started send
+    cannot be retracted. Formatted messages and previous inbox references are
+    not sufficient evidence of current recipient eligibility.
+    """
+    parent = aliased(Message, name="reply_parent")
+    sender = aliased(Account, name="reply_sender")
+    recipient = aliased(Account, name="reply_recipient")
+    statement = (
+        select(sender.uid, recipient.uid).select_from(Message)
+        .join(parent, parent.uid == Message.reply_to_uid)
+        .join(sender, sender.legacy_user_uid == Message.author_uid)
+        .join(recipient, recipient.legacy_user_uid == parent.author_uid)
+        .where(
+            Message.uid == message_uid, Message.room_uid == room_uid,
+            Message.content_type != "deleted", parent.room_uid == room_uid,
+            parent.content_type != "deleted", sender.status == "active",
+            sender.deleted_at.is_(None), recipient.status == "active",
+            recipient.deleted_at.is_(None),
+            *_eligibility_predicates(room_uid, sender.uid, recipient.uid),
+        )
+    )
+    if parent_uid is not None:
+        statement = statement.where(parent.uid == parent_uid)
+    if sender_legacy_uid is not None:
+        statement = statement.where(Message.author_uid == sender_legacy_uid)
+    if recipient_account_uid is not None:
+        statement = statement.where(recipient.uid == recipient_account_uid)
+    if notification_uid is not None:
+        statement = statement.where(exists(select(UserNotification.uid).where(
+            UserNotification.uid == notification_uid,
+            UserNotification.account_uid == recipient.uid,
+            UserNotification.kind == SPACE_REPLY_KIND,
+            UserNotification.context_room_uid == room_uid,
+            UserNotification.dedupe_key == f"reply:{message_uid}",
+            UserNotification.read_at.is_(None),
+        )))
+    row = (await db.execute(statement)).one_or_none()
+    return (row[0], row[1]) if row is not None else None
 
 
 async def queue_space_reply(
@@ -84,27 +134,13 @@ async def queue_space_reply(
     except (ValueError, TypeError, AttributeError):
         return None
 
-    parent = await db.get(Message, reply_uid)
-    if parent is None or parent.room_uid != room_uid or parent.author_uid == sender_legacy_uid:
+    accounts = await _live_reply_accounts(
+        db, room_uid=room_uid, message_uid=message_uid,
+        parent_uid=reply_uid, sender_legacy_uid=sender_legacy_uid,
+    )
+    if accounts is None:
         return None
-    sender_account = (await db.execute(
-        select(Account.uid).where(
-            Account.legacy_user_uid == sender_legacy_uid,
-            Account.status == "active",
-            Account.deleted_at.is_(None),
-        ).limit(1)
-    )).scalar_one_or_none()
-    recipient_account = (await db.execute(
-        select(Account.uid).where(
-            Account.legacy_user_uid == parent.author_uid,
-            Account.status == "active",
-            Account.deleted_at.is_(None),
-        ).limit(1)
-    )).scalar_one_or_none()
-    if sender_account is None or recipient_account is None:
-        return None
-    if not await eligible_space_reply(db, room_uid, sender_account, recipient_account):
-        return None
+    _, recipient_account = accounts
 
     current = datetime.utcnow()
     record = (
@@ -204,17 +240,10 @@ async def space_reply_claim_payload(db: AsyncSession, aggregate_key: str, accoun
         message_uid = UUID(item.dedupe_key.split(":", 1)[1])
     except (TypeError, ValueError):
         return None
-    message = await db.get(Message, message_uid)
-    if message is None or message.room_uid != item.context_room_uid or not message.reply_to_uid:
-        return None
-    sender_account_uid = (await db.execute(
-        select(Account.uid).where(
-            Account.legacy_user_uid == message.author_uid,
-            Account.status == "active", Account.deleted_at.is_(None),
-        ).limit(1)
-    )).scalar_one_or_none()
-    if sender_account_uid is None or not await eligible_space_reply(
-        db, item.context_room_uid, sender_account_uid, account_uid
-    ):
+    accounts = await _live_reply_accounts(
+        db, room_uid=item.context_room_uid, message_uid=message_uid,
+        recipient_account_uid=account_uid, notification_uid=uid,
+    )
+    if accounts is None:
         return None
     return space_reply_push_payload(item.context_room_uid)

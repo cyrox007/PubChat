@@ -3,6 +3,7 @@ import './check-e2ee-verification.mjs';
 import './check-e2ee-directory-transparency.mjs';
 import './check-call-security.mjs';
 import './check-public-asset-urls.mjs';
+import './check-moderation-case-scope.mjs';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const header = read('../src/components/HeaderComponent/index.vue');
