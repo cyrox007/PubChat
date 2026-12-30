@@ -1,4 +1,6 @@
 import os
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy.engine import URL
@@ -20,6 +22,11 @@ def _optional_positive_int(name: str) -> int | None:
 class Config:
     DEBUG = os.getenv("DEBUG", "False").lower() == "true"
 
+    # Explicit synthetic test-only local asset HTTP binding. Disabled means no
+    # routes and no storage directory access. Never enable on a live DB.
+    LOCAL_MEDIA_UPLOAD_API_ENABLED = _env_bool("LOCAL_MEDIA_UPLOAD_API_ENABLED")
+    LOCAL_MEDIA_UPLOAD_ROOT = os.getenv("LOCAL_MEDIA_UPLOAD_ROOT", "").strip()
+
     # Frontend
     FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").split(",")
 
@@ -27,6 +34,43 @@ class Config:
     SERVER_HTTP_PROTOCOL = os.getenv("SERVER_HTTP_PROTOCOL", "http://")
     SERVER_ADDR = os.getenv("SERVER_ADDR", "localhost")
     SERVER_PORT = os.getenv("SERVER_PORT", "9000")
+
+    @staticmethod
+    def _local_upload_loopback(host: str | None) -> bool:
+        if host == "localhost":
+            return True
+        try:
+            return ip_address(host or "").is_loopback
+        except ValueError:
+            return False
+
+    def ensure_local_media_upload_settings(self) -> None:
+        if not self.LOCAL_MEDIA_UPLOAD_API_ENABLED:
+            return
+        # This is intentionally a synthetic stand, not a feature flag that can
+        # enable unscanned uploads on a normal production/development DB.
+        loopback = self._local_upload_loopback
+        allowed_db = {"chat_ci", "chat_browser_ci", "pubchat_media_quota_test"}
+        try:
+            origins = [urlsplit(origin.strip()) for origin in self.FRONTEND_URL]
+            redis = urlsplit(self.REDIS_URL)
+            origins_ok = bool(origins) and all(
+                item.scheme in {"http", "https"} and loopback(item.hostname)
+                and item.username is None and item.password is None
+                and item.path in {"", "/"} and not item.query and not item.fragment
+                for item in origins
+            )
+            redis_ok = redis.scheme in {"redis", "rediss"} and loopback(redis.hostname)
+        except ValueError:
+            origins_ok = redis_ok = False
+        if not (
+            self.DEBUG and self.DB_NAME in allowed_db and loopback(self.DB_HOST)
+            and loopback(self.SERVER_ADDR) and loopback(os.getenv("SERVER_HOST"))
+            and not os.getenv("UVICORN_FD") and origins_ok and redis_ok
+            and not self.REDIS_SENTINEL_NODES
+            and self.LOCAL_MEDIA_UPLOAD_ROOT and Path(self.LOCAL_MEDIA_UPLOAD_ROOT).is_absolute()
+        ):
+            raise RuntimeError("local media upload API requires a direct loopback synthetic test stand")
 
     @property
     def BASE_URL(self):

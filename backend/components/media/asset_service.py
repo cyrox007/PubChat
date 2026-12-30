@@ -1,6 +1,6 @@
 """Opt-in internal LocalMediaStorage upload coordinator.
 
-No public route, ready state, download, or external provider. Its transactions
+No public content route, ready state, download, or external provider. Its transactions
 are separate from caller transactions, and a private root belongs exclusively
 to this coordinator. Callers must derive account_uid from server identity.
 """
@@ -16,6 +16,8 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
+from components.identity.service import active_identity_session
+from components.moderation.policy import assert_allowed
 from components.media.asset_model import MediaAsset
 from components.media.quota_service import (
     ReservationConflict, _account_quota, _now, _policy, _reservation,
@@ -26,12 +28,27 @@ from services.media_storage import LocalMediaStorage, ObjectMetadata, StorageInt
 from settings import config
 
 # Bounded in-memory testable local slice; streaming/multipart admission later.
-_MAX_LOCAL_BYTES = 8 * 1024 * 1024
-_DECLARED_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "video/mp4", "audio/mpeg"})
+MAX_LOCAL_BYTES = 8 * 1024 * 1024
+DECLARED_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "video/mp4", "audio/mpeg"})
 
 
 class AssetUnavailable(ValueError):
     pass
+
+
+class AssetSessionUnavailable(ValueError):
+    pass
+
+
+async def _authorize_session(db, account_uid, session_uid, *, upload):
+    # Internal lifecycle/expiry callers retain their existing contract.
+    # The HTTP binding always supplies a validated, non-null session UID.
+    if session_uid is None:
+        return
+    session = await active_identity_session(db, account_uid, session_uid, lock=True)
+    if session is None or session.expires_at <= datetime.utcnow():
+        raise AssetSessionUnavailable("current session unavailable")
+    await assert_allowed(db, account_uid, "media.upload" if upload else "account.access")
 
 
 @dataclass(frozen=True)
@@ -87,15 +104,17 @@ class LocalAssetUploads:
         self.storage = storage
 
     async def begin(self, account_uid: UUID, request_uid: UUID, expected: ObjectMetadata, *,
-                    purpose: str, declared_mime: str, ttl_seconds: int) -> AssetStatus:
-        if not isinstance(expected, ObjectMetadata) or expected.size > _MAX_LOCAL_BYTES:
+                    purpose: str, declared_mime: str, ttl_seconds: int,
+                    session_uid: UUID | None = None) -> AssetStatus:
+        if not isinstance(expected, ObjectMetadata) or expected.size > MAX_LOCAL_BYTES:
             raise ValueError("invalid bounded local upload size")
-        if purpose not in {"post", "story", "reel"} or declared_mime not in _DECLARED_MIMES:
+        if purpose not in {"post", "story", "reel"} or declared_mime not in DECLARED_MIMES:
             raise ValueError("unsupported declared asset type")
         if not isinstance(account_uid, UUID) or not isinstance(request_uid, UUID):
             raise ValueError("invalid upload identity")
         async with Database.sessionmaker()() as db, db.begin():
             reservation, asset = await _locked(db, account_uid, request_uid, active_only=True)
+            await _authorize_session(db, account_uid, session_uid, upload=True)
             if asset is not None:
                 if (asset.size_bytes, asset.sha256, asset.purpose, asset.declared_mime) != (
                     expected.size, expected.sha256, purpose, declared_mime,
@@ -130,11 +149,24 @@ class LocalAssetUploads:
         await db.flush()
         return _result(asset, state)
 
-    async def complete(self, account_uid: UUID, request_uid: UUID, data: bytes) -> AssetStatus:
-        if type(data) is not bytes or len(data) > _MAX_LOCAL_BYTES:
+    async def expected_size(self, account_uid: UUID, request_uid: UUID, *, session_uid: UUID) -> int:
+        """Owner-only admission check before buffering bounded HTTP bytes."""
+        if not isinstance(session_uid, UUID):
+            raise AssetSessionUnavailable("current session unavailable")
+        async with Database.sessionmaker()() as db, db.begin():
+            _, asset = await _locked(db, account_uid, request_uid, active_only=True)
+            await _authorize_session(db, account_uid, session_uid, upload=True)
+            if asset is None:
+                raise AssetUnavailable("upload unavailable")
+            return asset.size_bytes
+
+    async def complete(self, account_uid: UUID, request_uid: UUID, data: bytes, *,
+                       session_uid: UUID | None = None) -> AssetStatus:
+        if type(data) is not bytes or len(data) > MAX_LOCAL_BYTES:
             raise ValueError("expected bounded bytes")
         async with Database.sessionmaker()() as db, db.begin():
             reservation, asset = await _locked(db, account_uid, request_uid, active_only=True)
+            await _authorize_session(db, account_uid, session_uid, upload=True)
             if asset is None:
                 raise AssetUnavailable("upload unavailable")
             expected = ObjectMetadata(asset.size_bytes, asset.sha256)
@@ -170,6 +202,10 @@ class LocalAssetUploads:
                 return await self._discard(db, asset, reservation)
             # DB wall clock checked AGAIN after local I/O. If the lease expired,
             # the quota ledger refuses commit; remove the now-unusable object.
+            # The session lock prevents concurrent revocation from overtaking
+            # this transaction; a wall-clock expiry during I/O still fails
+            # closed. Durable pending intent permits internal cleanup/retry.
+            await _authorize_session(db, account_uid, session_uid, upload=True)
             state = await commit_media_bytes(db, account_uid, request_uid,
                                              verified_size_bytes=expected.size)
             if state.status != "committed":
@@ -178,9 +214,14 @@ class LocalAssetUploads:
             await db.flush()
             return _result(asset, state)
 
-    async def abort(self, account_uid: UUID, request_uid: UUID, *, expired_only: bool = False) -> AssetStatus:
+    async def abort(self, account_uid: UUID, request_uid: UUID, *, expired_only: bool = False,
+                    session_uid: UUID | None = None) -> AssetStatus:
         async with Database.sessionmaker()() as db, db.begin():
-            reservation, asset = await _locked(db, account_uid, request_uid, active_only=False)
+            reservation, asset = await _locked(db, account_uid, request_uid, active_only=session_uid is not None)
+            # Aborting one's pending intent is not a new upload; media.upload
+            # sanctions still cannot create/complete assets. Account access
+            # sanctions and session revocation prohibit even this HTTP action.
+            await _authorize_session(db, account_uid, session_uid, upload=False)
             if asset is None:
                 raise AssetUnavailable("upload unavailable")
             if asset.status == "quarantined":

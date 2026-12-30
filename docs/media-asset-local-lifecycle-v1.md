@@ -69,3 +69,90 @@ sessions, failure injection, конкуренция и cancellation. Тольк�
 ACL/выдача, user API/admin RBAC, configurable policy, retention/deletion и
 reconciliation worker, refcount/legacy migration, мониторинг и cost.
 Не считать #135 закрытой или социальный контент включённым.
+
+## #135.6 — строго локальный синтетический HTTP binding
+
+Это отдельный тестовый слой над тем же `LocalAssetUploads`, не включение
+медиаплатформы. В обычных конфигурациях **маршрутов нет**; никакой каталог
+не создаётся и локальный storage не открывается. Opt-in
+`LOCAL_MEDIA_UPLOAD_API_ENABLED=true` дополнительно требует DEBUG, явный
+`SERVER_HOST`, `SERVER_ADDR`, `DB_HOST`, Redis и все `FRONTEND_URL` только
+loopback; только синтетические `chat_ci`, `chat_browser_ci`,
+`pubchat_media_quota_test`, без socket activation/Sentinel. При запуске через
+`run_server.py` proxy headers отключены; запрос с не-loopback peer/Host/Origin
+или любым Forwarded/X-Forwarded и известными proxy headers отклоняется.
+Даже намеренная подмена peer доверенным ProxyHeadersMiddleware не пропускает
+маршрут. Не размещать этот тестовый listener за proxy/туннелем и не открывать
+наружу. Это guard для локальных испытаний, не разрешение на real deployment.
+
+`LOCAL_MEDIA_UPLOAD_ROOT` — явный существующий абсолютный приватный каталог
+(на POSIX без прав group/other), вне рабочего каталога приложения, static,
+uploads, moderation и E2EE roots. Не создаётся автоматически. Нет чтения,
+публичной ссылки, file serving, publish/ready, multipart, S3, UI, новых
+ledger/migration и фонового cleanup. Только синтетические байты; никаких
+подлинных пользовательских материалов до отдельной политики безопасности,
+retention/erasure, scanning и reconciliation.
+
+### Контракт
+
+- `POST /media/v1/local-uploads` — bounded JSON 4 KiB: `request_uid` UUID,
+  `size_bytes` строгий целый от 1 байта до 8 MiB, SHA-256, purpose post/story/reel,
+  допустимый заявленный MIME. Никаких Account/Persona/filename/storage_key
+  полей; lease фиксирован 300 секунд. Существующая atomic reservation +
+  durable private asset intent. Повтор той же метаинформации возвращает
+  прежнее состояние, несовпадение — 409.
+- `PUT /media/v1/local-uploads/{request_uid}` — только
+  `application/octet-stream` без сжатия, owner-only admission сверяет размер
+  intent до чтения; ограниченные Content-Length и actual stream (включая
+  chunked), 15-секундный body deadline и до двух одновременно буферизуемых
+  небольших uploads на процессе. После потока повторная проверка текущей
+  сессии, активного Account и media.upload/account.access внутри тех же
+  ledger locks. Только проверенные exact bytes + независимый HEAD + атомарный
+  commit дают `quarantined/committed`; это **не verified safe media / ready**.
+  Битая контрольная сумма/короткий chunked stream → terminal discarded
+  + один возврат pending reservation; транспортный cap/invalid length/
+  timeout/ошибка Redis до записи оставляют pending для явного retry/abort.
+  Необъявленный тип и содержание остаются недоверенными, никакой выдачи.
+- `POST /media/v1/local-uploads/{request_uid}/abort` — пустое тело; только
+  свой существующий pending/discarded intent через прежний cleanup. Повтор
+  quarantined/committed оставляет bytes и used quota неизменными. Запрет
+  media.upload не разрешает init/complete, но активный Account может
+  освободить собственный pending резерв; отзыв session/account.access
+  блокирует и HTTP abort. Внутренний recovery abort без HTTP session
+  по-прежнему отдельный.
+- Существующие auth, signed cookie/header CSRF, текущая Identity v2 session,
+  Account lock + session shared lock защищают mutation от concurrent
+  revocation; повторная проверка времени сессии перед commit после I/O.
+  Если срок сессии истёк во время I/O, commit исключён, durable pending
+  intent остаётся для internal recovery; не удалять чужие/committed bytes.
+  В ответе no-store только asset UID, lifecycle/reservation status и lease.
+  Storage key, hash, path, owner, содержимое и другие Account не выдаются.
+- 60 запросов в минуту на Account плюс существующий distributed weighted
+  `media-upload-bytes` budget до чтения. Redis недоступен/ошибка — 503 без
+  process-local fallback. 401/403 сессия/права, 404 non-owner/нет intent,
+  409 conflict/discarded, 413 cap, 415 неподдерживаемый тип кодирования,
+  422 неверная метаинформация/длина, 429 rate/concurrency, 507 нет квоты.
+  Никакой новый провайдер и никакой новый durable счётчик.
+
+### Доказательства
+
+Существующий `test_media_asset_postgres_integration` расширен actual local
+Uvicorn (штатные logging/proxy options, без WatchFiles reloader), независимыми
+HTTP clients с синтетическими session/CSRF, настоящими PostgreSQL/Redis и
+закрытым filesystem. Дефолт route absent, invalid gate, proxy spoof, stream
+cap, idempotency, конкурентный commit, другой Account, quota/rate/Redis
+failure, checksum, own abort, media sanction и отзыв сессии после actual
+byte admission. Нормальные local-upload logs проверяются на отсутствие
+синтетических токенов, содержимого, hash, root, storage key и query marker.
+Отдельный намеренный static 404 probe передаёт знаемый только тестом
+opaque key как **caller-controlled public path**; единственная допустимая
+появившаяся запись — именно это 404 echo существующего access logger, не
+утечка из upload API. Все остальные упоминания маркеров приводят к отказу
+теста. Приватные bytes остаются неотдаваемыми; не подменять отсутствие
+маршрута проверкой заглушки.
+
+Остаются обязательными до любого реального включения: retention/privacy/
+erasure, durable expiry/reconciliation/orphan recovery, scan/type sniff/
+processing policy, production authorization/download isolation, signed URL/
+S3/multipart, abuse/traffic/daily limits, operator approval и реальная
+production candidate acceptance. Этот срез не закрывает #135.

@@ -591,6 +591,7 @@ class RealtimeService:
         cost: int,
         limit: int,
         window_seconds: int,
+        *, require_distributed: bool = False,
     ) -> bool:
         """Apply a distributed weighted rate limit without logging identifiers/payloads."""
         normalized_cost = max(0, int(cost))
@@ -601,15 +602,18 @@ class RealtimeService:
             return True
 
         key = f"pubchat:rt:rate:{bucket}:{user_uid}"
-        if self._redis:
-            pipe = self._redis.pipeline(transaction=True)
+        redis = self._redis
+        if redis:
+            pipe = redis.pipeline(transaction=True)
             pipe.incrby(key, normalized_cost)
             pipe.ttl(key)
             count, ttl = await pipe.execute()
             if int(ttl) < 0:
-                await self._redis.expire(key, max(1, int(window_seconds)))
+                await redis.expire(key, max(1, int(window_seconds)))
             return int(count) <= normalized_limit
 
+        if require_distributed:
+            raise RealtimeUnavailable("distributed cost limiter unavailable")
         now = time.time()
         async with self._lock:
             count, reset_at = self._fallback_rate_limits.get(

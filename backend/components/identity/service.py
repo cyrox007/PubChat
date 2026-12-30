@@ -608,21 +608,24 @@ async def active_identity_session(
     db: AsyncSession,
     account_uid: UUID | str,
     session_uid: UUID | str,
+    *, lock: bool = False,
 ) -> IdentitySession | None:
     try:
         account_id = UUID(str(account_uid))
         session_id = UUID(str(session_uid))
     except (ValueError, TypeError):
         return None
-    result = await db.execute(
-        select(IdentitySession).where(
-            IdentitySession.uid == session_id,
-            IdentitySession.account_uid == account_id,
-            IdentitySession.revoked_at.is_(None),
-            IdentitySession.expires_at > datetime.utcnow(),
-        ).limit(1)
-    )
-    return result.scalar_one_or_none()
+    query = select(IdentitySession).where(
+        IdentitySession.uid == session_id,
+        IdentitySession.account_uid == account_id,
+        IdentitySession.revoked_at.is_(None),
+        IdentitySession.expires_at > datetime.utcnow(),
+    ).limit(1)
+    if lock:
+        # A caller owning its transaction can serialize current-session
+        # operations with revocation; no change for existing read checks.
+        query = query.with_for_update(read=True)
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 async def list_account_sessions(
