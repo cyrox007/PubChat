@@ -289,6 +289,8 @@ test('registration, refresh rotation, logout and login survive real browser cook
 test('discovery cancels pending appearance reads on reload and logout', async ({ page, context }, testInfo) => {
   test.setTimeout(90_000);
   const pageErrors = [], discoveryErrors = [];
+  const failedRequests = new WeakMap();
+  page.on('requestfailed', request => failedRequests.set(request, request.failure()?.errorText));
   let refreshRequests = 0;
   const companionRequests = new Set();
   page.on('request', request => {
@@ -379,7 +381,7 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
     const response = await route.fetch();
     const gate = pending;
     const held = gate && !gate.arrived;
-    if (held) { gate.arrived = true; gate.resolve(response.status()); await gate.release; }
+    if (held) { gate.request = route.request(); gate.arrived = true; gate.resolve(response.status()); await gate.release; }
     try { await route.fulfill({response}); } catch (error) { if (!held) throw error; }
     finally { if (held) gate.settled(); }
   });
@@ -390,7 +392,7 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
     const finished = new Promise(done => { settled = done; });
     const gate = {resolve, release:released, arrived:false, settled};
     pending = gate;
-    return {ready, release:() => {pending = null; release(); return gate.arrived ? finished : Promise.resolve();}};
+    return {ready, cancellation:() => failedRequests.get(gate.request), release:() => {pending = null; release(); return gate.arrived ? finished : Promise.resolve();}};
   };
   let gate = holdNext();
   try {
@@ -398,7 +400,18 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
     const before = await abortCount(); await page.reload();
     await expect(page.getByRole('heading', {name:'Найдите место, куда хочется вернуться'})).toBeVisible();
     await expect(page.getByRole('heading', {name})).toBeVisible();
-    expect(await abortCount()).toBeGreaterThan(before);
+    const after = await abortCount();
+    // Firefox can abort the held XHR natively before document-exit JS runs.
+    // Require that exact request's native cancellation, never any other error.
+    // WebKit/Chromium still require explicit abort; SPA logout does in every engine.
+    if (testInfo.project.name === 'firefox' && after === before) {
+      await expect.poll(gate.cancellation).toBe('NS_BINDING_ABORTED');
+      console.log('DISCOVERY_FIREFOX_NATIVE_RELOAD_ABORT');
+    } else {
+      expect(after).toBeGreaterThan(before);
+    }
+    expect(pageErrors).toEqual([]);
+    expect(discoveryErrors).toEqual([]);
     await expect.poll(unloadCount).toBe(baselineUnload);
     await waitCompanionRequests();
   } finally { await gate.release(); }
