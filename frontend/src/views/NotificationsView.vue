@@ -1,24 +1,36 @@
 <template>
 	<main class="notification-shell">
-		<header class="notification-hero">
-			<div>
-				<span class="eyebrow">Личный inbox</span>
-				<h1>Уведомления</h1>
-				<p>PubChat сообщает о личных сообщениях и ответах вам в пространствах, даже если вкладка свёрнута. Общий поток комнат не рассылается Push-уведомлениями.</p>
-			</div>
-			<button v-if="unread" class="ui-button ui-button--ghost" type="button" :disabled="markingAll" @click="markAll">
-				{{ markingAll ? 'Отмечаем…' : `Прочитать все · ${unread}` }}
-			</button>
-		</header>
-
-		<section class="delivery-card" aria-labelledby="delivery-settings-title">
+        <header class="activity-header">
+            <div class="activity-heading">
+                <h1>Уведомления</h1>
+                <p>Ответы, встречи и напоминания</p>
+            </div>
+            <div class="activity-actions">
+                <button class="ui-button ui-button--secondary activity-refresh" type="button"
+                    :disabled="loading || terminalError || markingAll" aria-label="Обновить уведомления" @click="load()">
+                    <ActivityIcon name="refresh" /> <span>{{ loading && hasLoaded ? 'Обновляем…' : 'Обновить' }}</span>
+                </button>
+                <button class="ui-button ui-button--secondary" type="button"
+                    :disabled="!unread || markingAll || loading || terminalError || !hasLoaded" @click="markAll">
+                    {{ markingAll ? 'Отмечаем…' : 'Прочитать все' }}
+                </button>
+            </div>
+            <p class="activity-unread" role="status" aria-live="polite">{{ terminalError || (!hasLoaded && errorMessage) ? 'Статус недоступен' : !hasLoaded ? 'Проверяем уведомления…' : unread ? `Непрочитанных: ${unread}` : 'Нет непрочитанных' }}</p>
+        </header>
+		<details v-if="!terminalError" class="delivery-card">
+			<summary class="delivery-summary">
+				<span class="delivery-option__icon"><ActivityIcon name="settings" /></span>
+				<span><strong>Настройки уведомлений</strong><small>Push, email и звуки</small></span>
+				<ActivityIcon name="chevron" class="delivery-chevron" />
+			</summary>
+			<section class="delivery-content" aria-labelledby="delivery-settings-title">
 			<div class="delivery-card__intro">
 				<div>
 					<span class="eyebrow">Связь вне вкладки</span>
 					<h2 id="delivery-settings-title">Как получать ответы и личные сообщения</h2>
-					<p>Push для Messenger и ответов на ваши сообщения в Space включается с вашего разрешения. Текст сообщений и имена собеседников не передаются в Push.</p>
+					<p>Push для Messenger и ответов на ваши сообщения в Space включается с вашего разрешения. Текст сообщений и имена собеседников не передаются в Push. Общий поток комнат в фоне не рассылается.</p>
 				</div>
-				<button class="ui-button ui-button--ghost" type="button" :disabled="deliveryLoading" @click="loadDeliverySettings">
+				<button class="ui-button ui-button--secondary" type="button" :disabled="deliveryLoading" @click="loadDeliverySettings">
 					{{ deliveryLoading ? 'Проверяем…' : 'Обновить' }}
 				</button>
 			</div>
@@ -27,10 +39,10 @@
 
 			<div class="delivery-options">
 				<label class="delivery-option">
-					<span class="delivery-option__icon"><i class="far fa-envelope" aria-hidden="true"></i></span>
+					<span class="delivery-option__icon"><ActivityIcon name="mail" /></span>
 					<span class="delivery-option__copy">
 						<strong>Email, если давно не заходили</strong>
-						<small>Одно аккуратное агрегированное напоминание после периода отсутствия и cooldown, а не письмо на каждое сообщение.</small>
+						<small>Одно аккуратное агрегированное напоминание после периода отсутствия, с паузой между напоминаниями, а не письмо на каждое сообщение.</small>
 					</span>
 					<input
 						type="checkbox"
@@ -41,7 +53,7 @@
 				</label>
 
 				<label class="delivery-option">
-					<span class="delivery-option__icon"><i class="fas fa-comment-dots" aria-hidden="true"></i></span>
+					<span class="delivery-option__icon"><ActivityIcon name="reply" /></span>
 					<span class="delivery-option__copy">
 						<strong>Адресные ответы из Space</strong>
 						<small>Отдельный Push, когда отвечают именно вам. Общие сообщения комнат в фоне не рассылаются.</small>
@@ -51,21 +63,21 @@
 						@change="toggleSpaceReplyPush" />
 				</label>
 				<label class="delivery-option">
-					<span class="delivery-option__icon"><i class="fas fa-volume-high" aria-hidden="true"></i></span>
+					<span class="delivery-option__icon"><ActivityIcon name="sound" /></span>
 					<span class="delivery-option__copy"><strong>Звук личных сообщений</strong>
 						<small>Отдельная мелодия в открытом Web PubChat; системный Push использует настройки устройства.</small></span>
 					<input type="checkbox" :checked="preferences.messenger_sound" :disabled="deliveryLoading || savingSound"
 						@change="toggleSoundPreference('messenger_sound', $event)" />
 				</label>
 				<label class="delivery-option">
-					<span class="delivery-option__icon"><i class="fas fa-volume-high" aria-hidden="true"></i></span>
+					<span class="delivery-option__icon"><ActivityIcon name="sound" /></span>
 					<span class="delivery-option__copy"><strong>Звук в пространствах</strong>
 						<small>Другая мелодия для адресных ответов и сообщений комнат во время работы сайта.</small></span>
 					<input type="checkbox" :checked="preferences.space_sound" :disabled="deliveryLoading || savingSound"
 						@change="toggleSoundPreference('space_sound', $event)" />
 				</label>
 				<div class="delivery-option delivery-option--push">
-					<span class="delivery-option__icon"><i class="far fa-bell" aria-hidden="true"></i></span>
+					<span class="delivery-option__icon"><ActivityIcon /></span>
 					<span class="delivery-option__copy">
 						<strong>Push на этом устройстве</strong>
 						<small>{{ pushDescription }}</small>
@@ -75,7 +87,7 @@
 						v-if="pushState.supported && pushState.serverEnabled && pushState.permission !== 'denied'"
 						class="ui-button"
 						type="button"
-						:class="{ 'ui-button--ghost': pushState.registered }"
+						:class="{ 'ui-button--secondary': pushState.registered }"
 						:disabled="deliveryLoading || savingPush"
 						@click="toggleWebPush"
 					>
@@ -85,7 +97,7 @@
 			</div>
 
             <label class="delivery-option">
-                <span class="delivery-option__icon"><i class="fas fa-cake-candles" aria-hidden="true"></i></span>
+                <span class="delivery-option__icon"><ActivityIcon name="birthday" /></span>
                 <span class="delivery-option__copy">
                     <strong>Дни рождения друзей</strong>
                     <small>Напоминать во внутреннем центре PubChat только о днях рождения друзей, которые разрешили это в настройках. Год рождения не передаётся.</small>
@@ -95,37 +107,44 @@
             </label>
             <p class="delivery-note">Дни рождения пока доступны во внутреннем центре, без гарантированной доставки в фон. Для системного push необходим транспорт платформы. Разрешение браузера запрашивается только после нажатия «Включить push».</p>
 		</section>
+		</details>
 
-		<section v-if="loading" class="state-card" role="status">Синхронизируем напоминания…</section>
-		<section v-else-if="errorMessage" class="state-card state-card--error" role="alert">
-			<strong>Не удалось загрузить inbox</strong>
-			<span>{{ errorMessage }}</span>
-			<button class="ui-button" type="button" @click="load">Повторить</button>
-		</section>
-		<section v-else-if="items.length" class="notification-list" aria-label="Уведомления PubChat">
-			<button
-				v-for="item in orderedItems"
-				:key="item.uid"
-				type="button"
-				class="notification-card"
-				:class="{ unread: !item.is_read }"
-				@click="openNotification(item)"
-			>
-				<span class="notification-icon"><i class="fas fa-bell" aria-hidden="true"></i></span>
-				<span class="notification-copy">
-					<span class="notification-title-row"><strong>{{ item.title }}</strong><span v-if="!item.is_read" class="unread-dot">Новое</span></span>
-					<span class="notification-body">{{ item.body }}</span>
-					<small>{{ contextLabel(item) }} · {{ formatDate(item.created_at) }}</small>
-				</span>
-				<i v-if="item.context_space_uid" class="fas fa-chevron-right notification-chevron" aria-hidden="true"></i>
-			</button>
-		</section>
-		<section v-else class="state-card">
-			<span class="empty-icon"><i class="far fa-bell" aria-hidden="true"></i></span>
-			<strong>Здесь спокойно</strong>
-			<span>Включите напоминание у нужной активности в «Жизни пространства». Ничего не включается без вашего выбора.</span>
-			<RouterLink class="ui-button" to="/">Найти пространство</RouterLink>
-		</section>
+        <section class="activity-inbox" aria-label="Уведомления PubChat" :aria-busy="loading">
+            <div v-if="loading && !hasLoaded" class="activity-skeleton" role="status" aria-label="Синхронизируем напоминания">
+                <span class="sr-only">Синхронизируем напоминания…</span>
+                <div v-for="row in 3" :key="row" class="skeleton-row" aria-hidden="true">
+                    <span class="ui-skeleton skeleton-icon"></span>
+                    <span class="skeleton-copy"><span class="ui-skeleton"></span><span class="ui-skeleton"></span></span>
+                </div>
+            </div>
+            <template v-else>
+                <div v-if="errorMessage" class="state-card state-card--error" :class="{'state-card--inline': hasLoaded && !terminalError}" role="alert">
+                    <strong>{{ terminalError ? 'Уведомления недоступны' : 'Не удалось обновить уведомления' }}</strong>
+                    <span>{{ errorMessage }}</span>
+                    <span v-if="hasLoaded && !terminalError && items.length">Показаны ранее загруженные уведомления.</span>
+                    <button v-if="!terminalError" class="ui-button ui-button--secondary" type="button" :disabled="loading" @click="load()">Повторить</button>
+                </div>
+                <ul v-if="items.length && !terminalError" class="notification-list">
+                    <li v-for="item in orderedItems" :key="item.uid">
+                        <button type="button" class="notification-card" :class="{ unread: !item.is_read }" @click="openNotification(item)">
+                            <span class="notification-icon" :class="`notification-icon--${iconFor(item)}`"><ActivityIcon :name="iconFor(item)" /></span>
+                            <span class="notification-copy">
+                                <span class="notification-title-row"><strong>{{ item.title }}</strong><span v-if="!item.is_read" class="unread-dot">Новое</span></span>
+                                <span class="notification-body">{{ item.body }}</span>
+                                <small>{{ contextLabel(item) }} · {{ formatDate(item.created_at) }}</small>
+                            </span>
+                            <ActivityIcon v-if="item.context_space_uid" name="chevron" class="notification-chevron" />
+                        </button>
+                    </li>
+                </ul>
+                <div v-else-if="!errorMessage" class="state-card">
+                    <span class="empty-icon"><ActivityIcon /></span>
+                    <strong>Уведомлений пока нет</strong>
+                    <span>Здесь будут ответы и напоминания. Выберите встречу в «Жизни пространства», чтобы включить напоминание.</span>
+                    <RouterLink class="ui-button" to="/">Найти пространство</RouterLink>
+                </div>
+            </template>
+        </section>
 	</main>
 </template>
 
@@ -135,6 +154,7 @@ import { RouterLink, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
 import NotificationService from '@/API/NotificationService';
+import ActivityIcon from '@/components/Notifications/ActivityIcon.vue';
 import {
 	disableMessengerWebPush,
 	enableMessengerWebPush,
@@ -146,6 +166,9 @@ const store = useStore();
 const loading = ref(true);
 const markingAll = ref(false);
 const errorMessage = ref('');
+const hasLoaded = ref(false);
+const terminalError = ref(false);
+let loadGeneration = 0;
 const items = ref([]);
 const unread = computed(() => store.getters['notifications/unread']);
 const orderedItems = computed(() => [...items.value].sort((a, b) =>
@@ -178,7 +201,7 @@ const pushDescription = computed(() => {
 	if (!pushState.value.supported) return 'Этот браузер или режим сейчас не предоставляет Web Push. На iPhone/iPad проверьте установленную PWA.';
 	if (!pushState.value.serverEnabled) return 'Сервер push пока не настроен. Остальные способы уведомлений продолжают работать.';
 	if (pushState.value.permission === 'denied') return 'Уведомления запрещены в настройках браузера. Разрешение нужно изменить там вручную.';
-	if (pushState.value.registered) return preferences.value.web_push_space ? 'Push активен для Messenger и ответов в Space (без текста сообщений).' : 'Push включён для Messenger. Включите «Адресные ответы из Space» ниже.';
+	if (pushState.value.registered) return preferences.value.web_push_space ? 'Push активен для Messenger и ответов в Space (без текста сообщений).' : 'Push включён для Messenger. Включите «Адресные ответы из Space» в настройках.';
 	return 'Получать Push о новых личных сообщениях и ответах вам в Space, когда PubChat свёрнут.';
 });
 
@@ -298,25 +321,44 @@ const toggleWebPush = async () => {
 };
 
 const load = async ({ silent = false } = {}) => {
+    // A background refresh must not supersede the explicit loading state.
+    if (silent && (loading.value || terminalError.value || markingAll.value)) return;
+    const generation = ++loadGeneration;
     if (!silent) {
         loading.value = true;
         errorMessage.value = '';
     }
     try {
         if (!silent) await store.dispatch('notifications/sync');
-		const response = await NotificationService.list({ limit: 100 });
-		items.value = response.data.notifications || [];
-		store.dispatch('notifications/setUnread', response.data.unread || 0);
+        const response = await NotificationService.list({ limit: 100 });
+        if (generation !== loadGeneration) return;
+        items.value = response.data.notifications || [];
+        hasLoaded.value = true;
+        terminalError.value = false;
+        errorMessage.value = '';
+        store.dispatch('notifications/setUnread', response.data.unread || 0);
     } catch (error) {
-        console.error('Не удалось загрузить notifications:', error);
-        if (!silent) errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
+        if (generation !== loadGeneration) return;
+        const status = error.response?.status;
+        if (status === 401 || status === 403) {
+            // Never leave previously retrieved private notices visible after denial.
+            terminalError.value = true;
+            items.value = [];
+            errorMessage.value = 'Доступ к уведомлениям ограничен. Проверьте состояние учётной записи.';
+        } else if (!silent) {
+            errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
+        }
     } finally {
-        if (!silent) loading.value = false;
+        if (!silent && generation === loadGeneration) loading.value = false;
     }
 };
 
 const markAll = async () => {
+	if (markingAll.value || loading.value || terminalError.value) return;
 	markingAll.value = true;
+	errorMessage.value = '';
+	// Ignore any list response started before this mutation.
+	loadGeneration += 1;
 	try {
 		await NotificationService.markAllRead();
 		items.value = items.value.map((item) => ({ ...item, is_read: true }));
@@ -350,6 +392,7 @@ const openNotification = async (item) => {
 const formatDate = (value) => value
 	? new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
 	: 'только что';
+const iconFor = (item) => ({ space_reply: 'reply', activity_reminder: 'calendar', friend_birthday: 'birthday' }[item.kind] || 'bell');
 const contextLabel = (item) => item.occurrence_starts_at
 	? `Встреча ${new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(item.occurrence_starts_at))}`
 	: 'PubChat';
@@ -365,6 +408,7 @@ onMounted(() => {
     window.addEventListener('pubchat:notifications-changed', refreshWhileVisible);
 });
 onUnmounted(() => {
+    loadGeneration += 1;
     if (refreshTimer) window.clearInterval(refreshTimer);
     document.removeEventListener('visibilitychange', refreshWhileVisible);
     window.removeEventListener('pubchat:notifications-changed', refreshWhileVisible);
@@ -372,6 +416,139 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.notification-shell { display: grid; gap: var(--ui-space-5); padding-bottom: var(--ui-space-8); }.notification-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--ui-space-6); padding: clamp(1.4rem,4vw,2.4rem); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-xl); background: linear-gradient(135deg,var(--ui-surface),var(--ui-primary-soft)); }.notification-hero > div { max-width: 44rem; }.eyebrow { color: var(--ui-primary); font-size: var(--ui-text-xs); font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }.notification-hero h1 { margin: .3rem 0 0; font-size: clamp(1.8rem,4vw,2.8rem); }.notification-hero p { margin: var(--ui-space-3) 0 0; color: var(--ui-text-muted); line-height: 1.6; }.delivery-card { display: grid; gap: var(--ui-space-4); padding: var(--ui-space-5); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-xl); background: var(--ui-surface); box-shadow: var(--ui-shadow-sm); }.delivery-card__intro { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--ui-space-4); }.delivery-card h2 { margin: .25rem 0 0; font-size: var(--ui-text-xl); }.delivery-card__intro p { margin: var(--ui-space-2) 0 0; max-width: 46rem; color: var(--ui-text-muted); line-height: 1.55; }.delivery-options { display: grid; gap: var(--ui-space-2); }.delivery-option { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: var(--ui-space-3); padding: var(--ui-space-3); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-lg); background: var(--ui-surface-muted); }.delivery-option__icon { width: 2.5rem; height: 2.5rem; display: grid; place-items: center; border-radius: .8rem; background: var(--ui-primary-soft); color: var(--ui-primary); }.delivery-option__copy { min-width: 0; display: grid; gap: .2rem; }.delivery-option__copy small { color: var(--ui-text-muted); line-height: 1.4; }.device-count { color: var(--ui-text-subtle); font-size: var(--ui-text-xs); }.delivery-option input[type="checkbox"] { width: 1.2rem; height: 1.2rem; accent-color: var(--ui-primary); }.delivery-note { margin: 0; color: var(--ui-text-subtle); font-size: var(--ui-text-sm); line-height: 1.5; }.delivery-error { padding: var(--ui-space-3); border-radius: var(--ui-radius-md); background: color-mix(in srgb,var(--ui-danger) 10%,var(--ui-surface)); color: var(--ui-danger); }.notification-list { display: grid; gap: var(--ui-space-2); }.notification-card { width: 100%; display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: var(--ui-space-3); padding: var(--ui-space-4); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-lg); background: var(--ui-surface); color: var(--ui-text); text-align: left; box-shadow: var(--ui-shadow-sm); cursor: pointer; }.notification-card.unread { border-color: color-mix(in srgb,var(--ui-primary) 28%,var(--ui-border)); background: color-mix(in srgb,var(--ui-primary-soft) 28%,var(--ui-surface)); }.notification-icon { width: 2.8rem; height: 2.8rem; display: grid; place-items: center; border-radius: .9rem; background: var(--ui-primary-soft); color: var(--ui-primary); }.notification-copy { min-width: 0; display: grid; gap: .25rem; }.notification-title-row { display: flex; align-items: center; gap: var(--ui-space-2); flex-wrap: wrap; }.notification-title-row strong { font-size: var(--ui-text-md); }.unread-dot { padding: .15rem .45rem; border-radius: var(--ui-radius-pill); background: var(--ui-primary); color: var(--ui-primary-contrast); font-size: .65rem; font-weight: 800; }.notification-body { color: var(--ui-text-muted); line-height: 1.5; }.notification-copy small { color: var(--ui-text-subtle); }.notification-chevron { color: var(--ui-text-subtle); }.state-card { min-height: 16rem; display: grid; place-items: center; align-content: center; gap: var(--ui-space-2); padding: var(--ui-space-6); border: 1px dashed var(--ui-border); border-radius: var(--ui-radius-xl); color: var(--ui-text-muted); text-align: center; }.state-card strong { color: var(--ui-text); font-size: var(--ui-text-lg); }.state-card span { max-width: 35rem; }.state-card .ui-button { margin-top: var(--ui-space-2); }.state-card--error { border-color: color-mix(in srgb,var(--ui-danger) 35%,var(--ui-border)); }.empty-icon { width: 3.5rem; height: 3.5rem; display: grid; place-items: center; border-radius: 1rem; background: var(--ui-surface-muted); color: var(--ui-text-subtle); font-size: 1.3rem; }
-@media (max-width: 680px) { .notification-hero,.delivery-card__intro { align-items: stretch; flex-direction: column; }.notification-hero .ui-button,.delivery-card__intro .ui-button { width: 100%; }.delivery-option { grid-template-columns: auto 1fr; }.delivery-option > input,.delivery-option > button { grid-column: 1 / -1; width: 100%; }.notification-card { grid-template-columns: auto 1fr; }.notification-chevron { display: none; } }
+.notification-shell {
+    width: min(100%, 52rem);
+    min-width: 0;
+    margin-inline: auto;
+    display: grid;
+    gap: var(--ui-space-3);
+    padding-bottom: var(--ui-space-8);
+    color: var(--ui-text);
+}
+.activity-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: var(--ui-space-2) var(--ui-space-4);
+    padding: var(--ui-space-4);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-lg);
+    background: var(--ui-surface);
+}
+.activity-heading h1 { margin: 0; font-size: clamp(var(--ui-text-xl), 3vw, var(--ui-text-2xl)); line-height: 1.25; }
+.activity-heading p { margin: var(--ui-space-1) 0 0; color: var(--ui-text-muted); font-size: var(--ui-text-sm); }
+.activity-actions { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); }
+.activity-actions .ui-button { padding-inline: var(--ui-space-3); font-size: var(--ui-text-sm); }
+.activity-refresh { min-width: 44px; }
+.activity-unread { grid-column: 1 / -1; margin: 0; color: var(--ui-text-muted); font-size: var(--ui-text-sm); }
+.delivery-card, .activity-inbox {
+    min-width: 0;
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-lg);
+}
+.delivery-summary {
+    list-style: none;
+    display: grid;
+    grid-template-columns: auto minmax(0,1fr) auto;
+    align-items: center;
+    gap: var(--ui-space-3);
+    min-height: 56px;
+    padding: var(--ui-space-2) var(--ui-space-3);
+    border-radius: var(--ui-radius-lg);
+    cursor: pointer;
+}
+.delivery-summary::-webkit-details-marker { display: none; }
+.delivery-card:not([open]) .delivery-content { display: none; }
+.delivery-summary strong, .delivery-summary small { display: block; }
+.delivery-summary small { margin-top: 2px; color: var(--ui-text-muted); font-size: var(--ui-text-xs); }
+.delivery-chevron { color: var(--ui-text-muted); }
+.delivery-card[open] .delivery-chevron { transform: rotate(90deg); }
+.delivery-content { padding: var(--ui-space-3); border-top: 1px solid var(--ui-border); display: grid; gap: var(--ui-space-3); }
+.delivery-card__intro { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--ui-space-3); }
+.delivery-card__intro > div { min-width: 0; flex: 1 1 14rem; }
+.eyebrow { color: var(--ui-primary); font-size: var(--ui-text-xs); font-weight: 700; }
+.delivery-card h2 { margin: .25rem 0 0; font-size: var(--ui-text-lg); line-height: 1.35; }
+.delivery-card__intro p { margin: var(--ui-space-2) 0 0; color: var(--ui-text-muted); font-size: var(--ui-text-sm); line-height: 1.5; }
+.delivery-options { display: grid; gap: var(--ui-space-2); }
+.delivery-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--ui-space-3);
+    min-height: 44px;
+    padding: var(--ui-space-3);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-surface-muted);
+}
+label.delivery-option { cursor: pointer; }
+label.delivery-option:focus-within { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
+.delivery-option__icon, .notification-icon {
+    width: 2.5rem; height: 2.5rem;
+    display: grid; place-items: center;
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-primary-soft); color: var(--ui-primary);
+}
+.delivery-option__copy { min-width: 0; display: grid; gap: var(--ui-space-1); overflow-wrap: anywhere; }
+.delivery-option__copy small { color: var(--ui-text-muted); font-size: var(--ui-text-sm); line-height: 1.4; }
+.delivery-option input[type="checkbox"] { width: 1.25rem; height: 1.25rem; margin: 0; accent-color: var(--ui-primary); }
+.delivery-note, .device-count { margin: 0; color: var(--ui-text-muted); font-size: var(--ui-text-xs); line-height: 1.5; }
+.delivery-error { padding: var(--ui-space-3); border-radius: var(--ui-radius-md); background: var(--ui-danger-soft); color: var(--ui-text); }
+.activity-inbox { overflow: visible; padding: var(--ui-space-2); }
+.notification-list { display: grid; gap: var(--ui-space-2); list-style: none; margin: 0; padding: 0; }
+.notification-list li { min-width: 0; }
+.notification-card {
+    width: 100%; min-height: 72px;
+    display: grid;
+    grid-template-columns: auto minmax(0,1fr) auto;
+    align-items: start;
+    gap: var(--ui-space-3);
+    padding: var(--ui-space-3);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius-md);
+    background: var(--ui-surface);
+    color: var(--ui-text);
+    text-align: left;
+    cursor: pointer;
+}
+.notification-card.unread { background: color-mix(in srgb, var(--ui-primary-soft) 48%, var(--ui-surface)); border-color: color-mix(in srgb,var(--ui-primary) 32%,var(--ui-border)); }
+.notification-card:hover, .delivery-summary:hover { border-color: var(--ui-border-strong); background: var(--ui-surface-muted); }
+.notification-icon { border-radius: 50%; }
+.notification-icon--reply { color: var(--ui-info); background: var(--ui-info-soft); }
+.notification-icon--birthday { color: var(--ui-warning); background: var(--ui-warning-soft); }
+.notification-copy { min-width: 0; display: grid; gap: var(--ui-space-1); overflow-wrap: anywhere; }
+.notification-title-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--ui-space-1) var(--ui-space-2); }
+.notification-title-row strong { font-size: var(--ui-text-md); line-height: 1.3; }
+.unread-dot { padding: 2px 6px; border-radius: var(--ui-radius-pill); background: var(--ui-primary-soft); color: var(--ui-text); font-size: var(--ui-text-xs); font-weight: 700; }
+.notification-body { color: var(--ui-text); font-size: var(--ui-text-sm); line-height: 1.45; }
+.notification-copy small { color: var(--ui-text-muted); font-size: var(--ui-text-xs); line-height: 1.4; }
+.notification-chevron { align-self: center; color: var(--ui-text-muted); }
+.state-card { min-height: 14rem; display: grid; place-items: center; align-content: center; gap: var(--ui-space-3); padding: var(--ui-space-5); color: var(--ui-text-muted); text-align: center; }
+.state-card strong { color: var(--ui-text); font-size: var(--ui-text-lg); }
+.state-card span { max-width: 30rem; }
+.state-card--error { background: var(--ui-danger-soft); border-radius: var(--ui-radius-md); color: var(--ui-text); }
+.state-card--inline { min-height: 0; margin-bottom: var(--ui-space-2); padding: var(--ui-space-3); text-align: left; justify-items: start; }
+.empty-icon { width: 4.5rem; height: 4.5rem; display: grid; place-items: center; border-radius: 50%; background: var(--ui-primary-soft); color: var(--ui-primary); }
+.empty-icon svg { width: 2rem; height: 2rem; }
+.activity-skeleton { display: grid; gap: var(--ui-space-2); }
+.skeleton-row { min-height: 76px; padding: var(--ui-space-3); display: flex; align-items: center; gap: var(--ui-space-3); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); }
+.skeleton-icon { width: 2.5rem; height: 2.5rem; flex: 0 0 auto; border-radius: 50%; }
+.skeleton-copy { flex: 1; display: grid; gap: var(--ui-space-2); }
+.skeleton-copy span { height: .85rem; border-radius: var(--ui-radius-pill); }
+.skeleton-copy span:first-child { width: 58%; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 680px) {
+    .activity-header { grid-template-columns: minmax(0,1fr); gap: var(--ui-space-2); padding: var(--ui-space-3); }
+    .activity-actions { grid-row: 3; }
+    .activity-unread { grid-row: 2; }
+    .activity-actions .ui-button { flex: 1 1 auto; }
+    .delivery-option--push > button { grid-column: 2 / -1; width: 100%; }
+    .delivery-option { gap: var(--ui-space-2); }
+    .notification-card { grid-template-columns: auto minmax(0,1fr); gap: var(--ui-space-2); }
+    .notification-chevron { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .activity-skeleton .ui-skeleton::after { animation: none; }
+}
 </style>
