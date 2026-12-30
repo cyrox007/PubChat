@@ -29,17 +29,19 @@ self.addEventListener('install', (event) => {
       || !text.includes('data-pubchat-offline="v1"')) {
       throw new Error('Public offline document is unavailable');
     }
-    const cache = await caches.open(SHELL_CACHE);
-    await cache.put(OFFLINE_URL, new Response(text, {
-      headers: { 'Content-Type': 'text/html; charset=utf-8' },
-    }));
+    try {
+      const cache = await caches.open(SHELL_CACHE);
+      await cache.put(OFFLINE_URL, new Response(text, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }));
+    } catch { /* Offline storage must not prevent a repaired worker activating. */ }
     await self.skipWaiting();
   })());
 });
 self.addEventListener('activate', (event) => {
   event.waitUntil(caches.keys().then(keys => Promise.all(keys
     .filter(key => key.startsWith('pubchat-') && ![SHELL_CACHE, RUNTIME_CACHE].includes(key))
-    .map(key => caches.delete(key)))).then(() => self.clients.claim()));
+    .map(key => caches.delete(key)))).catch(() => undefined).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', (event) => {
   const { request } = event;
@@ -62,13 +64,19 @@ self.addEventListener('fetch', (event) => {
   }
   if (!isStaticAsset(request, url)) return;
   event.respondWith((async () => {
-    const cache = await caches.open(RUNTIME_CACHE);
-    const cached = await cache.match(request);
-    if (cached) return cached;
+    // CacheStorage can reject in an existing browser profile even when the
+    // origin and network are healthy. A cache read is only an optimization;
+    // never turn that failure into a failed script, stylesheet or image load.
+    let cache;
+    try {
+      cache = await caches.open(RUNTIME_CACHE);
+      const cached = await cache.match(request);
+      if (cached) return cached;
+    } catch { /* Continue to the real network response. */ }
     const response = await fetch(request);
     const policy = response.headers.get('cache-control') || '';
     const contentType = response.headers.get('content-type') || '';
-    if (response.ok && !response.redirected && !/private|no-store/i.test(policy)
+    if (cache && response.ok && !response.redirected && !/private|no-store/i.test(policy)
       && !contentType.includes('text/html')) {
       try {
         await cache.put(request, response.clone());
