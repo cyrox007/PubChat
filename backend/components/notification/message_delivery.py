@@ -17,6 +17,7 @@ SUPPORTED_MESSAGE_SURFACES = {SURFACE_MESSENGER, SURFACE_SPACE}
 DEFAULT_MESSAGE_NOTIFICATION_PREFERENCES = {
     "messenger_in_app": True,
     "space_in_app": True,
+    "space_mentions_in_app": False,
     "messenger_sound": True,
     "space_sound": True,
     "email_unread_dm_nudge": False,
@@ -36,6 +37,7 @@ def message_notification_preference_projection(
     return {
         "messenger_in_app": bool(item.messenger_in_app),
         "space_in_app": bool(item.space_in_app),
+        "space_mentions_in_app": bool(item.space_mentions_in_app),
         "messenger_sound": bool(item.messenger_sound),
         "space_sound": bool(item.space_sound),
         "email_unread_dm_nudge": bool(item.email_unread_dm_nudge),

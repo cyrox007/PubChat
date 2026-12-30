@@ -22,7 +22,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import { useStore } from 'vuex';
 import { useRoute, useRouter } from 'vue-router';
 import NotificationService from '@/API/NotificationService';
-import { isViewingNotificationTarget, shouldShowForegroundNotice, spaceReplyLocation } from '@/utils/notificationAttention';
+import { isViewingNotificationTarget, shouldShowForegroundNotice, isAddressedSpaceNotice, addressedSpaceNoticeLocation } from '@/utils/notificationAttention';
 
 const store = useStore();
 const route = useRoute();
@@ -37,8 +37,9 @@ const isActiveConversation = (notice) => isViewingNotificationTarget(
     store.getters['messenger/getActiveDialog'],
 );
 
-const heading = (notice) => notice.uid?.startsWith('space-reply:')
-    ? 'Ответ на ваше сообщение'
+const heading = (notice) => notice.uid?.startsWith('space-mention:')
+    ? 'Вас упомянули в пространстве'
+    : notice.uid?.startsWith('space-reply:') ? 'Ответ на ваше сообщение'
     : notice.surface === 'space' ? 'Событие в пространстве' : 'Новое личное сообщение';
 
 const description = (notice) => notice.surface === 'space'
@@ -77,8 +78,8 @@ const openNotification = async (notice) => {
     store.commit('messenger/DISMISS_NOTIFICATION', notice.uid);
     if (notice.surface === 'space' && notice.roomUid) {
         // Navigating must work even when the read-status endpoint is unavailable.
-        await router.push(spaceReplyLocation(notice.roomUid, notice.uid?.startsWith('space-reply:') ? notice.serverNotificationUid : null));
-        if (notice.serverNotificationUid && !notice.uid?.startsWith('space-reply:')) {
+        await router.push(addressedSpaceNoticeLocation(notice));
+        if (notice.serverNotificationUid && !isAddressedSpaceNotice(notice)) {
             try {
                 await NotificationService.markRead(notice.serverNotificationUid);
                 await store.dispatch('notifications/refreshUnread');

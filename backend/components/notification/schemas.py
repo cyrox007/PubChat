@@ -16,6 +16,7 @@ class ActivityReminderUpdateRequest(BaseModel):
 class MessageNotificationPreferenceUpdateRequest(BaseModel):
     messenger_in_app: bool | None = None
     space_in_app: bool | None = None
+    space_mentions_in_app: bool | None = None
     messenger_sound: bool | None = None
     space_sound: bool | None = None
     email_unread_dm_nudge: bool | None = None

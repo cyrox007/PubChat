@@ -14,6 +14,7 @@ from components.message.encryption_policy import assert_plaintext_allowed
 from components.moderation.policy import assert_allowed
 from components.moderation.lexicon_service import inspect_plaintext_write
 from components.notification.space_reply_delivery import queue_space_reply
+from components.notification.space_mention_delivery import queue_space_mentions
 from components.notification.space_message_delivery import notify_online_space_members
 from database import Database
 from socket_manager import private_manager, room_manager
@@ -127,9 +128,13 @@ async def _publish_space_reply_after_commit(
                 notification_db, room_uid=room_uid, sender_legacy_uid=sender_uid,
                 formatted_message=created,
             ), timeout=timeout)
+            mentions = await asyncio.wait_for(queue_space_mentions(
+                notification_db, room_uid=room_uid, sender_legacy_uid=sender_uid,
+                formatted_message=created,
+            ), timeout=timeout)
             await asyncio.wait_for(notify_online_space_members(
                 notification_db, room_uid=room_uid, sender_uid=sender_uid,
-                formatted_message=created, exclude_uids={recipient} if recipient else None,
+                formatted_message=created, exclude_uids=mentions | ({recipient} if recipient else set()) or None,
             ), timeout=timeout)
     except Exception:
         logger.exception("Room reply saved but secondary notifications unavailable")

@@ -14,6 +14,7 @@ from components.moderation.lexicon_service import inspect_plaintext_write
 from components.moderation.abuse_signals import record_rate_limit_signal
 from components.notification.space_message_delivery import notify_online_space_members
 from components.notification.space_reply_delivery import queue_space_reply
+from components.notification.space_mention_delivery import queue_space_mentions
 from components.realtime import realtime_service
 from components.room.model import Room, RoomBan, RoomMember
 from components.user.model import Penalty
@@ -218,13 +219,22 @@ async def _notify_online_members(
     except Exception:
         safe_exception(logger, "Could not queue personal Space reply; room message is already persisted")
         await db_session.rollback()
+    mention_recipients = set()
+    try:
+        mention_recipients = await queue_space_mentions(
+            db_session, room_uid=room_uid, sender_legacy_uid=user_uid,
+            formatted_message=formatted_message,
+        )
+    except Exception:
+        safe_exception(logger, "Could not queue Space mentions; room message is already persisted")
+        await db_session.rollback()
     try:
         await notify_online_space_members(
             db_session,
             room_uid=room_uid,
             sender_uid=user_uid,
             formatted_message=formatted_message,
-            exclude_uids={reply_recipient} if reply_recipient else None,
+            exclude_uids=mention_recipients | ({reply_recipient} if reply_recipient else set()) or None,
         )
     except Exception:
         # A notification outage must not tear down an active room socket or

@@ -155,12 +155,24 @@ async def resolve_space_reply_notification(
     account = await _get_account(db, viewer_uid)
     unavailable = HTTPException(status_code=404, detail={"error_type": "space_reply_unavailable"},
                                 headers={"Cache-Control": "no-store"})
-    dedupe_key = (await db.execute(select(UserNotification.dedupe_key).where(
+    from components.notification.space_mention_delivery import SPACE_MENTION_KIND, resolve_space_mention_target
+    reference = (await db.execute(select(UserNotification.kind, UserNotification.dedupe_key).where(
         UserNotification.uid == notification_uid,
         UserNotification.account_uid == account.uid,
-        UserNotification.kind == SPACE_REPLY_KIND,
+        UserNotification.kind.in_([SPACE_REPLY_KIND, SPACE_MENTION_KIND]),
         UserNotification.context_room_uid == room_uid,
-    ))).scalar_one_or_none()
+    ))).one_or_none()
+    if reference is None:
+        raise unavailable
+    kind, dedupe_key = reference
+    if kind == SPACE_MENTION_KIND:
+        message = await resolve_space_mention_target(
+            db, notification_uid=notification_uid, room_uid=room_uid,
+            recipient_uid=account.uid, dedupe_key=dedupe_key,
+        )
+        if message is None:
+            raise unavailable
+        return message
     if not dedupe_key or not dedupe_key.startswith("reply:"):
         raise unavailable
     try:
