@@ -320,6 +320,30 @@ export default {
             };
             messengerConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
+            // Only a terminal close from this retired socket may still affect the
+            // pending recovery. Every newer connection or disconnect changes generation.
+            let retiredGeneration = null;
+            const isTerminalClose = event => event.code === 4003 || event.code === 1008;
+            const applyTerminalClose = () => {
+                messengerConnectionGeneration += 1;
+                clearReconnectTimer();
+                commit('SET_CONNECTION_STATE', 'restricted');
+            };
+
+            // WebKit can leave OPEN set after a suspended or failed transport.
+            // Retire this generation before close (which may never be delivered).
+            const recoverReadySocket = (socket) => {
+                if (generation !== messengerConnectionGeneration || handshakeStage !== 'ready') return;
+                retiredGeneration = ++messengerConnectionGeneration;
+                clearHeartbeatTimer();
+                clearConnectTimer();
+                commit('SET_SOCKET', null);
+                commit('SET_CONNECTION_STATUS', false);
+                commit('MARK_UNCONFIRMED');
+                dispatch('scheduleReconnect');
+                try { socket.close(4000, 'Realtime transport interrupted'); } catch { /* noop */ }
+            };
+
             try {
                 const prepared = await RealtimeService.prepareSocket('messenger');
                 handshakeStage = 'upgrade';
@@ -358,11 +382,25 @@ export default {
                             clearHeartbeatTimer();
                             clearConnectTimer();
                             const heartbeatMs = Math.max(10, data.heartbeat_seconds || 25) * 1000;
-							messengerHeartbeatTimer = setInterval(() => {
-								if (socket.readyState === WebSocket.OPEN) {
-									socket.send(JSON.stringify({ type: 'heartbeat', action: 'heartbeat' }));
-								}
-							}, heartbeatMs);
+                            let lastHeartbeatAt = Date.now();
+                            messengerHeartbeatTimer = setInterval(() => {
+                                if (generation !== messengerConnectionGeneration) return;
+                                const now = Date.now();
+                                // Detect a local suspension, not a missing server ACK.
+                                // Both server endpoints accept heartbeat without replying.
+                                if (now - lastHeartbeatAt > heartbeatMs + 45000) {
+                                    if (globalThis.document?.visibilityState === 'hidden') return;
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                lastHeartbeatAt = now;
+                                if (socket.readyState !== WebSocket.OPEN) {
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                try { socket.send(JSON.stringify({ type: 'heartbeat', action: 'heartbeat' })); }
+                                catch { recoverReadySocket(socket); }
+                            }, heartbeatMs);
 							dispatch('restoreStatusSubscriptions');
 							dispatch('flushPendingReadReceipts');
                             if (state.dialogReconcile) void dispatch('hydrateDialogs', {deferred:true}).catch(() => {});
@@ -381,7 +419,12 @@ export default {
 				};
 
 				socket.onclose = (event) => {
-					if (generation !== messengerConnectionGeneration) return;
+                    if (generation !== messengerConnectionGeneration) {
+                        if (retiredGeneration === messengerConnectionGeneration && state.socket === null && isTerminalClose(event)) {
+                            applyTerminalClose();
+                        }
+                        return;
+                    }
                     clearHeartbeatTimer();
                     clearConnectTimer();
                     commit('SET_SOCKET', null);
@@ -395,16 +438,18 @@ export default {
                     });
                     // Client-initiated disconnect invalidates this generation.
                     // Remote normal 1000 closure is not user intent; recover it.
-                    if (event.code === 4003 || event.code === 1008) {
-                        commit('SET_CONNECTION_STATE', 'restricted');
+                    if (isTerminalClose(event)) {
+                        applyTerminalClose();
                         return;
                     }
                     dispatch('scheduleReconnect');
 				};
 
-				socket.onerror = () => {
-					if (generation === messengerConnectionGeneration) commit('SET_CONNECTION_STATUS', false);
-				};
+                socket.onerror = () => {
+                    if (generation !== messengerConnectionGeneration) return;
+                    if (handshakeStage === 'ready') recoverReadySocket(socket);
+                    else commit('SET_CONNECTION_STATUS', false);
+                };
 			} catch (error) {
 				console.error('Не удалось подготовить messenger realtime:', error);
                 if (generation === messengerConnectionGeneration) {
@@ -424,14 +469,15 @@ export default {
 			commit('SET_RECONNECT_ATTEMPT', attempt);
 			commit('SET_CONNECTION_STATE', navigator.onLine ? 'reconnecting' : 'offline');
 			const baseDelay = Math.min(1000 * (2 ** Math.min(attempt - 1, 5)), 30000);
-			messengerReconnectTimer = setTimeout(
-				() => dispatch('connectMessenger'),
+            const scheduledGeneration = messengerConnectionGeneration;
+            messengerReconnectTimer = setTimeout(
+                () => { if (scheduledGeneration === messengerConnectionGeneration) dispatch('connectMessenger'); },
 				baseDelay + Math.floor(Math.random() * 400),
 			);
 		},
 
         reconnectIfNeeded({ state, dispatch }) {
-            if (!state.isConnected && !messengerConnectTimer
+            if (state.connectionState !== 'restricted' && !state.isConnected && !messengerConnectTimer
                 && state.socket?.readyState !== WebSocket.CONNECTING) {
                 dispatch('connectMessenger');
             }
