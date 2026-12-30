@@ -12,11 +12,13 @@
 ## О продукте
 
 - [`product-concept.md`](product-concept.md) — позиционирование и продуктовые инварианты.
-- [`roadmap.md`](roadmap.md) — последовательность продуктовых этапов.
+- [`roadmap.md`](roadmap.md) — ближайшая работа, зависимости, этапы 0.6–1.0 и условия беты.
+- [`roadmap-history.md`](roadmap-history.md) — архив завершённых этапов до 0.6.30-alpha.1.
+- [`living-spaces-proposals.md`](living-spaces-proposals.md) — идеи для встреч и сообществ, отдельно от утверждённых задач.
 - [`social-content-media-platform-v1.md`](social-content-media-platform-v1.md) — **план** личной стены/ленты, текстовых и фото-постов, граффити, видео/музыки, Stories/Reels и S3-хранилища с персональными Account-квотами; [эпик #134](https://github.com/cyrox007/PubChat/issues/134). Не считать готовой функцией.
 - [`moderation-lexicon-v1.md`](moderation-lexicon-v1.md) — **реализуемый #145**: админские словари, ревизии, off/shadow, симуляция, аудит; реальная фильтрация сообщений остаётся [#146](https://github.com/cyrox007/PubChat/issues/146).
-- [`unified-content-moderation-v2.md`](unified-content-moderation-v2.md) — **план** управляемой цензуры слов/вариаций, проверки всех типов контента, жалоб с ограниченным контекстом, добровольного E2EE evidence и AI triage; [Epic #144](https://github.com/cyrox007/PubChat/issues/144).
-- [`cross-client-delivery-status.md`](cross-client-delivery-status.md) — **проверенное состояние пользовательских сценариев Web / Android / iOS, CI/device QA и следующие незакрытые задачи**. Сверять перед каждой реализацией.
+- [`unified-content-moderation-v2.md`](unified-content-moderation-v2.md) — спецификация управляемой проверки слов и их вариантов, проверки всех типов контента, жалоб с ограниченным контекстом, добровольного E2EE evidence и AI triage; [Epic #144](https://github.com/cyrox007/PubChat/issues/144).
+- [`cross-client-delivery-status.md`](cross-client-delivery-status.md) — состояние сценариев Web, Android и iOS, ссылки на CI и пробелы в проверках на устройствах. Сверять перед каждой реализацией.
 - [`../CHANGELOG.md`](../CHANGELOG.md) — история выпущенных версий.
 - [`versioning.md`](versioning.md) — политика alpha/beta/stable.
 - [`versioning-quick-reference.md`](versioning-quick-reference.md) — краткий статус версии.

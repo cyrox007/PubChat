@@ -55,19 +55,25 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
       await expect(stream.locator('.message')).toHaveCount(25);
       const distance = () => stream.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
       await expect.poll(distance).toBeLessThanOrEqual(64);
-      for (const width of [320,390]) {
+      for (const width of [320,344,390,430]) {
         await page.setViewportSize({ width, height: 760 });
         await expect.poll(distance).toBeLessThanOrEqual(64);
         const box = await page.evaluate(() => ({
           document: document.documentElement.scrollHeight,
           height: innerHeight,
           composer: document.querySelector('.composer').getBoundingClientRect().bottom,
-          nav: document.querySelector('.mobile-nav').getBoundingClientRect().top,
+          nav: getComputedStyle(document.querySelector('.mobile-nav')).display,
+          topbarHidden: getComputedStyle(document.querySelector('.app-topbar')).display,
+          width: document.documentElement.scrollWidth, viewportWidth: innerWidth,
           topbar: document.querySelector('.app-topbar').getBoundingClientRect().top,
           routeMoved: (() => { const transform = getComputedStyle(document.querySelector('.route-view-frame')).transform; return transform !== 'none' && !new DOMMatrix(transform).isIdentity; })(),
         }));
         expect(box.document).toBeLessThanOrEqual(box.height + 2);
-        expect(box.composer).toBeLessThanOrEqual(box.nav + 2);
+        expect(box.nav).toBe('none');
+        expect(box.topbarHidden).toBe('none');
+        expect(box.composer).toBeLessThanOrEqual(box.height + 2);
+        expect(box.composer).toBeGreaterThanOrEqual(box.height - 2);
+        expect(box.width).toBeLessThanOrEqual(box.viewportWidth + 1);
         expect(box.topbar).toBeGreaterThanOrEqual(-1);
         expect(box.routeMoved).toBe(false);
         await page.screenshot({path: testInfo.outputPath(surface + '-' + width + '.png')});
@@ -109,13 +115,24 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
         document.activeElement?.blur();
         vv.dispatchEvent(new Event('resize'));
       });
-      await expect(page.locator('.mobile-nav')).toBeVisible();
+      await expect(page.locator('.mobile-nav')).toBeHidden();
     };
     await exercise('space', '.message-stream');
+    await page.getByRole('button', {name:'Назад к пространствам'}).click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
     await page.locator('a[href="/messenger"]:visible').first().click();
     await expect(page).toHaveURL(/\/messenger$/);
     await expect(page.locator('.dm-shell')).toBeVisible();
     await exercise('dm', '.dm-stream');
+    await expect(page.locator('.dm-conversation .live-presence')).toHaveCount(0);
+    await expect(page.locator('.dm-conversation__header .call-launcher button')).toHaveCount(2);
+    await page.getByRole('button', {name:'Назад к разговорам'}).click();
+    await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
+    await expect(page.getByRole('group', {name:'Фильтр разговоров'})).toBeVisible();
+    await page.getByRole('button', {name:'Непрочитанные'}).click();
+    await expect(page.getByText('Нет непрочитанных разговоров')).toBeVisible();
+    await page.getByRole('button',{name:'Все',exact:true}).click();
   } finally { await context.close(); }
 });
 
