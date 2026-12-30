@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from components.identity.model import Account, Persona
@@ -347,9 +347,13 @@ async def list_trust_safety_queue(
         select(TrustSafetyReport)
         .where(*filters)
         .order_by(
-            # deterministic priority order without a database enum
-            TrustSafetyReport.priority.asc(),
+            # Lexical sorting puts "low" ahead of "normal"; use actual
+            # severity and tie-break equal timestamps for bounded pages.
+            case((TrustSafetyReport.priority == "high", 0),
+                 (TrustSafetyReport.priority == "normal", 1),
+                 else_=2),
             TrustSafetyReport.created_at.asc(),
+            TrustSafetyReport.uid.asc(),
         )
         .limit(limit)
         .offset(offset)
