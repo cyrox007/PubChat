@@ -1,0 +1,166 @@
+name: Extended browser validation
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/browser-extended.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-extended-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extended-playwright:
+    timeout-minutes: 18
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: chat_browser_ci
+          POSTGRES_USER: pubchat
+          POSTGRES_PASSWORD: ci-db-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pubchat -d chat_browser_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.2-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      JWT_ACCESS_SECRET_KEY: ci-browser-access-secret-value-at-least-32-characters
+      JWT_REFRESH_SECRET_KEY: ci-browser-refresh-secret-value-at-least-32-characters
+      CSRF_SECRET_KEY: ci-browser-csrf-secret-value-at-least-32-characters
+      DEBUG: "True"
+      FRONTEND_URL: http://127.0.0.1:4173
+      SERVER_HTTP_PROTOCOL: http://
+      SERVER_ADDR: 127.0.0.1
+      SERVER_PORT: "9000"
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_NAME: chat_browser_ci
+      DB_USER: pubchat
+      DB_PASSWORD: ci-db-password
+      REDIS_URL: redis://127.0.0.1:6379/0
+      VITE_API_BASE_URL: /api
+      VITE_API_WS_SERVER_URL: ""
+      PUBCHAT_DEV_BACKEND: http://127.0.0.1:9000
+      PUBCHAT_BROWSER_BASE_URL: http://127.0.0.1:4173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install backend and frontend dependencies
+        run: |
+          python -m pip install -r backend/requirements.txt
+          cd frontend
+          npm ci
+          rm -rf /tmp/pubchat-playwright
+          npm install --prefix /tmp/pubchat-playwright --no-package-lock --no-save @playwright/test@1.55.0
+          mkdir -p node_modules/@playwright
+          ln -s /tmp/pubchat-playwright/node_modules/@playwright/test node_modules/@playwright/test
+      - name: Install browser engines
+        working-directory: frontend
+        run: /tmp/pubchat-playwright/node_modules/.bin/playwright install --with-deps chrome msedge webkit
+      - name: Prepare browser database
+        working-directory: backend
+        run: alembic upgrade head
+      - name: Build production-like SPA
+        working-directory: frontend
+        run: npm run build
+      - name: Start same-origin browser stack
+        run: bash frontend/scripts/start-browser-smoke-stack.sh
+      - name: Run branded Chrome, Edge and iPhone WebKit
+        working-directory: frontend
+        run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.extended.config.mjs
+  native-safari:
+    runs-on: macos-15
+    timeout-minutes: 18
+    env:
+      JWT_ACCESS_SECRET_KEY: ci-browser-access-secret-value-at-least-32-characters
+      JWT_REFRESH_SECRET_KEY: ci-browser-refresh-secret-value-at-least-32-characters
+      CSRF_SECRET_KEY: ci-browser-csrf-secret-value-at-least-32-characters
+      DEBUG: "True"
+      FRONTEND_URL: http://127.0.0.1:4173
+      SERVER_HTTP_PROTOCOL: http://
+      SERVER_ADDR: 127.0.0.1
+      SERVER_PORT: "9000"
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+      DB_NAME: chat_browser_ci
+      DB_USER: pubchat
+      DB_PASSWORD: ci-db-password
+      REDIS_URL: redis://127.0.0.1:6379/0
+      VITE_API_BASE_URL: /api
+      VITE_API_WS_SERVER_URL: ""
+      PUBCHAT_DEV_BACKEND: http://127.0.0.1:9000
+      PUBCHAT_BROWSER_BASE_URL: http://127.0.0.1:4173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Prepare isolated PostgreSQL and Redis
+        run: |
+          brew install postgresql@16 redis
+          export PATH="$(brew --prefix postgresql@16)/bin:$PATH"
+          pgdata="$(mktemp -d)"
+          initdb -D "$pgdata" --auth-local=trust --auth-host=scram-sha-256
+          pg_ctl -D "$pgdata" -l /tmp/pubchat-browser-postgres.log -o "-h 127.0.0.1" -w start
+          psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE pubchat LOGIN PASSWORD 'ci-db-password';"
+          createdb -O pubchat chat_browser_ci
+          redis-server --bind 127.0.0.1 --daemonize yes
+          redis-cli ping
+      - run: python -m pip install -r backend/requirements.txt
+      - run: npm ci
+        working-directory: frontend
+      - name: Prepare browser database
+        working-directory: backend
+        run: alembic upgrade head
+      - name: Build production-like SPA
+        working-directory: frontend
+        run: npm run build
+      - name: Start same-origin browser stack
+        run: bash frontend/scripts/start-browser-smoke-stack.sh
+      - name: Run native Safari WebDriver
+        run: |
+          sudo /usr/bin/safaridriver --enable
+          /usr/bin/safaridriver --port 4444 >/tmp/pubchat-safaridriver.log 2>&1 &
+          driver=$!
+          trap 'kill "$driver" 2>/dev/null || true' EXIT
+          python frontend/scripts/check-native-safari.py
+      - name: Print Safari driver log on failure
+        if: failure()
+        run: tail -n 100 /tmp/pubchat-safaridriver.log || true

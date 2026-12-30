@@ -118,7 +118,7 @@ test('registration, refresh rotation, logout and login survive real browser cook
   await expect(page.locator('.route-view-frame')).toHaveCount(1);
   await expect(page.locator('main')).toHaveCount(1);
 
-  if (testInfo.project.name === 'mobile-chromium') {
+  if (['mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name)) {
     const viewport = await page.evaluate(() => {
       const root = document.documentElement;
       const room = document.querySelector('.space-shell')?.getBoundingClientRect();
@@ -204,7 +204,7 @@ test('registration, refresh rotation, logout and login survive real browser cook
 
   // Test actual SPA route navigation without tearing down the document:
   // a route switch must preserve auth, realtime lifecycle and the shell.
-  if (testInfo.project.name === 'mobile-chromium') {
+  if (['mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name)) {
     await page.getByRole('button', { name: 'Назад к пространствам' }).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);

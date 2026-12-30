@@ -3,15 +3,15 @@ import { createServer, request as httpRequest } from 'node:http';
 import { once } from 'node:events';
 
 test('installed-app guidance and bounded real chat views preserve the latest messages', async ({ browser }, testInfo) => {
-  test.skip(!['webkit', 'mobile-chromium'].includes(testInfo.project.name), 'Mobile browser engines');
+  test.skip(!['webkit', 'mobile-chromium', 'iphone-webkit'].includes(testInfo.project.name), 'Mobile browser engines');
   const context = await browser.newContext({
-    ...devices[testInfo.project.name === 'webkit' ? 'iPhone 13' : 'Pixel 5'],
+    ...devices[testInfo.project.name !== 'mobile-chromium' ? 'iPhone 13' : 'Pixel 5'],
     baseURL: process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',
   });
   const page = await context.newPage();
   try {
     await page.goto('/registration');
-    if (testInfo.project.name === 'webkit') {
+    if (testInfo.project.name !== 'mobile-chromium') {
       await page.getByRole('button', { name: 'Как установить' }).click();
       await expect(page.getByText('В Safari нажмите «Поделиться» → «На экран Домой» → «Добавить».')).toBeVisible();
       await page.getByRole('button', { name: 'Не сейчас' }).click();
