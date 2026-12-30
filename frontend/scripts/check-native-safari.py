@@ -115,6 +115,36 @@ def main():
                 .then(finish, error=>finish({source:window.__nativeSyntheticPhoto??null,preview,error:error?.name||'probe_failed'}));
         """, "args": []})
 
+    def neutral_file_probe(path, clear):
+        # Use Safari's actual file input/Send Keys without the product handler.
+        # A fresh file is selected for each probe to avoid a cached first read.
+        js("""
+            document.querySelector('#native-file-probe')?.remove();
+            const input = document.createElement('input');
+            input.id = 'native-file-probe'; input.type = 'file';
+            input.accept = 'image/png'; input.multiple = true;
+            input.style.cssText = 'position:fixed;left:8px;top:80px;z-index:3000';
+            document.body.append(input);
+        """)
+        try:
+            enter('#native-file-probe', str(path.resolve()), visible=False)
+            return wd("POST", "/execute/async", {"script": """
+                const clear = arguments[0], finish = arguments[arguments.length - 1];
+                const input = document.querySelector('#native-file-probe');
+                const file = input?.files?.[0];
+                if (!file) {finish({error:'missing_file'});return;}
+                const metadata = {mime:file.type,size:file.size,cleared:clear};
+                if (clear) input.value = '';
+                const read = file.slice(0,12).arrayBuffer()
+                    .then(bytes=>({...metadata,header:
+                        [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('')}))
+                    .catch(error=>({...metadata,error:error?.name||'source_read_failed'}));
+                Promise.race([read,new Promise(resolve=>setTimeout(()=>resolve({...metadata,error:'read_timeout'}),5000))])
+                    .then(finish);
+            """, "args": [clear]})
+        finally:
+            js("document.querySelector('#native-file-probe')?.remove()")
+
     def enter(selector, text, visible=True):
         element = wait(selector, lambda: js("""
           const el = document.querySelector(arguments[0]);
@@ -158,9 +188,20 @@ def main():
             "return location.pathname.startsWith('/spaces/') && !!document.querySelector('.connection-chip--connected')"))
         composer = '.composer [placeholder="Сообщение"]'
         enter(composer, "Unsent Safari draft")
-        with tempfile.TemporaryDirectory() as tmp:
+        # A canonical workspace path avoids ambiguous /var symlinks in a
+        # macOS driver upload. Retain the actual file-input selection contract.
+        with tempfile.TemporaryDirectory(dir=Path.cwd().resolve()) as tmp:
             image = Path(tmp, "native-safari.png")
             image.write_bytes(fixture_png())
+            before = Path(tmp, "neutral-before.png")
+            after = Path(tmp, "neutral-after.png")
+            before.write_bytes(fixture_png())
+            after.write_bytes(fixture_png())
+            neutral = {
+                "retainedInput": neutral_file_probe(before, False),
+                "clearedInput": neutral_file_probe(after, True),
+            }
+            print("Synthetic native Safari neutral file probe:", json.dumps(neutral), flush=True)
             js("""
                 window.__nativeSyntheticPhoto = null;
                 window.__nativeSyntheticPhotoPending = null;
