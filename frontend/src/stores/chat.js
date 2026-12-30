@@ -204,18 +204,29 @@ export default {
             };
             roomConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
+            // Only a terminal close from this retired socket may still affect the
+            // pending recovery. Every newer connection or disconnect changes generation.
+            let retiredGeneration = null;
+            const isTerminalClose = event => event.code === 4001 || event.code === 4003 || event.code === 1008;
+            const applyTerminalClose = event => {
+                roomConnectionGeneration += 1;
+                clearReconnectTimer();
+                commit('setConnectionState', 'restricted');
+                commit('setRealtimeNotice', { type: 'restricted', message: event.reason || 'Доступ к пространству ограничен.' });
+            };
+
             // WebKit can leave OPEN set after a suspended or failed transport.
             // Retire this generation before close (which may never be delivered).
             const recoverReadySocket = (socket) => {
                 if (generation !== roomConnectionGeneration || handshakeStage !== 'ready') return;
-                roomConnectionGeneration += 1;
+                retiredGeneration = ++roomConnectionGeneration;
                 clearHeartbeatTimer();
                 clearConnectTimer();
                 commit('setSocket', null);
                 commit('setConnectionStatus', false);
                 commit('MARK_UNCONFIRMED');
-                try { socket.close(4000, 'Realtime transport interrupted'); } catch { /* noop */ }
                 dispatch('scheduleReconnect', roomId);
+                try { socket.close(4000, 'Realtime transport interrupted'); } catch { /* noop */ }
             };
 
 			try {
@@ -285,7 +296,12 @@ export default {
 				};
 
 				socket.onclose = (event) => {
-					if (generation !== roomConnectionGeneration) return;
+                    if (generation !== roomConnectionGeneration) {
+                        if (retiredGeneration === roomConnectionGeneration && state.socket === null && isTerminalClose(event)) {
+                            applyTerminalClose(event);
+                        }
+                        return;
+                    }
 					clearHeartbeatTimer();
 					clearConnectTimer();
 					commit('setSocket', null);
@@ -300,13 +316,9 @@ export default {
 
                     // Local disconnect/replacement already invalidated the
                     // connection generation. Remote 1000 still needs reconnect.
-                    if (event.code === 4001 || event.code === 4003 || event.code === 1008) {
-						commit('setConnectionState', 'restricted');
-						commit('setRealtimeNotice', {
-							type: 'restricted',
-							message: event.reason || 'Доступ к пространству ограничен.',
-						});
-						return;
+                    if (isTerminalClose(event)) {
+                        applyTerminalClose(event);
+                        return;
 					}
 					dispatch('scheduleReconnect', roomId);
 				};
@@ -343,13 +355,15 @@ export default {
 			commit('setConnectionState', navigator.onLine ? 'reconnecting' : 'offline');
 			const baseDelay = Math.min(1000 * (2 ** Math.min(attempt - 1, 5)), 30000);
 			const delay = baseDelay + Math.floor(Math.random() * 400);
-			roomReconnectTimer = setTimeout(() => {
+            const scheduledGeneration = roomConnectionGeneration;
+            roomReconnectTimer = setTimeout(() => {
+                if (scheduledGeneration !== roomConnectionGeneration) return;
 				dispatch('connectSocket', { roomId, reconnect: true });
 			}, delay);
 		},
 
         reconnectIfNeeded({ state, dispatch }) {
-            if (!state.intendedRoomId || state.isConnected || roomConnectTimer
+            if (!state.intendedRoomId || state.connectionState === 'restricted' || state.isConnected || roomConnectTimer
                 || [WebSocket.CONNECTING, WebSocket.OPEN].includes(state.socket?.readyState)) return;
             dispatch('connectSocket', { roomId: state.intendedRoomId, reconnect: true });
         },

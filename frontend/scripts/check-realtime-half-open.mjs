@@ -11,7 +11,7 @@ globalThis.WebSocket = { CONNECTING: 0, OPEN: 1 };
 Object.defineProperty(globalThis, 'navigator', { value: { onLine: true } });
 globalThis.document = { visibilityState: 'visible' };
 
-for (const name of ['chat', 'messenger']) {
+for (const name of ['chat', 'messenger'].filter(name => !process.env.REALTIME_TEST_STORE || process.env.REALTIME_TEST_STORE === name)) {
     const room = name === 'chat';
     const connect = room ? 'connectSocket' : 'connectMessenger';
     const disconnect = room ? 'disconnectSocket' : 'disconnectMessenger';
@@ -81,6 +81,47 @@ for (const name of ['chat', 'messenger']) {
     ended(); sockets[2].onerror();
     assert.equal(jobs.size, 0, 'logout does not resurrect a different session');
     assert.equal(tickets.length, 3);
+
+    const codes = room ? [4001, 4003, 1008] : [4003, 1008];
+    const beat = () => [...jobs.values()].find(x => x.repeat).fn;
+    for (const trigger of ['closing', 'error']) {
+        for (const code of codes) {
+            await module.actions[connect](ctx, room ? 'test-room' : undefined);
+            const retired = sockets.at(-1);
+            ready(retired);
+            const ticketCount = tickets.length;
+            if (trigger === 'closing') {
+                retired.readyState = 2; // WebSocket.CLOSING, no close delivered yet.
+                now += 25000; beat()();
+            } else retired.onerror();
+            const scheduled = [...jobs.values()].find(x => !x.repeat);
+            assert.ok(scheduled, 'interval/error should schedule recovery');
+            retired.onclose({code, reason: 'Policy restriction'});
+            assert.equal(state.connectionState, 'restricted', name + ' ' + trigger + ': terminal ' + code);
+            assert.equal(jobs.size, 0, 'retired terminal close cancels pending retry');
+            // A callback already queued before clearTimeout must also be harmless.
+            await scheduled.fn();
+            await module.actions.reconnectIfNeeded(ctx);
+            assert.equal(tickets.length, ticketCount, 'restriction cannot request a fresh ticket');
+            await module.actions[disconnect](ctx);
+        }
+    }
+    await module.actions[connect](ctx, room ? 'test-room' : undefined);
+    const retired = sockets.at(-1);
+    ready(retired);
+    retired.onerror();
+    await fresh();
+    const replacement = sockets.at(-1);
+    for (const code of codes) retired.onclose({code, reason: 'Old socket during replacement'});
+    assert.equal(state.socket, replacement, 'old terminal close must not interrupt a new handshake');
+    ready(replacement);
+    for (const code of codes) retired.onclose({code, reason: 'Old socket'});
+    assert.equal(state.socket, replacement, 'old terminal close after replacement must be ignored');
+    assert.equal(state.connectionState, 'connected');
+    await module.actions[disconnect](ctx);
+    for (const code of codes) retired.onclose({code});
+    assert.equal(state.connectionState, 'idle', 'old restriction must not cross logout');
+    assert.equal(jobs.size, 0);
 }
-console.log('Room and Messenger: error without close, fresh tickets, missed wake, normal heartbeat, stale callbacks and logout OK');
+console.log('Room and Messenger: error without close, fresh tickets, missed wake, normal heartbeat, late terminal closes, stale callbacks and logout OK');
 
