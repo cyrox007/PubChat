@@ -1,3 +1,5 @@
+import { checkedChatJson, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import UsersService from '@/API/UsersService';
 import RealtimeService from '@/API/RealtimeService';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
@@ -204,6 +206,31 @@ export default {
             };
             roomConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
+            // Only a terminal close from this retired socket may still affect the
+            // pending recovery. Every newer connection or disconnect changes generation.
+            let retiredGeneration = null;
+            const isTerminalClose = event => event.code === 4001 || event.code === 4003 || event.code === 1008;
+            const applyTerminalClose = event => {
+                roomConnectionGeneration += 1;
+                clearReconnectTimer();
+                commit('setConnectionState', 'restricted');
+                commit('setRealtimeNotice', { type: 'restricted', message: event.reason || 'Доступ к пространству ограничен.' });
+            };
+
+            // WebKit can leave OPEN set after a suspended or failed transport.
+            // Retire this generation before close (which may never be delivered).
+            const recoverReadySocket = (socket) => {
+                if (generation !== roomConnectionGeneration || handshakeStage !== 'ready') return;
+                retiredGeneration = ++roomConnectionGeneration;
+                clearHeartbeatTimer();
+                clearConnectTimer();
+                commit('setSocket', null);
+                commit('setConnectionStatus', false);
+                commit('MARK_UNCONFIRMED');
+                dispatch('scheduleReconnect', roomId);
+                try { socket.close(4000, 'Realtime transport interrupted'); } catch { /* noop */ }
+            };
+
 			try {
 				const prepared = await RealtimeService.prepareSocket('room', roomId);
                 handshakeStage = 'upgrade';
@@ -243,11 +270,25 @@ export default {
 							clearHeartbeatTimer();
 							clearConnectTimer();
 							const heartbeatMs = Math.max(10, data.heartbeat_seconds || 25) * 1000;
-							roomHeartbeatTimer = setInterval(() => {
-								if (socket.readyState === WebSocket.OPEN) {
-									socket.send(JSON.stringify({ type: 'heartbeat' }));
-								}
-							}, heartbeatMs);
+                            let lastHeartbeatAt = Date.now();
+                            roomHeartbeatTimer = setInterval(() => {
+                                if (generation !== roomConnectionGeneration) return;
+                                const now = Date.now();
+                                // Detect a local suspension, not a missing server ACK.
+                                // Both server endpoints accept heartbeat without replying.
+                                if (now - lastHeartbeatAt > heartbeatMs + 45000) {
+                                    if (globalThis.document?.visibilityState === 'hidden') return;
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                lastHeartbeatAt = now;
+                                if (socket.readyState !== WebSocket.OPEN) {
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                try { socket.send(JSON.stringify({ type: 'heartbeat' })); }
+                                catch { recoverReadySocket(socket); }
+                            }, heartbeatMs);
 							return;
 						}
 						dispatch('handleSocketMessage', data);
@@ -257,7 +298,12 @@ export default {
 				};
 
 				socket.onclose = (event) => {
-					if (generation !== roomConnectionGeneration) return;
+                    if (generation !== roomConnectionGeneration) {
+                        if (retiredGeneration === roomConnectionGeneration && state.socket === null && isTerminalClose(event)) {
+                            applyTerminalClose(event);
+                        }
+                        return;
+                    }
 					clearHeartbeatTimer();
 					clearConnectTimer();
 					commit('setSocket', null);
@@ -272,21 +318,18 @@ export default {
 
                     // Local disconnect/replacement already invalidated the
                     // connection generation. Remote 1000 still needs reconnect.
-                    if (event.code === 4001 || event.code === 4003 || event.code === 1008) {
-						commit('setConnectionState', 'restricted');
-						commit('setRealtimeNotice', {
-							type: 'restricted',
-							message: event.reason || 'Доступ к пространству ограничен.',
-						});
-						return;
+                    if (isTerminalClose(event)) {
+                        applyTerminalClose(event);
+                        return;
 					}
 					dispatch('scheduleReconnect', roomId);
 				};
 
-				socket.onerror = () => {
-					if (generation !== roomConnectionGeneration) return;
-					commit('setConnectionStatus', false);
-				};
+                socket.onerror = () => {
+                    if (generation !== roomConnectionGeneration) return;
+                    if (handshakeStage === 'ready') recoverReadySocket(socket);
+                    else commit('setConnectionStatus', false);
+                };
 			} catch (error) {
 				console.error('Не удалось подготовить realtime room socket:', error);
 				if (generation !== roomConnectionGeneration) return;
@@ -314,13 +357,15 @@ export default {
 			commit('setConnectionState', navigator.onLine ? 'reconnecting' : 'offline');
 			const baseDelay = Math.min(1000 * (2 ** Math.min(attempt - 1, 5)), 30000);
 			const delay = baseDelay + Math.floor(Math.random() * 400);
-			roomReconnectTimer = setTimeout(() => {
+            const scheduledGeneration = roomConnectionGeneration;
+            roomReconnectTimer = setTimeout(() => {
+                if (scheduledGeneration !== roomConnectionGeneration) return;
 				dispatch('connectSocket', { roomId, reconnect: true });
 			}, delay);
 		},
 
         reconnectIfNeeded({ state, dispatch }) {
-            if (!state.intendedRoomId || state.isConnected || roomConnectTimer
+            if (!state.intendedRoomId || state.connectionState === 'restricted' || state.isConnected || roomConnectTimer
                 || [WebSocket.CONNECTING, WebSocket.OPEN].includes(state.socket?.readyState)) return;
             dispatch('connectSocket', { roomId: state.intendedRoomId, reconnect: true });
         },
@@ -401,7 +446,7 @@ export default {
                     if (data.frontId) commit('SET_MESSAGE_STATUS', { frontId: data.frontId, status: 'error' });
 					commit('setRealtimeNotice', {
 						type: 'error',
-						message: 'Действие не выполнено. Попробуйте ещё раз.',
+						message: uploadErrorNotice(data.error_type) || 'Действие не выполнено. Попробуйте ещё раз.',
 					});
 					break;
 				default:
@@ -431,12 +476,14 @@ export default {
             }
             // Keep the original payload for a user-triggered retry with the SAME frontId.
             const outgoing = { ...message };
+            const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('addMessage', {
                 ...message, room_uid: state.intendedRoomId, uid: null,
                 created_at: new Date().toISOString(), status: 'sending', outgoing,
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId: message.frontId, status: 'uncertain' });
                 throw error;
@@ -448,9 +495,11 @@ export default {
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Соединение ещё не восстановлено');
             }
+            const wire = checkedChatJson(pending.outgoing);
+            assertPlaintextTextLength(pending.outgoing.content);
             commit('SET_MESSAGE_STATUS', { frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(pending.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId, status: 'uncertain' });
                 throw error;

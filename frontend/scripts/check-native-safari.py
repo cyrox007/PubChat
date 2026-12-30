@@ -53,6 +53,16 @@ def fixture_png():
             + chunk(b"IDAT", zlib.compress(scanline * size))
             + chunk(b"IEND", b""))
 
+
+def matching_raster_signature(probe):
+    """Only public fixture MIME and a 12-byte raster signature are considered."""
+    signature = probe.get("header", "")
+    mime = probe.get("mime", "")
+    return ((mime == "image/png" and signature.startswith("89504e470d0a1a0a"))
+            or (mime == "image/jpeg" and signature.startswith("ffd8ff"))
+            or (mime == "image/webp" and signature.startswith("52494646") and signature[16:24] == "57454250")
+            or (mime == "image/gif" and signature[:12] in ("474946383761", "474946383961")))
+
 def main():
     def driver_ready():
         try:
@@ -71,6 +81,69 @@ def main():
 
     def js(script, *args):
         return wd("POST", "/execute/sync", {"script": script, "args": args})
+
+    def fixture_image_probe():
+        # The source and preview were created solely by the synthetic scenario.
+        # Never return a Blob URL, full file contents, filename, or user data.
+        return wd("POST", "/execute/async", {"script": """
+            const finish = arguments[arguments.length - 1];
+            const el = document.querySelector('.composer-file img');
+            const preview = {present: !!el, complete: el?.complete ?? false,
+                width: el?.naturalWidth ?? 0, height: el?.naturalHeight ?? 0};
+            const inspect = async blob => ({mime: blob.type, size: blob.size,
+                header: [...new Uint8Array(await blob.slice(0,12).arrayBuffer())]
+                    .map(n => n.toString(16).padStart(2,'0')).join('')});
+            const work = async () => {
+                let source = window.__nativeSyntheticPhoto ?? null;
+                if (window.__nativeSyntheticPhotoPending) {
+                    source = await Promise.race([window.__nativeSyntheticPhotoPending,
+                        new Promise(resolve => setTimeout(() => resolve({error:'source_timeout'}), 3000))]);
+                }
+                if (el) {
+                    const abort = new AbortController();
+                    const timer = setTimeout(() => abort.abort(), 3000);
+                    try {
+                        const response = await fetch(el.currentSrc || el.src, {signal:abort.signal});
+                        Object.assign(preview, await inspect(await response.blob()));
+                    } catch(error) { preview.error = error?.name || 'blob_read_failed'; }
+                    finally { clearTimeout(timer); }
+                }
+                return {source, preview};
+            };
+            Promise.race([work(),new Promise(resolve=>setTimeout(()=>resolve({
+                source:window.__nativeSyntheticPhoto??null,preview,error:'probe_timeout'}),8000))])
+                .then(finish, error=>finish({source:window.__nativeSyntheticPhoto??null,preview,error:error?.name||'probe_failed'}));
+        """, "args": []})
+
+    def neutral_file_probe(path, clear):
+        # Use Safari's actual file input/Send Keys without the product handler.
+        # A fresh file is selected for each probe to avoid a cached first read.
+        js("""
+            document.querySelector('#native-file-probe')?.remove();
+            const input = document.createElement('input');
+            input.id = 'native-file-probe'; input.type = 'file';
+            input.accept = 'image/png'; input.multiple = true;
+            input.style.cssText = 'position:fixed;left:8px;top:80px;z-index:3000';
+            document.body.append(input);
+        """)
+        try:
+            enter('#native-file-probe', str(path.resolve()), visible=False)
+            return wd("POST", "/execute/async", {"script": """
+                const clear = arguments[0], finish = arguments[arguments.length - 1];
+                const input = document.querySelector('#native-file-probe');
+                const file = input?.files?.[0];
+                if (!file) {finish({error:'missing_file'});return;}
+                const metadata = {mime:file.type,size:file.size,cleared:clear};
+                if (clear) input.value = '';
+                const read = file.slice(0,12).arrayBuffer()
+                    .then(bytes=>({...metadata,header:
+                        [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('')}))
+                    .catch(error=>({...metadata,error:error?.name||'source_read_failed'}));
+                Promise.race([read,new Promise(resolve=>setTimeout(()=>resolve({...metadata,error:'read_timeout'}),5000))])
+                    .then(finish);
+            """, "args": [clear]})
+        finally:
+            js("document.querySelector('#native-file-probe')?.remove()")
 
     def enter(selector, text, visible=True):
         element = wait(selector, lambda: js("""
@@ -115,14 +188,72 @@ def main():
             "return location.pathname.startsWith('/spaces/') && !!document.querySelector('.connection-chip--connected')"))
         composer = '.composer [placeholder="Сообщение"]'
         enter(composer, "Unsent Safari draft")
-        with tempfile.TemporaryDirectory() as tmp:
-            image = Path(tmp, "native-safari.png")
-            image.write_bytes(fixture_png())
-            enter('.composer input[type=file]', str(image), visible=False)
+        # A canonical workspace path avoids ambiguous /var symlinks in a
+        # macOS driver upload. Retain the actual file-input selection contract.
+        with tempfile.TemporaryDirectory(dir=Path.cwd().resolve()) as tmp:
+            before = Path(tmp, "neutral-before.png")
+            after = Path(tmp, "neutral-after.png")
+            before.write_bytes(fixture_png())
+            after.write_bytes(fixture_png())
+            neutral = {
+                "retainedInput": neutral_file_probe(before, False),
+                "clearedInput": neutral_file_probe(after, True),
+            }
+            print("Synthetic native Safari neutral file probe:", json.dumps(neutral), flush=True)
+            picker_readable = all(matching_raster_signature(result) and
+                                  result.get("size") == len(fixture_png())
+                                  for result in neutral.values())
+            # This verdict is separate from application pipeline validation.
+            # Neither a browser-created File nor a native desktop Safari run
+            # proves that a physical iPhone file picker works.
+            print("Native WebDriver file selection capability: " +
+                  ("PASS (both neutral file reads)" if picker_readable else
+                   "BLOCKED (neutral file bytes unavailable; physical picker NOT verified)"),
+                  flush=True)
+            js("""
+                window.__nativeSyntheticPhoto = null;
+                window.__nativeSyntheticPhotoPending = null;
+                const readSource = event => {
+                    const input = event.target;
+                    const file = input.matches?.('.composer input[type=file]') && input.files?.[0];
+                    if (!file || file.name !== 'native-safari.png') return;
+                    document.removeEventListener('change', readSource, true);
+                    window.__nativeSyntheticPhoto = {mime:file.type,size:file.size};
+                    window.__nativeSyntheticPhotoPending = file.slice(0,12).arrayBuffer()
+                        .then(bytes=>Object.assign(window.__nativeSyntheticPhoto,{header:
+                            [...new Uint8Array(bytes)].map(n=>n.toString(16).padStart(2,'0')).join('')}))
+                        .catch(error=>Object.assign(window.__nativeSyntheticPhoto,{error:error?.name||'source_read_failed'}));
+                };
+                document.addEventListener('change', readSource, true);
+            """)
+            # Exercise the actual application's DOM input handler with a real
+            # File constructed by Safari itself, independent of OS file access.
+            # No product-code override, direct upload/API request or mocked ACK.
+            assert js("""
+                const input = document.querySelector('.composer input[type=file]');
+                if (!input || input.disabled) return false;
+                const bytes = Uint8Array.from(atob(arguments[0]), ch => ch.charCodeAt(0));
+                const file = new File([bytes], 'native-safari.png', {type:'image/png'});
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                input.files = transfer.files;
+                if (input.files.length !== 1 || input.files[0].size !== bytes.length) return false;
+                input.dispatchEvent(new Event('input', {bubbles:true}));
+                input.dispatchEvent(new Event('change', {bubbles:true}));
+                return true;
+            """, base64.b64encode(fixture_png()).decode('ascii')), "Safari DOM synthetic File selection failed"
+            print("Native Safari application pipeline: browser-created synthetic File via DOM input change (NOT OS picker)", flush=True)
             wait("selected image draft decoded", lambda: js("""
                 const image = document.querySelector('.composer-file img');
                 return !!image && image.complete && image.naturalWidth > 0;
             """))
+            probe = fixture_image_probe()
+            print("Synthetic native Safari photo probe:", json.dumps(probe), flush=True)
+            assert probe.get("source", {}).get("mime") == "image/png", "Synthetic source MIME mismatch"
+            assert probe["source"]["size"] == len(fixture_png()), "Synthetic source size mismatch"
+            assert matching_raster_signature(probe["source"]), "Synthetic source signature mismatch"
+            assert matching_raster_signature(probe["preview"]), "Prepared preview MIME/signature mismatch"
+            assert probe["preview"]["width"] > 0 and probe["preview"]["height"] > 0
             info = 'button[aria-label="Открыть информацию о пространстве"]'
             close = '.space-panel button[aria-label="Закрыть панель"]'
 
@@ -171,7 +302,8 @@ def main():
                     [...message.querySelectorAll('.media-message__images img')].some(image =>
                         image.complete && image.naturalWidth > 0));
             """))
-        print("PASS registration, route, realtime reload, draft retention and persisted image")
+        print("PASS native Safari registration, route, realtime reload, draft retention, synthetic File ACK and persisted image")
+        print("Physical iPhone/Safari file picker: NOT VERIFIED; separate physical acceptance required")
     except Exception:
         # Only synthetic accounts and fixture image are used. Do not collect
         # DOM text, IDs, storage, URLs with object identifiers, or network logs.
@@ -198,6 +330,12 @@ def main():
                     storedImages: document.querySelectorAll('.media-message__images img').length,
                     deliveryNotice: !!document.querySelector('.composer__delivery')};
             """)
+            # Probe only the synthetic selection, never an arbitrary image.
+            if state.get("onSpace"):
+                try:
+                    state["syntheticPhoto"] = fixture_image_probe()
+                except Exception as probe_error:
+                    state["syntheticPhoto"] = {"error":type(probe_error).__name__}
             evidence = Path("native-safari-failure")
             evidence.mkdir(exist_ok=True)
             (evidence / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2))

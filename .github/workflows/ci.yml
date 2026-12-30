@@ -273,6 +273,7 @@ jobs:
         run: |
           node scripts/check-room-connect-timeout.mjs
           node scripts/check-messenger-connect-timeout.mjs
+          node scripts/check-realtime-half-open.mjs
           node scripts/check-safari-resume-lifecycle.mjs
           node scripts/check-first-paint.mjs
           node scripts/check-session-network-recovery.mjs
@@ -307,6 +308,8 @@ jobs:
           node scripts/check-conversation-drafts.mjs
       - name: Registration live validation regression guard
         run: npm run check:registration
+      - name: Attachment preparation and upload error regression
+        run: node scripts/check-chat-attachments.mjs
       - name: Build frontend
         run: npm run build
 
