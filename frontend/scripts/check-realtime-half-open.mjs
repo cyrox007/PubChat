@@ -39,9 +39,9 @@ for (const name of ['chat', 'messenger'].filter(name => !process.env.REALTIME_TE
         dispatch: (key, value) => ['scheduleReconnect', connect].includes(key)
             ? module.actions[key](ctx, value) : undefined,
     };
-    const ready = socket => {
+    const ready = (socket, ack = false) => {
         socket.onopen();
-        socket.onmessage({ data: JSON.stringify({ type: 'realtime_ready', heartbeat_seconds: 25 }) });
+        socket.onmessage({ data: JSON.stringify({ type: 'realtime_ready', heartbeat_seconds: 25, ...(ack ? {heartbeat_ack:true} : {}) }) });
     };
     const fresh = async () => {
         const retry = [...jobs.entries()].find(([, v]) => !v.repeat && v.ms >= 1000 && v.ms < 1400);
@@ -119,9 +119,44 @@ for (const name of ['chat', 'messenger'].filter(name => !process.env.REALTIME_TE
     assert.equal(state.socket, replacement, 'old terminal close after replacement must be ignored');
     assert.equal(state.connectionState, 'connected');
     await module.actions[disconnect](ctx);
+    // Negotiated application heartbeat: native OPEN and regular timers alone
+    // are not proof of a live server path. Old/duplicate ACKs cannot postpone.
+    await module.actions[connect](ctx, room ? 'test-room' : undefined);
+    const silent = sockets.at(-1);
+    ready(silent,true);
+    const ackTimer=beat();
+    now+=25000;ackTimer();
+    assert.equal(silent.sent.at(-1).heartbeat_id,1);
+    silent.onmessage({data:JSON.stringify({type:'heartbeat_ack',heartbeat_id:1})});
+    now+=25000;ackTimer();assert.equal(silent.sent.at(-1).heartbeat_id,2);
+    silent.onmessage({data:JSON.stringify({type:'heartbeat_ack',heartbeat_id:1})});
+    now+=25000;ackTimer();assert.equal(silent.sent.at(-1).heartbeat_id,3);
+    silent.onmessage({data:JSON.stringify({type:'heartbeat_ack',heartbeat_id:1})});
+    assert.equal(silent.closed,0,'two periods without matching ACK still below grace');
+    now+=25000;ackTimer();
+    assert.equal(silent.readyState,1);assert.equal(silent.closed,1);
+    assert.equal(state.socket,null);assert.equal(jobs.size,1,'one reconnect for silent OPEN socket');
+    silent.onmessage({data:JSON.stringify({type:'heartbeat_ack',heartbeat_id:3})});
+    ackTimer();assert.equal(jobs.size,1,'retired ACK/timer cannot affect recovery');
+    await fresh();const recovered=sockets.at(-1);ready(recovered,true);
+    for(let i=0;i<5;i++){
+      now+=25000;beat()();const probe=recovered.sent.at(-1);
+      recovered.onmessage({data:JSON.stringify({type:'heartbeat_ack',heartbeat_id:probe.heartbeat_id})});
+    }
+    assert.equal(recovered.closed,0,'healthy negotiated heartbeat does not churn');
+    // Hidden throttling/blackhole cannot cause background-only reconnect.
+    globalThis.document.visibilityState='hidden';
+    for(let i=0;i<4;i++){now+=25000;beat()();}
+    assert.equal(recovered.closed,0);
+    globalThis.document.visibilityState='visible';now+=25000;beat()();
+    assert.equal(recovered.closed,1,'foreground observes stale ACK');
+    const queued=[...jobs.values()].find(x=>!x.repeat);
+    recovered.onclose({code:4003,reason:'terminal'});
+    await queued.fn();assert.equal(state.connectionState,'restricted');assert.equal(jobs.size,0);
+    await module.actions[disconnect](ctx);
     for (const code of codes) retired.onclose({code});
     assert.equal(state.connectionState, 'idle', 'old restriction must not cross logout');
     assert.equal(jobs.size, 0);
 }
-console.log('Room and Messenger: error without close, fresh tickets, missed wake, normal heartbeat, late terminal closes, stale callbacks and logout OK');
+console.log('Room and Messenger: error without close, fresh tickets, missed wake, legacy/negotiated heartbeat, silent OPEN, hidden/resume, late terminal closes, stale callbacks and logout OK');
 

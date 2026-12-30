@@ -202,7 +202,10 @@ jobs:
       - name: Rehearse multi-process WebSocket rolling restart
         env:
           PUBCHAT_REALTIME_MULTIPROCESS_INTEGRATION: "1"
-        run: python -m unittest tests.test_realtime_multiprocess_integration
+          PUBCHAT_REALTIME_TRACE_INTEGRATION: "1"
+        run: |
+          python -m unittest tests.test_realtime_multiprocess_integration
+          python -m unittest tests.test_realtime_trace_multiprocess_integration
       - name: Rehearse production rolling reload without HTTP outage
         env:
           PUBCHAT_PRODUCTION_RELOAD_INTEGRATION: "1"

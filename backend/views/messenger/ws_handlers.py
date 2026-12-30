@@ -27,8 +27,9 @@ from settings import config
 from socket_manager import private_manager
 from utils.file_handler import remove_saved_file, save_message_files, save_message_voice
 from utils.logger import setup_logger, safe_exception
+from utils.realtime_trace import heartbeat_received, heartbeat_processed
 
-from views.realtime.ws_auth import send_realtime_ready
+from views.realtime.ws_auth import heartbeat_ack_frame, send_realtime_ready
 
 logger = setup_logger(__name__)
 
@@ -239,8 +240,12 @@ async def handle_private_messages(
         frame_type = data.get("type")
 
         if frame_type in {"heartbeat", "pong"} or action == "heartbeat":
+            trace_sample = heartbeat_received()
             await private_manager.touch_connection(websocket)
             await _refresh_active_dialog_context(websocket, user_uid)
+            heartbeat_processed(trace_sample)
+            if ack := heartbeat_ack_frame(data):
+                await private_manager.send_to_specific_user(websocket, ack)
             continue
 
         await private_manager.touch_connection(websocket)
