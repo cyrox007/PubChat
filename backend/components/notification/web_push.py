@@ -496,7 +496,7 @@ async def run_web_push_delivery_worker(
                     preference.web_push_space if is_reply else preference.web_push_messenger
                 )
                 payload_for_claim = (
-                    await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                    await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid, exact_web_link=True)
                     if is_reply else
                     (build_messenger_push_payload()
                      if await _eligible_unread_summary(db, claim.account_uid) is not None else None)
@@ -519,7 +519,7 @@ async def run_web_push_delivery_worker(
                 async with session_factory() as db:
                     if is_reply:
                         preference = await db.get(MessageNotificationPreference, claim.account_uid)
-                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid, exact_web_link=True)
                         reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
                     if not reply_cancelled and not await _target_is_current(db, claim.account_uid, target):
                         continue
@@ -552,7 +552,7 @@ async def run_web_push_delivery_worker(
                     # reply. Never reschedule it without a fresh eligibility check.
                     if is_reply:
                         preference = await db.get(MessageNotificationPreference, claim.account_uid)
-                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                        payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid, exact_web_link=True)
                         reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
                     if reply_cancelled:
                         await _finish_claim(db, claim, status="suppressed", now=current, failure="space_reply_no_longer_eligible")
@@ -570,7 +570,7 @@ async def run_web_push_delivery_worker(
             async with session_factory() as db:
                 if is_reply:
                     preference = await db.get(MessageNotificationPreference, claim.account_uid)
-                    payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                    payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid, exact_web_link=True)
                     reply_cancelled = not (preference and preference.web_push_space and payload_for_claim)
                 if delivered:
                     await _finish_claim(db, claim, status="delivered", now=current,

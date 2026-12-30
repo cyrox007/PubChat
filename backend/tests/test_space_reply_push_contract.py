@@ -27,6 +27,13 @@ class SpaceReplyPushContractTests(unittest.TestCase):
         self.assertEqual(UserNotification.__tablename__, "user_notifications")
         self.assertLessEqual(len(payload["tag"]), 120)
 
+    def test_web_reply_link_contains_only_opaque_recipient_notification(self):
+        room, notice = uuid4(), uuid4()
+        native = space_reply_push_payload(room)
+        web = space_reply_push_payload(room, web_notification_uid=notice)
+        self.assertEqual(web, {**native, "url": f"/spaces/{room}?reply={notice}"})
+        self.assertNotIn(str(notice), str(native))
+
     def test_generic_dm_push_is_still_privacy_safe(self):
         for payload in (build_messenger_native_push_payload(), build_messenger_push_payload()):
             self.assertEqual(payload["url"], "/messenger")

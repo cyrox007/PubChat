@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
     isViewingNotificationTarget,
-    shouldShowForegroundNotice, spaceReplyLocation,
+    shouldShowForegroundNotice, spaceReplyLocation, spaceReplyLoginQuery, spaceReplyAfterLogin,
 } from '../src/utils/notificationAttention.js';
 
 const spaceReply = { uid: 'space-reply:1', surface: 'space', roomUid: 'room-1' };
@@ -34,6 +34,16 @@ assert.equal(shouldShowForegroundNotice(dm, {
 
 assert.deepEqual(spaceReplyLocation('room-1', 'notice-1'), {name:'space', params:{uid:'room-1'}, query:{reply:'notice-1'}});
 assert.deepEqual(spaceReplyLocation('room-1', null), {name:'space', params:{uid:'room-1'}});
+const room = '11111111-1111-4111-8111-111111111111';
+const notice = '22222222-2222-4222-8222-222222222222';
+assert.deepEqual(spaceReplyLoginQuery({name:'space',params:{uid:room},query:{reply:notice}}), {replyRoom:room,reply:notice});
+assert.deepEqual(spaceReplyAfterLogin({replyRoom:room,reply:notice}), spaceReplyLocation(room,notice));
+assert.deepEqual(spaceReplyLoginQuery({name:'notifications'}),{replyInbox:'1'});
+assert.deepEqual(spaceReplyAfterLogin({replyInbox:'1'}),{name:'notifications'});
+for (const query of [{replyRoom:room,reply:[notice]}, {replyRoom:'//evil.test',reply:notice}, {redirect:'https://evil.test'}]) {
+    assert.equal(spaceReplyAfterLogin(query),null);
+}
+
 
 const source = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const app = source('../src/App.vue');

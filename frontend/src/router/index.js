@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useStore } from 'vuex';
+import { spaceReplyLoginQuery, spaceReplyAfterLogin } from '@/utils/notificationAttention';
 
 const router = createRouter({
 	history: createWebHistory(import.meta.env.BASE_URL),
@@ -51,11 +52,11 @@ router.beforeEach((to, from, next) => {
 
 	if (to.matched.some((record) => record.meta.requestGuest)) {
 		return isAuthenticated
-			? next({ name: accessRestricted ? 'restricted-safety' : 'chats' })
+			? next(accessRestricted ? { name: 'restricted-safety' } : spaceReplyAfterLogin(to.name === 'login' ? to.query : null) || { name: 'chats' })
 			: next();
 	}
 	if (to.matched.some((record) => record.meta.requestAuth)) {
-		if (!isAuthenticated) return next({ name: 'login' });
+		if (!isAuthenticated) return next({ name: 'login', query: spaceReplyLoginQuery(to) });
 		if (accessRestricted && to.name !== 'restricted-safety') {
 			return next({ name: 'restricted-safety' });
 		}

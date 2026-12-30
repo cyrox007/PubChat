@@ -330,7 +330,7 @@ const markAll = async () => {
 };
 
 const openNotification = async (item) => {
-	if (!item.is_read) {
+	if (!item.is_read && !(item.kind === 'space_reply' && item.context_space_uid)) {
 		try {
 			const response = await NotificationService.markRead(item.uid);
 			const index = items.value.findIndex((candidate) => candidate.uid === item.uid);

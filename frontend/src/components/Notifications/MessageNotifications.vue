@@ -78,7 +78,7 @@ const openNotification = async (notice) => {
     if (notice.surface === 'space' && notice.roomUid) {
         // Navigating must work even when the read-status endpoint is unavailable.
         await router.push(spaceReplyLocation(notice.roomUid, notice.uid?.startsWith('space-reply:') ? notice.serverNotificationUid : null));
-        if (notice.serverNotificationUid) {
+        if (notice.serverNotificationUid && !notice.uid?.startsWith('space-reply:')) {
             try {
                 await NotificationService.markRead(notice.serverNotificationUid);
                 await store.dispatch('notifications/refreshUnread');

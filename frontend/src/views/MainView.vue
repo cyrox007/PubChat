@@ -530,6 +530,16 @@ watch([currentReply, isLoading, messagesContainer], async ([message, loading, co
     if (!element) return;
     focusedReply = scope.notification;
     scrollToMessage(element);
+    // Mark the corresponding owned notification only after the actual reply
+    // is displayed. The same path serves in-app and system deep links.
+    if (!element.classList.contains('deleted')) {
+        try {
+            await NotificationService.markRead(scope.notification);
+            if (replyTarget.value === scope && accountScope.value === scope.account) {
+                await store.dispatch('notifications/pollInbox');
+            }
+        } catch { /* Leave the durable notification unread when the request fails. */ }
+    }
 });
 watch(connectionState, (state, previous) => {
     if (route.query.reply === undefined || currentRoom.value?.uid !== String(route.params.uid || '')) return;

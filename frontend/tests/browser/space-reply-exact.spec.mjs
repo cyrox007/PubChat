@@ -16,7 +16,7 @@ test('recipient follows an exact old Space reply from foreground and inbox; revo
   const roomName = 'Exact reply ' + suffix;
   const parentText = 'Exact reply parent ' + suffix;
   const replyText = 'Exact reply message ' + suffix;
-  const newPage = async handle => {
+  const freshPage = async () => {
     const context = await browser.newContext({
       baseURL, timezoneId: 'Europe/Moscow',
       ...(testInfo.project.name === 'mobile-chromium' ? devices['Pixel 5'] : testInfo.project.name === 'iphone-webkit' ? devices['iPhone 13'] : {viewport:{width:1280,height:800}}),
@@ -25,6 +25,10 @@ test('recipient follows an exact old Space reply from foreground and inbox; revo
     contexts.push(context);
     const page = await context.newPage();
     page.on('pageerror', error => pageErrors.push(error.message));
+    return page;
+  };
+  const newPage = async handle => {
+    const page = await freshPage();
     await page.goto('/registration');
     await page.getByLabel('Как вас называть?').fill('Reply fixture');
     await page.getByLabel('Уникальный адрес').fill(handle);
@@ -81,7 +85,7 @@ test('recipient follows an exact old Space reply from foreground and inbox; revo
     await owner.getByRole('dialog', {name:'Создать пространство'}).getByRole('button', {name:'Создать пространство'}).click();
     await expect(owner).toHaveURL(/\/spaces\/[^/?]+$/);
     const roomUid = new URL(owner.url()).pathname.split('/').pop();
-    const peer = await newPage(peerHandle);
+    let peer = await newPage(peerHandle);
     await enter(peer);
     const parentUid = await send(peer,parentText);
     await expect(owner.locator('.message[data-message-uid="'+parentUid+'"]')).toContainText(parentText);
@@ -163,6 +167,53 @@ with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbna
     await expect(peer.locator('.message--notification-target')).toHaveCount(0);
     await expect(peer.locator('body')).not.toContainText(replyText);
 
+    // Re-open the exact same OS destination after a fresh authentication
+    // context. Only an authenticated notification owner may resolve it.
+    const notificationUid = new URL(targetUrl).searchParams.get('reply');
+    const readState = (reset=false) => execFileSync('python',['-c',`
+import os,sys,psycopg2
+assert os.environ['DB_HOST']=='127.0.0.1' and os.environ['DB_NAME']=='chat_browser_ci'
+room,handle,notice,reset=sys.argv[1:]
+assert handle.startswith('pwreplyb')
+with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbname=os.environ['DB_NAME'],user=os.environ['DB_USER'],password=os.environ['DB_PASSWORD']) as conn:
+ with conn.cursor() as c:
+  c.execute("SELECT n.read_at FROM user_notifications n JOIN personas p ON p.account_uid=n.account_uid WHERE n.uid=%s AND n.context_room_uid=%s AND n.kind='space_reply' AND p.handle=%s",(notice,room,handle))
+  row=c.fetchone()
+  assert row is not None
+  if reset=='true':
+   c.execute("UPDATE user_notifications SET read_at=NULL WHERE uid=%s",(notice,))
+  print('read' if row[0] else 'unread')
+`,roomUid,peerHandle,notificationUid,String(reset)],{encoding:'utf8'}).trim();
+    await expect.poll(()=>readState()).toBe('read');
+    readState(true); // Synthetic unread notice, no provider or delivery ledger.
+    const originalContext=peer.context();
+    await originalContext.close();
+    contexts.splice(contexts.indexOf(originalContext),1);
+    const loginFromDestination = async handle => {
+      const page = await freshPage();
+      await page.goto(targetUrl); // The real destination carried by the OS notification.
+      await expect(page).toHaveURL(/\/login\?/);
+      expect(new URL(page.url()).searchParams.get('reply')).toBe(notificationUid);
+      expect(new URL(page.url()).searchParams.get('replyRoom')).toBe(roomUid);
+      await expect(page.locator('body')).not.toContainText(replyText);
+      await page.getByLabel('Логин или email').fill(handle);
+      await page.getByLabel('Пароль').fill('BrowserGate-2026!');
+      await page.getByRole('button',{name:'Войти',exact:true}).click();
+      await expect(page).toHaveURL(targetUrl);
+      return page;
+    };
+    const wrongAccount=await loginFromDestination(ownerHandle);
+    await expect(wrongAccount.getByRole('heading',{name:'Ответ недоступен'})).toBeVisible();
+    await expect(wrongAccount.locator('.message')).toHaveCount(0);
+    expect(readState()).toBe('unread');
+    const wrongContext=wrongAccount.context();
+    await wrongContext.close();
+    contexts.splice(contexts.indexOf(wrongContext),1);
+    peer=await loginFromDestination(peerHandle);
+    await assertTarget(peer,replyUid);
+    await expect.poll(()=>readState()).toBe('read');
+    await discover(peer);
+
     await enter(peer);
     await peer.getByRole('button', {name:'Открыть информацию о пространстве'}).click();
     peer.once('dialog', dialog => dialog.accept());
@@ -178,4 +229,57 @@ with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbna
     expect(joins).toEqual([]);
     expect(pageErrors).toEqual([]);
   } finally { await Promise.all(contexts.map(context => context.close())); }
+});
+
+// CDP can dispatch an actual PushEvent into the installed worker without any
+// push provider. Headless Shell cannot grant real Notification permission or
+// emulate a trusted OS click; display/click boundaries are tested separately
+// by running the same worker's handlers in the deterministic VM regression.
+test('installed worker validates exact destinations and forwards focused synthetic Push privately', async ({ browser, baseURL }) => {
+  test.skip(browser.browserType().name() !== 'chromium', 'CDP PushEvent injection is Chromium-only; all engines execute the real login/ACL route above');
+  test.setTimeout(60_000);
+  const origin=new URL(baseURL).origin;
+  expect(['127.0.0.1','localhost']).toContain(new URL(baseURL).hostname);
+  const context=await browser.newContext({baseURL,serviceWorkers:'allow'});
+  try {
+    const page=await context.newPage();
+    const cdp=await context.newCDPSession(page);
+    let registrationId;
+    cdp.on('ServiceWorker.workerRegistrationUpdated', event => {
+      const row=event.registrations.find(r=>r.scopeURL===origin+'/'&&!r.isDeleted);
+      if(row) registrationId=row.registrationId;
+    });
+    await cdp.send('ServiceWorker.enable');
+    await page.goto('/login');
+    await page.evaluate(async()=>{ await navigator.serviceWorker.ready; });
+    await expect.poll(()=>registrationId).toBeTruthy();
+    await expect.poll(()=>page.evaluate(()=>Boolean(navigator.serviceWorker.controller))).toBe(true);
+    await page.bringToFront();
+    await expect.poll(()=>page.evaluate(()=>document.visibilityState==='visible' && document.hasFocus())).toBe(true);
+    const worker=context.serviceWorkers()[0];
+    const room=crypto.randomUUID(), notice=crypto.randomUUID();
+    const exact=`/spaces/${room}?reply=${notice}`;
+    const payload={type:'space_reply',title:'Synthetic reply',body:'Generic',tag:'push-exact-fixture',room_uid:room,url:exact};
+    const destination=await worker.evaluate(url=>safePushUrl(url),exact);
+    expect(destination).toBe(exact);
+    expect(await worker.evaluate(url=>safePushUrl(url),`/spaces/${room}`)).toBe('/notifications');
+    expect(await worker.evaluate(url=>safePushUrl(url),'/\\evil.example')).toBe('/messenger');
+    await page.evaluate(()=>{
+      window.__pushFixtureEvents=[];
+      navigator.serviceWorker.addEventListener('message', e=> {
+        if(e.data?.type==='pubchat:push-received') window.__pushFixtureEvents.push(e.data);
+      });
+    });
+    await cdp.send('ServiceWorker.deliverPushMessage',{origin,registrationId,data:JSON.stringify(payload)});
+    await expect.poll(()=>page.evaluate(()=>window.__pushFixtureEvents)).toEqual([
+      {type:'pubchat:push-received',eventType:'space_reply',roomUid:room},
+    ]);
+    // Follow the actual worker's validated URL, without claiming physical click.
+    await page.goto(destination);
+    await expect(page).toHaveURL(/\/login\?/);
+    expect(new URL(page.url()).searchParams.get('reply')).toBe(notice);
+    expect(new URL(page.url()).searchParams.get('replyRoom')).toBe(room);
+    await expect(page.locator('.message')).toHaveCount(0);
+    await cdp.detach();
+  } finally {await context.close();}
 });

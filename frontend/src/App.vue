@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
+import { spaceReplyLoginQuery } from '@/utils/notificationAttention';
 import { clearConversationDrafts } from '@/utils/conversationDrafts';
 import { useMobileChatViewport } from '@/composables/useMobileChatViewport';
 import HeaderComponent from './components/HeaderComponent/index.vue';
@@ -209,7 +210,7 @@ const handleSessionExpired = async () => {
 	await stopAuthenticatedServices();
 	await store.dispatch('clearUser');
 	if (router.currentRoute.value.name !== 'login') {
-		await router.replace({ name: 'login', query: { reason: 'session' } });
+		await router.replace({ name: 'login', query: { reason: 'session', ...spaceReplyLoginQuery(router.currentRoute.value) } });
 	}
 };
 

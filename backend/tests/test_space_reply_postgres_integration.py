@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import delete, select, update
 
@@ -176,11 +176,13 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                     notice_uid = rows[0].uid
                 aggregate = f"space-reply:{notice_uid}"
 
-                async def claim(account=ids.peer_account):
+                async def claim(account=ids.peer_account, exact_web_link=False):
                     async with Database.sessionmaker()() as db:
-                        return await space_reply_delivery.space_reply_claim_payload(db, aggregate, account)
+                        return await space_reply_delivery.space_reply_claim_payload(db, aggregate, account, exact_web_link=exact_web_link)
 
                 self.assertEqual(await claim(), space_reply_delivery.space_reply_push_payload(ids.room))
+                self.assertEqual(await claim(exact_web_link=True), space_reply_delivery.space_reply_push_payload(ids.room, web_notification_uid=notice_uid))
+                self.assertIsNone(await claim(ids.other_account, exact_web_link=True))
                 self.assertIsNone(await claim(ids.other_account))
                 for invalid_parent in (ids.other_parent, ids.foreign_parent):
                     await change_fixture(Message, Message.uid == ids.reply, reply_to_uid=invalid_parent)
@@ -355,6 +357,7 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                                     ExternalDeliveryLedger.channel == channel,
                                 ))).scalar_one()
                                 ledger_uid = ledger.uid
+                                notice_uid = UUID(ledger.aggregate_key.split(":", 1)[1])
                                 # Deterministic isolated claim ordering; no provider credentials.
                                 ledger.next_attempt_at = datetime(2000, 1, 1)
                                 prior_device_uid = None
@@ -372,7 +375,8 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
 
                             async def deliver(target, payload):
                                 calls.append(target.uid)
-                                self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room))
+                                self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room,
+                                    web_notification_uid=notice_uid if channel == "web_push" else None))
                                 # The live-retry control must retain existing backoff;
                                 # the partial cases preserve the first success.
                                 if mode == "last_live_retryable":
@@ -441,12 +445,19 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                     with self.subTest(channel=channel, mode=mode):
                         async with reply_fixture(channel) as ids:
                             self.assertEqual(await queue_fixture(ids), ids.peer_account)
+                            async with Database.sessionmaker()() as db:
+                                ledger = (await db.execute(select(ExternalDeliveryLedger).where(
+                                    ExternalDeliveryLedger.account_uid == ids.peer_account,
+                                    ExternalDeliveryLedger.channel == channel,
+                                ))).scalar_one()
+                                notice_uid = UUID(ledger.aggregate_key.split(":", 1)[1])
                             calls = []
                             stale = []
 
                             async def deliver(target, payload):
                                 calls.append(target.uid)
-                                self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room))
+                                self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room,
+                                    web_notification_uid=notice_uid if channel == "web_push" else None))
                                 if len(calls) != 1:
                                     return "synthetic-provider-receipt"
                                 # The original fan-out list already exists. Commit the

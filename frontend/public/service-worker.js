@@ -12,9 +12,14 @@ const isAppNavigation = (url) => (
   || /^\/profile\/[^/]+$/.test(url.pathname)
   || /^\/spaces\/[^/]+(?:\/(?:community|life|support|moderation))?$/.test(url.pathname)
 );
+const exactSpaceReplyPath = /^\/spaces\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\?reply=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const safePushUrl = (value) => {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return '/messenger';
-  return value;
+  // Only current first-party notification contracts are navigable. A legacy
+  // room-only notification must not auto-join a Space after access is revoked.
+  if (value === '/messenger' || value === '/notifications') return value;
+  if (typeof value !== 'string') return '/messenger';
+  if (exactSpaceReplyPath.test(value)) return value;
+  return value.startsWith('/spaces/') ? '/notifications' : '/messenger';
 };
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
@@ -149,9 +154,10 @@ self.addEventListener('notificationclick', (event) => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (existing) {
-      await existing.focus();
-      if ('navigate' in existing) await existing.navigate(targetUrl);
-      return;
+      try {
+        await existing.focus();
+        if ('navigate' in existing && await existing.navigate(targetUrl)) return;
+      } catch { /* The selected window may have disappeared meanwhile. */ }
     }
     if (self.clients.openWindow) await self.clients.openWindow(targetUrl);
   })());
