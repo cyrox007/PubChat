@@ -22,7 +22,7 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import { useStore } from 'vuex';
 import { useRoute, useRouter } from 'vue-router';
 import NotificationService from '@/API/NotificationService';
-import { isViewingNotificationTarget, shouldShowForegroundNotice } from '@/utils/notificationAttention';
+import { isViewingNotificationTarget, shouldShowForegroundNotice, spaceReplyLocation } from '@/utils/notificationAttention';
 
 const store = useStore();
 const route = useRoute();
@@ -77,7 +77,7 @@ const openNotification = async (notice) => {
     store.commit('messenger/DISMISS_NOTIFICATION', notice.uid);
     if (notice.surface === 'space' && notice.roomUid) {
         // Navigating must work even when the read-status endpoint is unavailable.
-        await router.push({ name: 'space', params: { uid: notice.roomUid } });
+        await router.push(spaceReplyLocation(notice.roomUid, notice.uid?.startsWith('space-reply:') ? notice.serverNotificationUid : null));
         if (notice.serverNotificationUid) {
             try {
                 await NotificationService.markRead(notice.serverNotificationUid);

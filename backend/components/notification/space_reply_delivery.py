@@ -12,7 +12,7 @@ from uuid import UUID
 from sqlalchemy import and_, exists, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, joinedload
 
 from components.identity.model import Account, AccountRelationship
 from components.message.model import Message
@@ -20,8 +20,10 @@ from components.notification.model import (
     ExternalDeliveryLedger, MessageNotificationPreference, UserNotification,
     NativePushDevice, WebPushSubscription,
 )
-from components.room.model import Room
+from components.room.model import Room, RoomBan
 from components.space.model import SpaceMembership
+from components.space.service import _get_account
+from fastapi import HTTPException
 from socket_manager import private_manager
 from utils.logger import setup_logger
 
@@ -73,23 +75,18 @@ async def eligible_space_reply(
     )))).scalar_one_or_none() is True
 
 
-async def _live_reply_accounts(
-    db: AsyncSession, *, room_uid: UUID, message_uid: UUID,
-    parent_uid: UUID | None = None, sender_legacy_uid: UUID | None = None,
-    recipient_account_uid: UUID | None = None, notification_uid: UUID | None = None,
-) -> tuple[UUID, UUID] | None:
-    """Resolve authoritative live reply, parent and recipient in one SQL snapshot.
-
-    No locks are held across provider IO. A committed deletion/read before the
-    final per-target check suppresses future sends; an already started send
-    cannot be retracted. Formatted messages and previous inbox references are
-    not sufficient evidence of current recipient eligibility.
-    """
+def _live_reply_statement(
+    *, room_uid: UUID, message_uid: UUID, parent_uid: UUID | None = None,
+    sender_legacy_uid: UUID | None = None, recipient_account_uid: UUID | None = None,
+    notification_uid: UUID | None = None, unread_only: bool = True,
+    include_message: bool = False,
+):
+    """One authoritative live reply/parent/recipient snapshot for both uses."""
     parent = aliased(Message, name="reply_parent")
     sender = aliased(Account, name="reply_sender")
     recipient = aliased(Account, name="reply_recipient")
     statement = (
-        select(sender.uid, recipient.uid).select_from(Message)
+        (select(Message) if include_message else select(sender.uid, recipient.uid)).select_from(Message)
         .join(parent, parent.uid == Message.reply_to_uid)
         .join(sender, sender.legacy_user_uid == Message.author_uid)
         .join(recipient, recipient.legacy_user_uid == parent.author_uid)
@@ -115,10 +112,73 @@ async def _live_reply_accounts(
             UserNotification.kind == SPACE_REPLY_KIND,
             UserNotification.context_room_uid == room_uid,
             UserNotification.dedupe_key == f"reply:{message_uid}",
-            UserNotification.read_at.is_(None),
+            *((UserNotification.read_at.is_(None),) if unread_only else ()),
         )))
+    if include_message:
+        # Same active-ban condition as realtime admission, checked in this
+        # SQL snapshot rather than trusting an earlier room/notification read.
+        statement = statement.where(~exists(select(RoomBan.id).where(
+            RoomBan.room_uid == room_uid,
+            RoomBan.user_uid == recipient.legacy_user_uid,
+            RoomBan.is_active.is_(True),
+            or_(RoomBan.expires_at.is_(None), RoomBan.expires_at > datetime.utcnow()),
+        ))).options(joinedload(Message.author), joinedload(Message.reply_to).joinedload(Message.author))
+    return statement
+
+
+async def _live_reply_accounts(
+    db: AsyncSession, *, room_uid: UUID, message_uid: UUID,
+    parent_uid: UUID | None = None, sender_legacy_uid: UUID | None = None,
+    recipient_account_uid: UUID | None = None, notification_uid: UUID | None = None,
+) -> tuple[UUID, UUID] | None:
+    # Provider claims use the same predicates and continue to require unread.
+    statement = _live_reply_statement(
+        room_uid=room_uid, message_uid=message_uid, parent_uid=parent_uid,
+        sender_legacy_uid=sender_legacy_uid, recipient_account_uid=recipient_account_uid,
+        notification_uid=notification_uid,
+    )
     row = (await db.execute(statement)).one_or_none()
     return (row[0], row[1]) if row is not None else None
+
+
+async def resolve_space_reply_notification(
+    db: AsyncSession, *, notification_uid: UUID, room_uid: UUID, viewer_uid: UUID | str,
+) -> dict:
+    """Read exactly one still-eligible reply via its recipient-owned notification.
+
+    This is not a message search or a room history endpoint. Read notifications
+    remain navigable; absent/deleted/foreign/revoked references are indistinguishable.
+    """
+    account = await _get_account(db, viewer_uid)
+    unavailable = HTTPException(status_code=404, detail={"error_type": "space_reply_unavailable"},
+                                headers={"Cache-Control": "no-store"})
+    dedupe_key = (await db.execute(select(UserNotification.dedupe_key).where(
+        UserNotification.uid == notification_uid,
+        UserNotification.account_uid == account.uid,
+        UserNotification.kind == SPACE_REPLY_KIND,
+        UserNotification.context_room_uid == room_uid,
+    ))).scalar_one_or_none()
+    if not dedupe_key or not dedupe_key.startswith("reply:"):
+        raise unavailable
+    try:
+        message_uid = UUID(dedupe_key.split(":", 1)[1])
+    except (ValueError, TypeError):
+        raise unavailable
+    # Re-check the notification's ownership and all live predicates alongside
+    # the actual ORM message in the same statement. No intermediate UID grants access.
+    message = (await db.execute(_live_reply_statement(
+        room_uid=room_uid, message_uid=message_uid,
+        recipient_account_uid=account.uid, notification_uid=notification_uid,
+        unread_only=False, include_message=True,
+    ))).scalar_one_or_none()
+    if message is None:
+        raise unavailable
+    result = Message.format_message(message)
+    # The canonical quote comes from the live same-room parent. Do not return
+    # a redundant historic REST quote snapshot in metadata.
+    if isinstance(result.get("media_metadata"), dict):
+        result["media_metadata"] = {key: value for key, value in result["media_metadata"].items() if key != "reply_to"}
+    return result
 
 
 async def queue_space_reply(

@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from components.auth.middleware import auth_middle
@@ -19,6 +19,7 @@ from components.notification.schemas import (
     WebPushSubscriptionUpsertRequest,
 )
 from components.notification.birthday import sync_friend_birthdays
+from components.notification.space_reply_delivery import resolve_space_reply_notification
 from components.notification.service import (
     delete_activity_reminder,
     list_notifications,
@@ -235,6 +236,21 @@ def install(app: FastAPI) -> None:
         db: AsyncSession = Depends(Database.session_generator),
     ):
         await mark_all_notifications_read(db, current_user["user_uid"])
+
+    @notifications.get("/{notification_uid}/space-reply")
+    async def get_space_reply_target(
+        notification_uid: UUID,
+        response: Response,
+        room_uid: UUID = Query(...),
+        current_user: dict = Depends(auth_middle),
+        db: AsyncSession = Depends(Database.session_generator),
+    ):
+        message = await resolve_space_reply_notification(
+            db, notification_uid=notification_uid, room_uid=room_uid,
+            viewer_uid=current_user["user_uid"],
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return {"status": "ok", "message": message}
 
     @notifications.patch("/{notification_uid}/read")
     async def read_notification(

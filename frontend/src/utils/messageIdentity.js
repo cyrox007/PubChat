@@ -1,3 +1,5 @@
+import { dialogMessageTime } from './messengerDialogs.js';
+
 /**
  * One optimistic row survives the transition frontId -> canonical database uid.
  * A uid is authoritative. A frontId is scoped to its original conversation
@@ -36,4 +38,23 @@ export function upsertMessage(items, incoming) {
   const copy = [...items];
   copy[index] = mergeMessage(items[index], incoming);
   return copy;
+}
+
+// The notification's exact snapshot is local to the current route. Prefer
+// the existing live row by canonical UID (edits/deletions can arrive later).
+export function mergeReplyTarget(rows, target) {
+  if (!target?.uid) return rows;
+  const index = rows.findIndex(row => row.uid === target.uid);
+  if (index >= 0) {
+    const copy = [...rows];
+    copy[index] = mergeMessage(target, rows[index]);
+    if (copy[index].content_type === 'deleted') {
+      copy[index] = { ...copy[index], content: '', reply_to: null, media_metadata: null };
+    }
+    return copy;
+  }
+  // REST normalization appends Z, whereas the historic realtime contract
+  // supplies naive UTC. Compare both under the same existing UTC parser.
+  const time = row => dialogMessageTime(row.created_at || row.timestamp) ?? 0;
+  return [...rows, target].sort((a,b) => time(a) - time(b));
 }

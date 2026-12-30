@@ -3,7 +3,7 @@ import asyncio
 import os
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
 from uuid import uuid4
@@ -21,7 +21,7 @@ from components.notification.model import (
 from components.notification import native_push, web_push, space_reply_delivery
 from components.realtime.service import realtime_service
 from components.model_registry import ensure_models_registered
-from components.room.model import Room
+from components.room.model import Room, RoomBan
 from components.user.model import User
 from database import Database
 
@@ -234,6 +234,107 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                     self.assertEqual(rows, [notice_uid])
                 print("SPACE_REPLY_LIVE_POSTGRES_PASS", flush=True)
         asyncio.run(scenario())
+
+    def test_exact_reply_resolution_is_recipient_owned_and_rechecks_live_acl(self):
+        import httpx
+        from app import app
+        from utils.jwt import create_access_token
+
+        async def scenario():
+            async with reply_fixture() as ids:
+                await change_fixture(Message, Message.uid == ids.reply,
+                    text="Exact old reply", created_at=datetime.utcnow() - timedelta(days=1),
+                    media_metadata={"reply_to": {"content": "stale quote must not leak"}})
+                await change_fixture(Message, Message.uid == ids.parent, text="Current parent")
+                async with Database.sessionmaker()() as db:
+                    db.add_all([Message(room_uid=ids.room, author_uid=ids.other, content_type="text",
+                        text=f"unrelated recent {n}") for n in range(25)])
+                    await db.commit()
+                    latest = await Message.get_last_messages(db, ids.room, limit=20)
+                    self.assertNotIn(str(ids.reply), [item["uid"] for item in latest])
+                self.assertEqual(await queue_fixture(ids), ids.peer_account)
+                async with Database.sessionmaker()() as db:
+                    notice_uid = (await db.execute(select(UserNotification.uid).where(
+                        UserNotification.account_uid == ids.peer_account,
+                        UserNotification.dedupe_key == f"reply:{ids.reply}",
+                    ))).scalar_one()
+                headers = lambda uid: {"Authorization": "Bearer " + create_access_token({"user_uid": str(uid)})}
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test", trust_env=False) as client:
+                    async def read(account=ids.peer_account, room=ids.room, notice=notice_uid):
+                        return await client.get(f"/notifications/v1/{notice}/space-reply",
+                            params={"room_uid": str(room)}, headers=headers(account))
+                    async def unavailable(**kwargs):
+                        response = await read(**kwargs)
+                        self.assertEqual(response.status_code, 404, response.text)
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                        self.assertEqual(response.json(), {"detail": {"error_type": "space_reply_unavailable"}})
+                    response = await read()
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertEqual(set(response.json()), {"status", "message"})
+                    message = response.json()["message"]
+                    self.assertEqual(message["uid"], str(ids.reply))
+                    self.assertEqual(message["room_uid"], str(ids.room))
+                    self.assertEqual(message["content"], "Exact old reply")
+                    self.assertEqual(message["reply_to"]["uid"], str(ids.parent))
+                    self.assertEqual(message["reply_to"]["content"], "Current parent")
+                    self.assertNotIn("stale quote", response.text)
+                    self.assertNotIn("unrelated recent", response.text)
+                    async with Database.sessionmaker()() as db:
+                        self.assertIsNone((await db.get(UserNotification, notice_uid)).read_at)
+                        self.assertIsNone((await db.execute(select(ExternalDeliveryLedger.uid).where(
+                            ExternalDeliveryLedger.account_uid == ids.peer_account))).scalar_one_or_none())
+                    await change_fixture(UserNotification, UserNotification.uid == notice_uid, read_at=datetime.utcnow())
+                    self.assertEqual((await read()).status_code, 200)  # read is not expired
+                    await unavailable(account=ids.other_account)  # another active member
+                    await unavailable(account=ids.writer_account)
+                    await unavailable(room=ids.foreign_room)
+                    await unavailable(notice=uuid4())
+                    await change_fixture(UserNotification, UserNotification.uid == notice_uid, kind="friend_birthday")
+                    await unavailable()
+                    await change_fixture(UserNotification, UserNotification.uid == notice_uid, kind="space_reply")
+                    await change_fixture(SpaceMembership, SpaceMembership.account_uid == ids.peer_account, status="left")
+                    await unavailable()
+                    await change_fixture(SpaceMembership, SpaceMembership.account_uid == ids.peer_account, status="active")
+                    async with Database.sessionmaker()() as db:
+                        db.add(RoomBan(room_uid=ids.room, user_uid=ids.peer, banned_by_uid=ids.writer, is_active=True))
+                        await db.commit()
+                    try:
+                        await unavailable()
+                        await change_fixture(RoomBan, RoomBan.room_uid == ids.room, expires_at=datetime.utcnow()-timedelta(seconds=1))
+                        self.assertEqual((await read()).status_code, 200)
+                    finally:
+                        async with Database.sessionmaker()() as db:
+                            await db.execute(delete(RoomBan).where(RoomBan.room_uid == ids.room))
+                            await db.commit()
+                    await change_fixture(Room, Room.uid == ids.room, is_active=False)
+                    await unavailable()
+                    await change_fixture(Room, Room.uid == ids.room, is_active=True)
+                    for blocker, blocked in ((ids.peer_account, ids.writer_account), (ids.writer_account, ids.peer_account)):
+                        async with Database.sessionmaker()() as db:
+                            db.add(AccountRelationship(from_account_uid=blocker, to_account_uid=blocked, relation_type="block"))
+                            await db.commit()
+                        await unavailable()
+                        async with Database.sessionmaker()() as db:
+                            await db.execute(delete(AccountRelationship).where(AccountRelationship.from_account_uid == blocker,
+                                AccountRelationship.to_account_uid == blocked))
+                            await db.commit()
+                    await change_fixture(Message, Message.uid == ids.reply, reply_to_uid=ids.foreign_parent)
+                    await unavailable()
+                    await change_fixture(Message, Message.uid == ids.reply, reply_to_uid=ids.parent, content_type="deleted")
+                    await unavailable()
+                    await change_fixture(Message, Message.uid == ids.reply, content_type="text")
+                    await change_fixture(Message, Message.uid == ids.parent, content_type="deleted")
+                    await unavailable()
+                    await change_fixture(Message, Message.uid == ids.parent, content_type="text")
+                    self.assertEqual((await read()).status_code, 200)
+                    async with Database.sessionmaker()() as db:
+                        await db.execute(delete(UserNotification).where(UserNotification.uid == notice_uid))
+                        await db.commit()
+                    await unavailable()  # purged/stale notification
+                print("SPACE_REPLY_EXACT_HTTP_ACL_PASS", flush=True)
+        asyncio.run(scenario())
+
 
     def test_workers_revalidate_between_targets_without_retrying_cancelled_space_reply(self):
         async def scenario():

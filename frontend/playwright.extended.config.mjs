@@ -11,5 +11,5 @@ export default defineConfig({
     { name: 'edge', use: { ...devices['Desktop Edge'], channel: 'msedge' } },
     { name: 'iphone-webkit', use: { ...devices['iPhone 13'], browserName: 'webkit' } },
   ],
-  testMatch: /(?:auth-session|realtime-ticket|pwa-mobile-chat|chat-photo-attachment|realtime-heartbeat-ack|pwa-cache-recovery|messenger-policy-routing|crypto-prekey-guard)\.spec\.mjs$/,
+  testMatch: /(?:auth-session|realtime-ticket|pwa-mobile-chat|chat-photo-attachment|realtime-heartbeat-ack|pwa-cache-recovery|messenger-policy-routing|crypto-prekey-guard|space-reply-exact)\.spec\.mjs$/,
 });

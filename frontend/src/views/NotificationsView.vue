@@ -130,6 +130,7 @@
 </template>
 
 <script setup>
+import { spaceReplyLocation } from '@/utils/notificationAttention';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
@@ -340,10 +341,9 @@ const openNotification = async (item) => {
 		}
 	}
     if (item.context_space_uid) {
-        await router.push({
-            name: item.kind === 'space_reply' ? 'space' : 'space-life',
-            params: { uid: item.context_space_uid },
-        });
+        await router.push(item.kind === 'space_reply'
+            ? spaceReplyLocation(item.context_space_uid, item.uid)
+            : { name: 'space-life', params: { uid: item.context_space_uid } });
     }
 };
 

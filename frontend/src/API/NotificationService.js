@@ -62,6 +62,10 @@ export default class NotificationService {
 		return $api.delete(`/notifications/v1/activities/${activityUid}/reminder`);
 	}
 
+	static spaceReplyTarget(notificationUid, roomUid, signal) {
+		return withUtc($api.get(`/notifications/v1/${notificationUid}/space-reply`, { params: { room_uid: roomUid }, signal }));
+	}
+
 	static markRead(notificationUid) {
 		return withUtc($api.patch(`/notifications/v1/${notificationUid}/read`));
 	}
