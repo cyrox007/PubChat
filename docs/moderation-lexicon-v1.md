@@ -41,3 +41,36 @@
 
 - Unicode+homoglyph+split punctuation, stem inflections, phrase/variants, false-positive exceptions, exact word boundaries, allowed actions, data bounds, RBAC routes and rollback readiness.
 - Следующий [#146](https://github.com/cyrox007/PubChat/issues/146) обязательно охватит create/edit/reply/forward через Messenger plaintext и Space HTTP/WS, предрендер push/search/quotes, profile/posts/media captions. Сначала shadow sampling с отсутствием личных исходных текстов в логах, затем calibrated enforcement после отдельного operational approval. Никакая серверная цензура **не может** проверять end-to-end encrypted DM ciphertext; для них есть добровольные client-local предупреждения и report evidence [#148](https://github.com/cyrox007/PubChat/issues/148).
+
+### Безопасная конкурентная активация / откат
+
+`GET /trust-safety/v1/lexicon` возвращает `activation_generation`, атомарно
+связанный с наблюдаемым active revision/mode. Он равен UID последней
+append-only записи активации/отключения (0 до первого решения). Immutable
+draft events не меняют generation. Все указанные события создаются под
+существующей singleton PostgreSQL row lock; аудит нельзя очищать или
+перенумеровывать вне отдельной согласованной миграции.
+
+`POST /activate` требует целочисленный `expected_generation` из явно
+проверенного состояния для shadow, off и rollback; отсутствующее поле
+отклоняется (422, старый закэшированный клиент должен обновиться). Под той
+же блокировкой несовпадение возвращает 409
+`lexicon_activation_conflict` без изменения состояния и без audit event.
+Каждое успешное решение возвращает новый generation. Повтор A→B→A не
+возвращает старый generation; даже отключение прежней ревизии со старого
+экрана не может перезаписать более новое решение другого администратора.
+
+Редактор сохраняет текущий несохранённый черновик/выбранную ревизию при
+обновлении состояния и конфликте. Не переактивирует ничего автоматически:
+показывает новое состояние, блокирует изменения режима до явного обновления,
+после чего администратор вновь выбирает действие с причиной. Загрузка
+другой ревизии поверх несохранённого черновика требует явной замены.
+Scope учётной записи/роли инвалидирует незавершённые ответы и очищает
+привилегированные данные при потере доступа. Никакого enforcement, новых
+полномочий, пользовательских текстов или миграции БД.
+
+Проверки: фактическая гонка двух admin sessions PostgreSQL, ABA, отсутствие
+audit/state change при отказе; один изолированный реальный Chromium
+browser-сценарий с двумя независимыми admin Accounts и 1440/390 px.
+Мутация глобального singleton намеренно не запускается параллельно на
+всех browser profiles; существующие read/dry-run тесты не изменены.

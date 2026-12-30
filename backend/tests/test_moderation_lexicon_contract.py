@@ -123,9 +123,9 @@ class LexiconContractTests(unittest.TestCase):
                 LexiconRuleInput(**invalid)
         for mode in ("enforce", "allow_everything", "autoban"):
             with self.assertRaises(ValidationError):
-                LexiconActivate(revision=1, mode=mode, reason="Проверка политики")
+                LexiconActivate(revision=1, expected_generation=0, mode=mode, reason="Проверка политики")
         with self.assertRaises(ValidationError):
-            LexiconActivate(revision=0, mode="shadow", reason="Проверка политики")
+            LexiconActivate(revision=0, expected_generation=0, mode="shadow", reason="Проверка политики")
 
     def test_server_bounds_policy_and_preview(self):
         with self.assertRaises(ValidationError):
@@ -139,8 +139,17 @@ class LexiconContractTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             LexiconSimulate(text="a" * 4001)
 
+    def test_every_activation_requires_exact_generation(self):
+        for mode, revision in (("shadow", 1), ("off", 0), ("off", 2)):
+            with self.subTest(mode=mode, revision=revision), self.assertRaises(ValidationError):
+                LexiconActivate(revision=revision, mode=mode, reason="Обязательная версия")
+        for generation in (-1, True, "1", 2**31):
+            with self.subTest(generation=generation), self.assertRaises(ValidationError):
+                LexiconActivate(revision=1, expected_generation=generation,
+                                mode="shadow", reason="Проверка генерации")
+
     def test_active_revisions_are_explicit_and_audited(self):
-        self.assertEqual(LexiconActivate(revision=1, mode="shadow", reason="В тестовом режиме").mode, "shadow")
+        self.assertEqual(LexiconActivate(revision=1, expected_generation=0, mode="shadow", reason="В тестовом режиме").mode, "shadow")
         self.assertEqual(LexiconRevisionCreate(
             rules=[LexiconRuleInput(term="пример")], reason="Новая версия словаря"
         ).rules[0].action, "mask")
