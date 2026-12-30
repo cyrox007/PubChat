@@ -341,7 +341,13 @@ const buildOutgoingMessage = (payload, scope) => ({
     }),
     attachmentFrontIds:payload.attachmentFrontIds, receiver_uid:scope.target,
 });
-const validateOutgoingMessage = (payload, scope) => checkedChatJson(dmWireMessage(buildOutgoingMessage(payload,scope)));
+const validateOutgoingMessage = (payload, scope) => {
+    const wire=dmWireMessage(buildOutgoingMessage(payload,scope));
+    checkedChatJson({...wire,content:payload.content});
+    checkedChatJson(wire);
+    // Plaintext length is enforced in the store only after existing policy
+    // resolution. Protected HTTP messages retain their own envelope limit.
+};
 const handleSendMessage = (messageData, retry, scope) => {
     const peer = scope.target;
     const frontId = messageData.frontId;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { boundedHeif, prepareChatImage, rasterMatches, MAX_CHAT_FILE_BYTES } from '../src/utils/chatAttachmentImages.js';
-import { checkedChatJson, dmWireMessage, assertEncryptedPayload, checkEncryptedRequest, attachmentSelectionError, MAX_CHAT_WIRE_BYTES } from '../src/utils/chatMessageBudget.js';
+import { checkedChatJson, dmWireMessage, assertPlaintextTextLength, assertEncryptedPayload, checkEncryptedRequest, attachmentSelectionError, MAX_CHAT_WIRE_BYTES } from '../src/utils/chatMessageBudget.js';
 import { uploadErrorNotice } from '../src/utils/uploadErrorNotice.js';
 const png = Uint8Array.from([137,80,78,71,13,10,26,10,1]);
 const jpg = Uint8Array.from([255,216,255,1]);
@@ -35,7 +35,7 @@ assert.equal(uploadErrorNotice('arbitrary-server-detail'),null);
 const source = readFileSync(new URL('../src/stores/messenger.js',import.meta.url),'utf8');
 const method = source.slice(source.indexOf('async sendPrivateMessage('),source.indexOf('\n        retryPrivateMessage('));
 const notices=[]; const frames=[]; let peerCrypto=true, failCheck=false, failUpload=true;
-const sandbox={checkedChatJson,dmWireMessage,assertEncryptedAttachmentFits:(file,kind,caption)=>assertEncryptedPayload({file,kind,caption}),navigator:{platform:'test'},WebSocket:{OPEN:1},mediaTypes:new Set(['image']),hasPeerCryptoDevices:async()=>{if(failCheck)throw Error('private data');return peerCrypto;},sendEncryptedAttachment:async()=>{if(failUpload)throw Error('private data');return {encrypted:true,response:{message:{uid:'canonical'}}};},isCanonicalDelivery:row=>row?.uid==='canonical',mediaKindForFile:()=> 'image',crypto:globalThis.crypto};
+const sandbox={checkedChatJson,dmWireMessage,assertPlaintextTextLength,assertEncryptedAttachmentFits:(file,kind,caption)=>assertEncryptedPayload({file,kind,caption}),navigator:{platform:'test'},WebSocket:{OPEN:1},mediaTypes:new Set(['image']),hasPeerCryptoDevices:async()=>{if(failCheck)throw Error('private data');return peerCrypto;},sendEncryptedAttachment:async()=>{if(failUpload)throw Error('private data');return {encrypted:true,response:{message:{uid:'canonical'}}};},isCanonicalDelivery:row=>row?.uid==='canonical',mediaKindForFile:()=> 'image',crypto:globalThis.crypto};
 vm.createContext(sandbox); vm.runInContext(`this.action = ({${method}}).sendPrivateMessage`,sandbox);
 const state={socket:{readyState:1,send:x=>frames.push(x)},connectionState:'connected'};
 const commit=(name,value)=>notices.push({name,value});
@@ -81,7 +81,7 @@ assert.match(attachmentSelectionError([{type:'audio/ogg'}],{type:'audio/mpeg'},'
 // an optimistic row or write. No fallback to plaintext for E2EE rejection.
 const roomSource=readFileSync(new URL('../src/stores/chat.js',import.meta.url),'utf8');
 const roomMethod=roomSource.slice(roomSource.indexOf('sendMessage({ state, commit }'),roomSource.indexOf('\n        retryMessage('));
-const roomSandbox={checkedChatJson,WebSocket:{OPEN:1}};
+const roomSandbox={checkedChatJson,assertPlaintextTextLength,WebSocket:{OPEN:1}};
 vm.createContext(roomSandbox);vm.runInContext(`this.action = ({${roomMethod}}).sendMessage`,roomSandbox);
 const huge={...msg,content:'Ж'.repeat(MAX_CHAT_WIRE_BYTES/2)};
 const beforeFrames=frames.length, beforeNotices=notices.length;
@@ -123,3 +123,13 @@ vm.createContext(e2eeContext);vm.runInContext(e2eeEntry+'this.sendEncryptedPaylo
 await assert.rejects(e2eeContext.sendEncryptedPayload({receiverUid:'fixture',payload:{type:'text',text:'Ж'.repeat(10_000)},frontId:'fixture'}),error=>error.localRejected===true);
 assert.equal(e2eeEffects,0);
 console.log('Protected envelope overflow rejected before target claim and ratchet: PASS');
+
+assert.doesNotThrow(()=>assertPlaintextTextLength('😀'.repeat(1000)));
+assert.throws(()=>assertPlaintextTextLength('😀'.repeat(1001)),error=>error.localRejected===true && /1000/.test(error.message));
+peerCrypto=false;
+assert.throws(()=>roomSandbox.action({state,commit},{...msg,content:'Ж'.repeat(1001)}),error=>error.localRejected===true && /1000/.test(error.message));
+await assert.rejects(sandbox.action({state,commit},{...msg,content:'Ж'.repeat(1001)}),error=>error.localRejected===true && /1000/.test(error.message));
+assert.equal(frames.length,beforeFrames);assert.equal(notices.length,beforeNotices);
+// An E2EE attachment caption is not subject to the plaintext DB column length.
+peerCrypto=true;assert.equal((await sandbox.action({state,commit},{...msg,content:'Ж'.repeat(1001)})).encrypted,true);
+console.log('Plaintext 1000 Unicode character schema boundary without E2EE restriction: PASS');

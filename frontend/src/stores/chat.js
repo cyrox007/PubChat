@@ -1,4 +1,4 @@
-import { checkedChatJson } from '@/utils/chatMessageBudget';
+import { checkedChatJson, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
 import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import UsersService from '@/API/UsersService';
 import RealtimeService from '@/API/RealtimeService';
@@ -434,6 +434,7 @@ export default {
             // Keep the original payload for a user-triggered retry with the SAME frontId.
             const outgoing = { ...message };
             const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('addMessage', {
                 ...message, room_uid: state.intendedRoomId, uid: null,
                 created_at: new Date().toISOString(), status: 'sending', outgoing,
@@ -452,6 +453,7 @@ export default {
                 throw new Error('Соединение ещё не восстановлено');
             }
             const wire = checkedChatJson(pending.outgoing);
+            assertPlaintextTextLength(pending.outgoing.content);
             commit('SET_MESSAGE_STATUS', { frontId, status: 'sending' });
             try {
                 state.socket.send(wire);

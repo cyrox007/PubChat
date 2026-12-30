@@ -246,7 +246,7 @@ const finalizeRecording = () => {
   if (blob.size) recordedMedia.value = { kind,url:URL.createObjectURL(blob),blob,duration,waveform:[...waveformSamples.value] };
   teardownCapture();
 };
-const clearRecording = () => { if (recordedMedia.value?.url) URL.revokeObjectURL(recordedMedia.value.url); recordedMedia.value = null; recordingChunks.value = []; };
+const clearRecording = () => { if (recordedMedia.value?.url) URL.revokeObjectURL(recordedMedia.value.url); recordedMedia.value = null; recordingChunks.value = []; sendError.value = ''; };
 
 const fileAsDataUrl = (file) => new Promise((resolve,reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(file); });
 const determineContentType = ({ recording, files }) => {

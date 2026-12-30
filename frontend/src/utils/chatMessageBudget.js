@@ -10,6 +10,15 @@ export function checkedChatJson(message) {
   }
   return json;
 }
+// PostgreSQL messages.text and private_messages.text are varchar(1000).
+// Count Unicode code points (not JS UTF-16 units), never silently truncate.
+export function assertPlaintextTextLength(content) {
+  if (typeof content !== 'string') return;
+  let length=0;
+  for (const character of content) {
+    if (++length > 1000) throw rejected('Сообщение или подпись не должны превышать 1000 символов. Сократите текст.');
+  }
+}
 export function assertEncryptedPayload(payload) {
   // AES-GCM tagLength=128; validate before advancing a ratchet or uploading.
   if (encoder.encode(JSON.stringify(payload)).byteLength + 16 > MAX_E2EE_ENVELOPE_CIPHERTEXT_BYTES) {

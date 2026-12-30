@@ -1,4 +1,4 @@
-import { checkedChatJson, dmWireMessage } from '@/utils/chatMessageBudget';
+import { checkedChatJson, dmWireMessage, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
 import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import RealtimeService from '@/API/RealtimeService';
 import MessengerService from '@/API/MessengerService';
@@ -664,6 +664,7 @@ export default {
 			}
             const outgoing = dmWireMessage(messageData);
             const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {
@@ -688,6 +689,7 @@ export default {
                 throw new Error('Диалог ещё переподключается');
             }
             const wire = checkedChatJson(item.outgoing);
+            assertPlaintextTextLength(item.outgoing.content);
             commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'sending' });
             try {
                 state.socket.send(wire);

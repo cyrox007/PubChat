@@ -153,7 +153,7 @@ import DOMPurify from 'dompurify';
 import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
 import { conversationDraftKey } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
-import { checkedChatJson, spaceWireMessage } from '@/utils/chatMessageBudget';
+import { checkedChatJson, spaceWireMessage, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -355,7 +355,14 @@ const handleRetryMessage = async (frontId) => {
 const buildOutgoingMessage = (payload, scope) => spaceWireMessage({ ...payload, content:DOMPurify.sanitize(payload.content || '') }, {
     uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar,
 });
-const validateOutgoingMessage = (payload, scope) => checkedChatJson(buildOutgoingMessage(payload,scope));
+const validateOutgoingMessage = (payload, scope) => {
+    const wire=buildOutgoingMessage(payload,scope);
+    // Check the unsanitized draft too, so parser normalization cannot hide
+    // an oversized original. The exact actual send is still checked below.
+    checkedChatJson({...wire,content:payload.content});
+    checkedChatJson(wire);
+    assertPlaintextTextLength(wire.content);
+};
 const handleSendMessage = (messageData, retry, scope) => {
     const frontId = messageData.frontId;
     scrollToLatest();
