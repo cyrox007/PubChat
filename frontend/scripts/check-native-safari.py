@@ -1,9 +1,11 @@
 """A small W3C WebDriver smoke using Apple's own macOS safaridriver."""
 import base64
 import json
+import struct
 import tempfile
 import time
 import uuid
+import zlib
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -37,6 +39,20 @@ def wait(description, predicate):
     raise AssertionError(f"Safari timed out: {description}")
 
 
+
+def fixture_png():
+    """Deterministic 32×32 RGB image; no real user file or image dependency."""
+    def chunk(name, data):
+        payload = name + data
+        return struct.pack("!I", len(data)) + payload + struct.pack("!I", zlib.crc32(payload))
+
+    size = 32
+    scanline = b"\0" + bytes([34, 120, 200]) * size
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanline * size))
+            + chunk(b"IEND", b""))
+
 def main():
     def driver_ready():
         try:
@@ -66,7 +82,7 @@ def main():
     def click(selector, text=None):
         element = wait(text or selector, lambda: js("""
           return [...document.querySelectorAll(arguments[0])].find(el =>
-              el.getClientRects().length && !el.disabled &&
+              el.getClientRects().length && getComputedStyle(el).visibility === 'visible' && !el.disabled &&
               (arguments[1] === null || el.textContent.trim() === arguments[1])) || null;
         """, selector, text))
         return wd("POST", "/element/" + element[ELEMENT] + "/click", {})
@@ -101,14 +117,49 @@ def main():
         enter(composer, "Unsent Safari draft")
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp, "native-safari.png")
-            image.write_bytes(base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jpfQAAAAASUVORK5CYII="))
+            image.write_bytes(fixture_png())
             enter('.composer input[type=file]', str(image), visible=False)
-            wait("selected image draft", lambda: js("return !!document.querySelector('.composer-file')"))
-            click('button[aria-label="Открыть информацию о пространстве"]')
-            click('button[aria-label="Закрыть панель"]')
-            assert js("return document.querySelector(arguments[0]).value", composer) == "Unsent Safari draft"
-            assert js("return document.querySelectorAll('.composer-file').length") == 1
+            wait("selected image draft decoded", lambda: js("""
+                const image = document.querySelector('.composer-file img');
+                return !!image && image.complete && image.naturalWidth > 0;
+            """))
+            info = 'button[aria-label="Открыть информацию о пространстве"]'
+            close = '.space-panel button[aria-label="Закрыть панель"]'
+
+            def panel_open(expected):
+                return js("""
+                    const toggle = document.querySelector(arguments[0]);
+                    const panel = document.querySelector('.space-panel');
+                    return !!toggle && !!panel &&
+                        (toggle.getAttribute('aria-expanded') === 'true') === arguments[1] &&
+                        (getComputedStyle(panel).visibility === 'visible') === arguments[1];
+                """, info, expected)
+
+            def assert_draft():
+                assert js("return document.querySelector(arguments[0]).value", composer) == "Unsent Safari draft"
+                assert js("return document.querySelectorAll('.composer-file').length") == 1
+
+            # Desktop sidebar is docked. Its in-panel close control is
+            # intentionally hidden above 1100px (messaging-ux.css).
+            wait("desktop viewport >1100", lambda: js("return innerWidth > 1100"))
+            click(info)
+            wait("desktop sidebar open", lambda: panel_open(True))
+            assert js("return getComputedStyle(document.querySelector(arguments[0])).display", close) == "none"
+            click(info)
+            wait("desktop sidebar closed", lambda: panel_open(False))
+            assert_draft()
+            print("PASS desktop sidebar toggle preserves draft and selected image", flush=True)
+
+            # A narrow *native Safari window*, not a claimed physical iPhone:
+            # the overlay exposes its own real close control.
+            wd("POST", "/window/rect", {"width": 900, "height": 800})
+            wait("narrow viewport <=1100", lambda: js("return innerWidth <= 1100"))
+            click(info)
+            wait("narrow sidebar open", lambda: panel_open(True))
+            click(close)
+            wait("narrow sidebar closed", lambda: panel_open(False))
+            assert_draft()
+            print("PASS narrow sidebar close preserves draft and selected image", flush=True)
             click('.composer button[aria-label="Отправить"]')
             wait("attachment send acknowledged", lambda: js(
                 "return document.querySelector(arguments[0])?.value === '' && "
@@ -121,6 +172,40 @@ def main():
                         image.complete && image.naturalWidth > 0));
             """))
         print("PASS registration, route, realtime reload, draft retention and persisted image")
+    except Exception:
+        # Only synthetic accounts and fixture image are used. Do not collect
+        # DOM text, IDs, storage, URLs with object identifiers, or network logs.
+        # Record the small set of structural states needed to explain a failure.
+        try:
+            state = js("""
+                const visible = el => !!el && el.getClientRects().length > 0 &&
+                    getComputedStyle(el).visibility === 'visible';
+                const describe = selector => {
+                    const el = document.querySelector(selector);
+                    return {present: !!el, visible: visible(el),
+                        display: el ? getComputedStyle(el).display : null,
+                        expanded: el?.getAttribute('aria-expanded') ?? null};
+                };
+                return {viewport: [innerWidth, innerHeight],
+                    onSpace: location.pathname.startsWith('/spaces/'),
+                    onMessenger: location.pathname === '/messenger',
+                    onRegistration: location.pathname === '/registration',
+                    info: describe('button[aria-label="Открыть информацию о пространстве"]'),
+                    panel: describe('.space-panel'),
+                    close: describe('.space-panel button[aria-label="Закрыть панель"]'),
+                    composer: describe('.composer'),
+                    selectedImages: document.querySelectorAll('.composer-file').length,
+                    storedImages: document.querySelectorAll('.media-message__images img').length,
+                    deliveryNotice: !!document.querySelector('.composer__delivery')};
+            """)
+            evidence = Path("native-safari-failure")
+            evidence.mkdir(exist_ok=True)
+            (evidence / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2))
+            print("Safari failure structure:", json.dumps(state, ensure_ascii=False), flush=True)
+            (evidence / "page.png").write_bytes(base64.b64decode(wd("GET", "/screenshot")))
+        except Exception as diagnostic_error:
+            print("Safari failure diagnostic unavailable:", type(diagnostic_error).__name__, flush=True)
+        raise
     finally:
         wd("DELETE", "")
 

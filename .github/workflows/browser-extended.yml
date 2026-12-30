@@ -173,3 +173,10 @@ jobs:
       - name: Print Safari driver log on failure
         if: failure()
         run: tail -n 100 /tmp/pubchat-safaridriver.log || true
+      - name: Save synthetic native Safari failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-safari-failures
+          path: native-safari-failure/
+          if-no-files-found: warn
