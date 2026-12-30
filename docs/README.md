@@ -76,7 +76,7 @@
 
 `VERSION` и `CHANGELOG.md` — источник истины для выпущенного checkpoint. Активный development scope находится в `roadmap.md`.
 
-Release candidate текущей ветки: `0.6.30-alpha.1`; последний выпущенный `main` checkpoint — `0.6.29-alpha.1` до финального exact-head CI и merge.
+Рабочий checkpoint: `0.6.30-alpha.1`, main [17efca56](https://github.com/cyrox007/PubChat/commit/17efca56faf2c39fed344557040a561faec63a5d) установлен 30.12.2026; дальнейшая финальная программа и незакрытые условия в [дорожной карте](roadmap.md) и [реестре сценариев](cross-client-delivery-status.md).
 
 Текущая development-линия: `0.6.x-alpha`. `0.6.30-alpha.1` добавляет per-process PostgreSQL pool capacity/headroom observability с явной границей multi-worker aggregation.
 
