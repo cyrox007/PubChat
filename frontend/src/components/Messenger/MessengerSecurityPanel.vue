@@ -52,6 +52,7 @@
 			</div>
 		</Transition>
 
+		<Teleport to="body">
 		<div v-if="scanDevice" class="qr-scanner" role="dialog" aria-modal="true" aria-labelledby="qr-scanner-title" @click.self="closeScanner">
 			<div class="qr-scanner__card">
 				<header><div><strong id="qr-scanner-title">Сверить QR устройства {{ shortDevice(scanDevice.deviceUid) }}</strong><small>QR должен быть показан собеседником на его устройстве.</small></div><button type="button" class="icon-action" aria-label="Закрыть" @click="closeScanner"><i class="fas fa-times"></i></button></header>
@@ -62,6 +63,7 @@
 				<div class="qr-scanner__actions"><button type="button" class="text-action" @click="closeScanner">Отмена</button><button type="button" class="verify-action" :disabled="!manualQrPayload.trim() || workingDevice === scanDevice.deviceUid" @click="verifyScannedPayload(manualQrPayload)">Проверить</button></div>
 			</div>
 		</div>
+		</Teleport>
 	</section>
 </template>
 
@@ -251,7 +253,7 @@ const shortDevice = (value) => String(value || '').slice(0, 8);
 const refresh = (event) => { if (!event.detail?.peerUid || String(event.detail.peerUid) === peerAccountUid.value) loadPolicyAndSecurity(); };
 watch(peerAccountUid, () => { closeScanner(); shownQrDevice.value = ''; expanded.value = false; loadPolicyAndSecurity(); });
 onMounted(() => { window.addEventListener('pubchat:conversation-encryption-changed', refresh); window.addEventListener('pubchat:conversation-encryption-refresh', refresh); loadPolicyAndSecurity(); });
-onBeforeUnmount(() => { stopScannerStream(); window.removeEventListener('pubchat:conversation-encryption-changed', refresh); window.removeEventListener('pubchat:conversation-encryption-refresh', refresh); if (copyTimer) window.clearTimeout(copyTimer); });
+onBeforeUnmount(() => { requestGeneration++; stopScannerStream(); window.removeEventListener('pubchat:conversation-encryption-changed', refresh); window.removeEventListener('pubchat:conversation-encryption-refresh', refresh); if (copyTimer) window.clearTimeout(copyTimer); });
 </script>
 
 <style scoped>
