@@ -91,6 +91,30 @@ async function nativeHeif(file) {
   }
 }
 
+// Compression is an optimization, not a prerequisite for sending a
+// signature-validated raster. Bound the worker and any library fallback;
+// prepareChatImage still validates size/MIME before retaining the original.
+export async function compressChatRasterWithinBudget(file, compressor, libURL, timeoutMs = 8000) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new Error('image_compression_timeout');
+        controller.abort(error);
+        reject(error);
+      }, timeoutMs);
+    });
+    return await Promise.race([
+      Promise.resolve().then(() => compressor(file, {
+        maxSizeMB: 1, maxWidthOrHeight: 1600, useWebWorker: true,
+        fileType: 'image/webp', libURL, signal: controller.signal,
+      })),
+      expired,
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 export async function prepareChatImage(file, compress, decodeHeif = nativeHeif) {
   if (!file.size || file.size > MAX_CHAT_FILE_BYTES) throw new Error('Файл превышает допустимый размер 10 МБ или пуст.');
   const heif = HEIF_TYPES.includes(file.type);

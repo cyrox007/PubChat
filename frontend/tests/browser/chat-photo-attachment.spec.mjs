@@ -524,9 +524,15 @@ test('Space photo reply survives one lost ACK and reconnect without stopping oth
       const ctx=canvas.getContext('2d');ctx.fillStyle='#fe8a10';ctx.fillRect(0,0,32,32);
       return canvas.toDataURL('image/png').split(',')[1];
     }),'base64');
+    const workerRequests=[];
+    contexts[1].on('request',request=>{
+      if(request.url().includes('browser-image-compression'))workerRequests.push(new URL(request.url()));
+    });
     await composer(sender).locator('input[type=file]').setInputFiles({name:'181-fixture.png',mimeType:'image/png',buffer:png});
     await expect(composer(sender).getByText('Подготовка файлов…',{exact:true})).toHaveCount(0,{timeout:30000});
     await expect.poll(()=>composer(sender).locator('.composer-file img').evaluate(img=>img.complete&&img.naturalWidth>0)).toBe(true);
+    await expect.poll(()=>workerRequests.some(url=>url.origin===new URL(baseURL).origin&&url.pathname.startsWith('/assets/browser-image-compression-'))).toBe(true);
+    expect(workerRequests.every(url=>url.origin===new URL(baseURL).origin)).toBe(true);
     await input(sender).fill(names.photo);
     await composer(sender).getByRole('button',{name:'Отправить',exact:true}).tap();
     await expect.poll(()=>dropped).toBe(1);
