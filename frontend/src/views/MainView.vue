@@ -11,10 +11,11 @@
 
 		<section class="space-main">
 			<header class="space-header">
+				<button type="button" class="space-header__icon space-back" aria-label="Назад к пространствам" @click="goToDiscovery"><i class="fas fa-arrow-left" aria-hidden="true"></i></button>
 				<button
-					class="space-header__icon"
+					class="space-header__icon space-switch"
 					type="button"
-					aria-label="Открыть список пространств"
+					aria-label="Открыть список пространств" :aria-expanded="isLeftSidebarActive"
 					@click="toggleLeftSidebar"
 				>
 					<i class="fas fa-layer-group" aria-hidden="true"></i>
@@ -39,7 +40,7 @@
 				<button
 					class="space-header__icon"
 					type="button"
-					aria-label="Открыть информацию о пространстве"
+					aria-label="Открыть информацию о пространстве" :aria-expanded="isRightSidebarActive"
 					:disabled="!currentRoom?.uid || Boolean(accessGate)"
 					@click="toggleRightSidebar"
 				>
@@ -113,9 +114,10 @@
 					<span v-else>Восстанавливаем связь с пространством…</span>
 				</div>
 
+				<SpaceLivePresence />
 				<MessageComposer
-					ref="messageComposer"
-					@send-message="handleSendMessage"
+					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
+					:send-message="handleSendMessage" :delivery-messages="messages" :sender-uid="currentUser.uid"
 					:isDisabled="isComposerDisabled"
 				/>
 			</div>
@@ -148,6 +150,9 @@ import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
+import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
+import { conversationDraftKey } from '@/utils/conversationDrafts';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
 
 import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
@@ -180,6 +185,7 @@ const isUserMuted = computed(() => store.getters['chat/isUserMuted']);
 const isRealtimeReady = computed(() => connectionState.value === 'connected');
 const isComposerDisabled = computed(() => isUserMuted.value || !isRealtimeReady.value);
 const currentUser = computed(() => store.getters.getUser || {});
+const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'space', currentRoom.value?.uid));
 const loadingTitle = computed(() => isLoading.value ? 'Открываем пространство…' : 'Пространство');
 
 const connectionLabel = computed(() => ({
@@ -254,7 +260,7 @@ const openRealtimeSpace = async (space) => {
 		return;
 	}
 	await store.dispatch('chat/switchRoom', { room: space, roomId: space.uid });
-	isRightSidebarActive.value = window.innerWidth >= 1100;
+	isRightSidebarActive.value = false;
 };
 
 const loadRouteSpace = async (spaceUid) => {
@@ -318,9 +324,26 @@ const handleMessageReply = (message) => {
     if (!message.uid) return; // An uncommitted optimistic row cannot be quoted.
 	messageComposer.value?.setReply(message);
 };
+const runSpaceAttempt = (frontId, scope, send) => {
+    const readRows = () => store.getters['chat/getMessages'] || [];
+    return runMessageAttempt(store, scope, frontId, async () => {
+        if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed:true };
+        if (isComposerDisabled.value || String(currentRoom.value?.uid) !== String(scope.target)
+            || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+        try {
+            await send(readRows);
+            return await waitForMessageConfirmation(store, readRows, scope, frontId);
+        } catch (error) {
+            if (error?.timedOut) store.commit('chat/SET_MESSAGE_STATUS', { frontId, status:'uncertain' });
+            throw error;
+        }
+    });
+};
 const handleRetryMessage = async (frontId) => {
+    if (messageComposer.value?.retryFrontId(frontId)) return;
+    const scope = { surface:'space', target:currentRoom.value?.uid, senderUid:currentUser.value.uid };
     try {
-        await store.dispatch('chat/retryMessage', frontId);
+        await runSpaceAttempt(frontId, scope, () => store.dispatch('chat/retryMessage', frontId));
     } catch (error) {
         store.commit('chat/setRealtimeNotice', {
             type: 'warning', message: error.message || 'Не удалось повторить отправку.',
@@ -328,29 +351,23 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData) => {
-	if (isComposerDisabled.value) return;
-	scrollToLatest();
-	const sanitizedContent = DOMPurify.sanitize(messageData.content || '');
-	try {
-        await store.dispatch('chat/sendMessage', {
-		frontId: uuidv4(),
-		content: sanitizedContent,
-		content_type: messageData.content_type,
-		media_metadata: messageData.media_metadata,
-		sender: {
-			uid: currentUser.value.uid,
-			name: currentUser.value.display_name || currentUser.value.username,
-			avatar: currentUser.value.avatar,
-		},
-		reply_to_uid: messageData.reply_to_uid,
-		status: 'sending',
-	    });
-    } catch (error) {
-        store.commit('chat/setRealtimeNotice', {
-            type: 'warning', message: error.message || 'Отправка недоступна.',
+const handleSendMessage = (messageData, retry, scope) => {
+    const frontId = messageData.frontId;
+    scrollToLatest();
+    return runSpaceAttempt(frontId, scope, readRows => {
+        if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
+            return store.dispatch('chat/retryMessage', frontId);
+        }
+        return store.dispatch('chat/sendMessage', {
+            frontId,
+            content: DOMPurify.sanitize(messageData.content || ''),
+            content_type: messageData.content_type,
+            media_metadata: messageData.media_metadata,
+            sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
+            reply_to_uid: messageData.reply_to_uid,
+            status: 'sending',
         });
-    }
+    });
 };
 
 const refreshCurrentSpace = async () => {
@@ -416,7 +433,14 @@ watch(
 	{ immediate: true },
 );
 
+const handlePanelEscape = (event) => {
+	if (event.key !== 'Escape') return;
+	if (isRightSidebarActive.value || route.name !== 'space') { closeRightSidebar(); document.querySelector('.space-header__icon[aria-label="Открыть информацию о пространстве"]')?.focus(); }
+	else if (isLeftSidebarActive.value) { closeLeftSidebar(); document.querySelector('.space-switch')?.focus(); }
+};
+window.addEventListener('keydown', handlePanelEscape);
 onBeforeUnmount(() => {
+	window.removeEventListener('keydown', handlePanelEscape);
 	loadGeneration += 1;
 	store.dispatch('chat/disconnectSocket');
 });
@@ -490,5 +514,12 @@ onBeforeUnmount(() => {
 	.message-stream { padding-inline: var(--ui-space-3); }
 	.space-loading { padding: var(--ui-space-3); }
 	.access-gate, .space-placeholder { padding-inline: var(--ui-space-4); }
+}
+
+/* Real centered reading area on wide screens. Scoped specificity is
+   intentionally above the base stream padding shorthand. The scroll
+   container remains full-width and keyboard focus is unchanged. */
+@media (min-width: 1101px) {
+    .space-shell .message-stream { padding-inline:max(24px, calc((100% - var(--chat-reading-width,780px)) / 2)); }
 }
 </style>
