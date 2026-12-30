@@ -26,6 +26,7 @@ def build_server_options() -> dict:
     options = {
         'log_config': log_config,
         "proxy_headers": True,
+        "ws_max_size": 16 * 1024 * 1024,  # Existing Uvicorn 0.34.0 default; frontend wire budget.
         "forwarded_allow_ips": os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
     }
 

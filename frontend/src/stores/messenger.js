@@ -1,9 +1,11 @@
+import { checkedChatJson, dmWireMessage, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import RealtimeService from '@/API/RealtimeService';
 import MessengerService from '@/API/MessengerService';
 import { liveDialog, mergeDialogSnapshot, sortedDialogs } from '@/utils/messengerDialogs';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
-import { sendEncryptedAttachment } from '@/crypto/encryptedAttachment';
+import { sendEncryptedAttachment, assertEncryptedAttachmentFits } from '@/crypto/encryptedAttachment';
 import {
 	decryptMessageForCurrentDevice,
 	hasPeerCryptoDevices,
@@ -631,7 +633,7 @@ export default {
 						type: data.error_type === 'dm_not_allowed' ? 'privacy' : 'error',
 						message: data.error_type === 'dm_not_allowed'
 							? 'Этот человек принимает личные сообщения только в выбранном им режиме общения.'
-							: 'Не удалось выполнить действие.',
+							: uploadErrorNotice(data.error_type) || 'Не удалось выполнить действие.',
 					});
 					break;
 				default:
@@ -656,6 +658,13 @@ export default {
 				throw new Error('Сессия отправителя изменилась.');
 			}
 			if (mode === 'e2ee') {
+                // Validate every descriptor before any upload or ratchet advance.
+                // The ordinary WebSocket budget is irrelevant for binary HTTP.
+                if (isMedia) {
+                    for (let index = 0; index < files.length; index++) {
+                        assertEncryptedAttachmentFits(files[index], mediaKindForFile(files[index], contentType), index === 0 ? messageData.content : '');
+                    }
+                }
 				try {
 					if (isText) {
 						const result = await sendEncryptedText({
@@ -691,9 +700,14 @@ export default {
 					}
 					throw new Error('e2ee_unsupported_message_type');
 				} catch (error) {
+                    // Text payload validation may reject before any ratchet advance.
+                    // A media batch may already have partially delivered: never
+                    // classify a later upload/envelope failure as a local rejection.
+                    if (isText && error?.localRejected) throw error;
+                    if (isMedia && error?.localRejected) error.localRejected = false;
 					commit('SET_REALTIME_NOTICE', {
 						type: 'error',
-						message: 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
+						message: isMedia ? 'Защищённая отправка вложения не удалась. В открытом виде файл не отправлен.' : 'Защищённая отправка не удалась. Сообщение не было отправлено без шифрования.',
 					});
 					throw Object.assign(error instanceof Error ? error : new Error('Защищённая отправка не подтверждена'), { retryUnsafe:true });
 				}
@@ -702,8 +716,11 @@ export default {
 			if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
 				throw new Error('Личные сообщения сейчас переподключаются');
 			}
-            const { attachmentFrontIds, ...wireMessage } = messageData;
-            const outgoing = { action: 'send_message', ...wireMessage };
+            // Only this ordinary transport serializes the complete WS frame.
+            // Protected media sends above use binary HTTP plus encrypted envelopes.
+            const outgoing = dmWireMessage(messageData);
+            const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('ADD_MESSAGE', {
                 userId: messageData.receiver_uid,
                 message: {
@@ -713,7 +730,7 @@ export default {
                 },
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: messageData.receiver_uid, frontId: messageData.frontId, status: 'uncertain' });
                 throw error;
@@ -738,9 +755,11 @@ export default {
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Диалог ещё переподключается');
             }
+            const wire = checkedChatJson(item.outgoing);
+            assertPlaintextTextLength(item.outgoing.content);
             commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(item.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_PENDING_STATUS', { userId: peerUid, frontId, status: 'uncertain' });
                 throw error;

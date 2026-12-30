@@ -1,3 +1,5 @@
+import { checkedChatJson, assertPlaintextTextLength } from '@/utils/chatMessageBudget';
+import { uploadErrorNotice } from '@/utils/uploadErrorNotice';
 import UsersService from '@/API/UsersService';
 import RealtimeService from '@/API/RealtimeService';
 import { upsertMessage, sameMessage } from '@/utils/messageIdentity.js';
@@ -444,7 +446,7 @@ export default {
                     if (data.frontId) commit('SET_MESSAGE_STATUS', { frontId: data.frontId, status: 'error' });
 					commit('setRealtimeNotice', {
 						type: 'error',
-						message: 'Действие не выполнено. Попробуйте ещё раз.',
+						message: uploadErrorNotice(data.error_type) || 'Действие не выполнено. Попробуйте ещё раз.',
 					});
 					break;
 				default:
@@ -474,12 +476,14 @@ export default {
             }
             // Keep the original payload for a user-triggered retry with the SAME frontId.
             const outgoing = { ...message };
+            const wire = checkedChatJson(outgoing);
+            assertPlaintextTextLength(outgoing.content);
             commit('addMessage', {
                 ...message, room_uid: state.intendedRoomId, uid: null,
                 created_at: new Date().toISOString(), status: 'sending', outgoing,
             });
             try {
-                state.socket.send(JSON.stringify(outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId: message.frontId, status: 'uncertain' });
                 throw error;
@@ -491,9 +495,11 @@ export default {
             if (state.socket?.readyState !== WebSocket.OPEN || state.connectionState !== 'connected') {
                 throw new Error('Соединение ещё не восстановлено');
             }
+            const wire = checkedChatJson(pending.outgoing);
+            assertPlaintextTextLength(pending.outgoing.content);
             commit('SET_MESSAGE_STATUS', { frontId, status: 'sending' });
             try {
-                state.socket.send(JSON.stringify(pending.outgoing));
+                state.socket.send(wire);
             } catch (error) {
                 commit('SET_MESSAGE_STATUS', { frontId, status: 'uncertain' });
                 throw error;

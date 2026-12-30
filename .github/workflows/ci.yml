@@ -308,6 +308,8 @@ jobs:
           node scripts/check-conversation-drafts.mjs
       - name: Registration live validation regression guard
         run: npm run check:registration
+      - name: Attachment preparation and upload error regression
+        run: node scripts/check-chat-attachments.mjs
       - name: Build frontend
         run: npm run build
 

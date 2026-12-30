@@ -1,5 +1,6 @@
 import CryptoService from '@/API/CryptoService';
 import { sendEncryptedPayload } from '@/crypto/messengerE2EE';
+import { assertEncryptedPayload } from '@/utils/chatMessageBudget';
 
 const VERSION = 'pubchat-e2ee-attachment-v1';
 const encoder = new TextEncoder();
@@ -37,6 +38,34 @@ const sha256Hex = async (bytes) => {
 	return [...digest].map((value) => value.toString(16).padStart(2, '0')).join('');
 };
 
+const attachmentDescriptor = ({uid, key, nonce, hash, file, mime, size, kind}) => ({
+  uid, version:VERSION, key, nonce, ciphertext_sha256:hash,
+  kind:['image','video','audio','voice','file'].includes(kind) ? kind : 'file',
+  name:String(file.name || 'Файл').slice(0,255),
+  mime_type:String(file.type || mime || 'application/octet-stream').slice(0,160),
+  size, duration:Number(file.duration) || 0,
+  waveform:Array.isArray(file.waveform) ? file.waveform.slice(0,128) : [],
+});
+const descriptorPayload = (attachment, caption) => ({type:'attachment',attachment,caption:String(caption || '')});
+export function assertEncryptedAttachmentFits(file, kind, caption) {
+  // Keys, nonce, hash and UUID have fixed JSON-safe lengths; actual decoded
+  // byte count/MIME also matches the eventual encrypted descriptor. Check
+  // every selected item before any upload or ratchet advance.
+  let source;
+  try { source = bytesFromDataUrl(file.url); }
+  catch { throw Object.assign(new Error('Не удалось прочитать защищённое вложение. Выберите другой файл.'),{localRejected:true}); }
+  try {
+    if (source.bytes.byteLength > 25 * 1024 * 1024) {
+      throw Object.assign(new Error('Защищённое вложение превышает допустимый размер 25 МБ.'),{localRejected:true});
+    }
+    const attachment = attachmentDescriptor({
+      uid:'00000000-0000-4000-8000-000000000000',key:'A'.repeat(43),nonce:'A'.repeat(16),hash:'0'.repeat(64),
+      file,mime:source.mime,size:source.bytes.byteLength,kind,
+    });
+    assertEncryptedPayload(descriptorPayload(attachment,caption));
+  } finally { source.bytes.fill(0); }
+}
+
 export const sendEncryptedAttachment = async ({
 	receiverUid,
 	file,
@@ -59,30 +88,23 @@ export const sendEncryptedAttachment = async ({
 			source.bytes,
 		));
 		const ciphertextSha256 = await sha256Hex(ciphertext);
-		const upload = await CryptoService.uploadEncryptedAttachment(attachmentUid, ciphertext);
-		uploaded = true;
-		if (upload.data?.ciphertext_sha256 !== ciphertextSha256 || Number(upload.data?.ciphertext_size) !== ciphertext.byteLength) {
-			throw new Error('e2ee_attachment_upload_integrity_failed');
-		}
-		const attachment = {
-			uid: attachmentUid,
-			version: VERSION,
-			key: b64(rawKey),
-			nonce: b64(nonce),
-			ciphertext_sha256: ciphertextSha256,
-			kind: ['image', 'video', 'audio', 'voice', 'file'].includes(kind) ? kind : 'file',
-			name: String(file.name || 'Файл').slice(0, 255),
-			mime_type: String(file.type || source.mime || 'application/octet-stream').slice(0, 160),
-			size: source.bytes.byteLength,
-			duration: Number(file.duration) || 0,
-			waveform: Array.isArray(file.waveform) ? file.waveform.slice(0, 128) : [],
-		};
+        const attachment = attachmentDescriptor({
+            uid:attachmentUid, key:b64(rawKey), nonce:b64(nonce), hash:ciphertextSha256,
+            file, mime:source.mime, size:source.bytes.byteLength, kind,
+        });
+        const payload = descriptorPayload(attachment,caption);
+        assertEncryptedPayload(payload);
+        const upload = await CryptoService.uploadEncryptedAttachment(attachmentUid, ciphertext);
+        uploaded = true;
+        if (upload.data?.ciphertext_sha256 !== ciphertextSha256 || Number(upload.data?.ciphertext_size) !== ciphertext.byteLength) {
+            throw new Error('e2ee_attachment_upload_integrity_failed');
+        }
 		const result = await sendEncryptedPayload({
 			receiverUid,
 			frontId,
 			attachmentUid,
 			deviceLabel,
-			payload: { type: 'attachment', attachment, caption: String(caption || '') },
+			payload,
 		});
 		if (!result.encrypted) throw new Error(result.reason || 'e2ee_attachment_send_failed');
 		return result;

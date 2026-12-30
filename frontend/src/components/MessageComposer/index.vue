@@ -23,6 +23,8 @@
       </div>
     </div>
 
+    <p v-if="attachmentError" role="alert" class="composer__disabled">{{ attachmentError }}</p>
+    <p v-if="filesPreparing" role="status">Подготовка файлов…</p>
     <div v-if="isRecording" class="recorder">
       <span class="recorder__dot"></span>
       <strong>{{ recordingKind === 'voice' ? 'Голосовое' : 'Видео' }}</strong>
@@ -44,7 +46,7 @@
     <div v-else class="composer__bar">
       <button type="button" class="icon-btn" aria-label="Эмодзи" @click="toggleEmojiPicker"><i class="fas fa-smile"></i></button>
       <input ref="textInput" v-model="messageInput" type="text" placeholder="Сообщение" :disabled="isDisabled" @keydown.enter.prevent="prepareMessage" />
-      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || Boolean(pendingState)" @click="selectFile"><i class="fas fa-paperclip"></i></button>
+      <button type="button" class="icon-btn" aria-label="Прикрепить файл" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="selectFile"><i class="fas fa-paperclip"></i></button>
       <template v-if="hasOutgoingContent">
         <button type="button" class="icon-btn primary" aria-label="Отправить" :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" @click="prepareMessage"><i class="fas fa-paper-plane"></i></button>
       </template>
@@ -54,7 +56,7 @@
       </template>
     </div>
 
-    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled || sending || Boolean(pendingState)" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
+    <input ref="fileInput" class="visually-hidden" type="file" multiple :disabled="isDisabled || sending || Boolean(pendingState) || filesPreparing > 0" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif,.heic,.heif,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/ogg,audio/webm,.pdf,.docx,.xlsx" @change="handleFileUpload" />
     <EmojiPicker @emoji-selected="insertEmoji" :is-show="isEmojiPickerVisible" />
     <p v-if="isDisabled" class="composer__disabled">Отправка сообщений ограничена.</p>
   </section>
@@ -68,7 +70,9 @@ import {
   subscribePendingSend, startPendingSend, updatePendingSend, completePendingSend, deferPendingSend,
 } from '@/utils/conversationDrafts';
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
+import { attachmentSelectionError, mediaFamily } from '@/utils/chatMessageBudget';
 import imageCompression from 'browser-image-compression';
+import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage } from '@/utils/chatAttachmentImages';
 import EmojiPicker from './EmojiPicker.vue';
 import VoiceMessage from '@/components/Message/VoiceMessage.vue';
 import VideoMessage from '@/components/Message/VideoMessage.vue';
@@ -78,6 +82,7 @@ const props = defineProps({
   replyTo: { type: Object, default: null },
   isDisabled: { type: Boolean, default: false },
   sendMessage: { type: Function, required: true },
+  validateMessage: { type:Function, default:null },
   deliveryMessages: { type: Array, default: () => [] },
   senderUid: { type: String, default: '' },
 });
@@ -110,11 +115,13 @@ const audioLevel = ref(0);
 const waveformSamples = ref([]);
 const sending = ref(false);
 const filesPreparing = ref(0);
+const attachmentError = ref('');
+let attachmentErrorVersion = initialPending?.snapshot.attachmentErrorVersion || 0;
 const sendError = ref('');
 let mounted = true;
 
 const allowedMimeTypes = [
-  'image/jpeg','image/png','image/gif','image/webp','video/mp4','video/webm','video/ogg',
+  'image/jpeg','image/png','image/gif','image/webp',...HEIF_TYPES,'video/mp4','video/webm','video/ogg',
   'audio/mpeg','audio/wav','audio/ogg','audio/webm','application/pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -128,21 +135,38 @@ const getFileIcon = (type = '') => type.startsWith('video/') ? 'fas fa-file-vide
 const truncate = (text,length) => String(text || '').length > length ? `${String(text).slice(0,length)}…` : String(text || '');
 const formatTime = (seconds) => { const value = Math.max(0,Math.floor(Number(seconds)||0)); return `${Math.floor(value/60)}:${String(value%60).padStart(2,'0')}`; };
 
-const compressImage = async (file) => {
-  try {
-    const result = await imageCompression(file,{ maxSizeMB:1,maxWidthOrHeight:1600,useWebWorker:true,fileType:'image/webp' });
-    return new File([result],file.name.replace(/\.[^.]+$/,'.webp'),{ type:'image/webp' });
-  } catch (_) { return file; }
-};
+const compressImage = file => imageCompression(file,{ maxSizeMB:1,maxWidthOrHeight:1600,useWebWorker:true,fileType:'image/webp' });
 const handleFileUpload = async (event) => {
-  const incoming = Array.from(event.target.files || []).filter((file) => allowedMimeTypes.includes(file.type) && file.size <= 10*1024*1024);
-  if (pendingState.value || sending.value) return;
-  event.target.value = '';
+  const target = event.target;
+  const incoming = Array.from(target.files || []);
+  target.value = '';
+  const active = () => mounted && generation === readDraftGeneration();
+  if (!active() || pendingState.value || sending.value || filesPreparing.value || props.isDisabled) return;
+  attachmentErrorVersion++;
+  attachmentError.value = '';
   filesPreparing.value++;
+  const errors = new Set();
   try {
-    const files = await Promise.all(incoming.map(file => isImage(file) ? compressImage(file) : file));
-    if (mounted && generation === readDraftGeneration()) selectedFiles.value.push(...files);
-  } finally { filesPreparing.value--; }
+    for (const file of incoming) {
+      if (!active()) break;
+      if (!file.size || file.size > MAX_CHAT_FILE_BYTES) { errors.add('Файл превышает допустимый размер 10 МБ или пуст.'); continue; }
+      if (!allowedMimeTypes.includes(file.type)) { errors.add('Этот тип файла не поддерживается. Для фото выберите JPEG или PNG.'); continue; }
+      const selectionError = attachmentSelectionError(selectedFiles.value,file,JSON.parse(key || '[]')[2]);
+      if (selectionError) { errors.add(selectionError); continue; }
+      if (selectedFiles.value.length >= MAX_CHAT_FILES) { errors.add('Слишком много файлов в одном сообщении.'); break; }
+      try {
+        const prepared = isImage(file) ? await prepareChatImage(file, compressImage) : file;
+        if (!active()) break;
+        if (selectedFiles.value.reduce((sum, item) => sum + item.size, 0) + prepared.size > MAX_CHAT_TOTAL_BYTES) { errors.add('Общий размер файлов в сообщении превышает 11 МБ (с учётом кодирования).'); continue; }
+        selectedFiles.value.push(prepared);
+      } catch (_) {
+        errors.add(HEIF_TYPES.includes(file.type) ? 'Не удалось преобразовать HEIC/HEIF. Выберите JPEG или PNG.' : 'Не удалось прочитать файл. Выберите другой файл.');
+      }
+    }
+  } finally {
+    if (active()) attachmentError.value = [...errors].join(' ');
+    filesPreparing.value--;
+  }
 };
 const removeFile = (index) => selectedFiles.value.splice(index,1);
 
@@ -222,14 +246,13 @@ const finalizeRecording = () => {
   if (blob.size) recordedMedia.value = { kind,url:URL.createObjectURL(blob),blob,duration,waveform:[...waveformSamples.value] };
   teardownCapture();
 };
-const clearRecording = () => { if (recordedMedia.value?.url) URL.revokeObjectURL(recordedMedia.value.url); recordedMedia.value = null; recordingChunks.value = []; };
+const clearRecording = () => { if (recordedMedia.value?.url) URL.revokeObjectURL(recordedMedia.value.url); recordedMedia.value = null; recordingChunks.value = []; sendError.value = ''; };
 
 const fileAsDataUrl = (file) => new Promise((resolve,reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(file); });
 const determineContentType = ({ recording, files }) => {
   if (recording) return recording.kind;
   if (files.length) {
-    const type = files[0].type || '';
-    return type.startsWith('image/') ? 'image' : type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : 'file';
+    return mediaFamily(files[0].type);
   }
   return 'text';
 };
@@ -237,6 +260,7 @@ const unsubscribePending = subscribePendingSend(key, (entry, completed) => {
   pendingState.value = entry ? { ...entry } : null;
   if (!completed) return;
   const { snapshot } = completed.entry;
+  if (attachmentErrorVersion === snapshot.attachmentErrorVersion) attachmentError.value = '';
   if (completed.clearText && messageInput.value === snapshot.text) messageInput.value = '';
   selectedFiles.value = selectedFiles.value.filter(file => !snapshot.files.includes(file));
   if (recordedMedia.value?.blob && recordedMedia.value.blob === snapshot.recording?.blob) clearRecording();
@@ -262,6 +286,14 @@ const submitPending = async (entry, retry = false) => {
     if (!response?.confirmed) throw Object.assign(new Error('Подтверждение не получено.'), { uncertain:true });
     completePendingSend(key, entry);
   } catch (error) {
+    if (error?.localRejected) {
+      // No frame/upload was started for this local rejection. Unlock editing
+      // without discarding files, quote, text or creating a false uncertain ACK.
+      updatePendingSend(key, entry, {status:'error'});
+      deferPendingSend(key, entry);
+      sendError.value = error.message;
+      return;
+    }
     const retryUnsafe = Boolean(error?.retryUnsafe);
     updatePendingSend(key, entry, {
       status: error?.uncertain || retryUnsafe ? 'uncertain' : 'error',
@@ -295,11 +327,14 @@ const prepareMessage = async () => {
   if (props.isDisabled || sending.value || filesPreparing.value || readPendingSend(key) || (!messageInput.value.trim() && !selectedFiles.value.length && !recordedMedia.value)) return;
   // Capture the original content before asynchronous file conversion, and do
   // not read mutable controls again to determine the submitted identity.
-  const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value };
+  const snapshot = { text:messageInput.value, files:recordedMedia.value ? [] : selectedFiles.value.slice(), reply:replyTo.value, replyVersion, recording:recordedMedia.value, attachmentErrorVersion };
   const revision = readDraftRevision(key);
   sending.value = true;
   sendError.value = '';
   try {
+    if (snapshot.recording && snapshot.recording.blob.size > MAX_CHAT_FILE_BYTES) {
+      throw Object.assign(new Error('Запись превышает допустимый размер 10 МБ. Запишите более короткое сообщение.'),{localRejected:true});
+    }
     const type = determineContentType(snapshot);
     const files = await Promise.all(snapshot.files.map(async file => ({ url:await fileAsDataUrl(file),name:file.name,type:file.type,size:file.size })));
     const recording = snapshot.recording;
@@ -321,12 +356,14 @@ const prepareMessage = async () => {
       attachmentFrontIds: Array.from({ length:Math.max(1, media_metadata.files.length) }, (_, index) => index ? uuidv4() : frontId),
     };
     const [, , surface, target] = JSON.parse(key || '[]');
-    const entry = { snapshot, revision, payload, scope:{ surface, target, senderUid:props.senderUid }, status:'sending' };
+    const scope = { surface, target, senderUid:props.senderUid };
+    props.validateMessage?.(payload,scope);
+    const entry = { snapshot, revision, payload, scope, status:'sending' };
     if (!startPendingSend(key, entry, generation)) throw new Error('Слишком много неподтверждённых сообщений. Черновик сохранён.');
     sending.value = false;
     await submitPending(entry);
-  } catch (_) {
-    sendError.value = 'Не удалось подготовить сообщение. Черновик сохранён.';
+  } catch (error) {
+    sendError.value = error?.localRejected ? error.message : 'Не удалось подготовить сообщение. Черновик сохранён.';
   } finally { sending.value = false; }
 };
 
