@@ -1,43 +1,48 @@
 import { expect, test } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const runFile = promisify(execFile);
 import { randomUUID } from 'node:crypto';
 
 // Seed only the two actual synthetic registration Accounts using existing
 // quota primitives. No global setting, asset, provider or real user writes.
-function seedQuota(baseURL, accountUid, handle, limit, used, reserved) {
+async function seedQuota(baseURL, fixtures) {
   if (new URL(baseURL).hostname !== '127.0.0.1' || process.env.DB_HOST !== '127.0.0.1'
     || process.env.DB_NAME !== 'chat_browser_ci' || process.env.DB_USER !== 'pubchat'
     || !/^(?:true|1)$/i.test(process.env.DEBUG || '')) throw new Error('Isolated browser CI required');
-  execFileSync('python',['-c',`
-import os, re, sys, asyncio
+  await runFile('python',['-c',`
+import os, re, sys, asyncio, json
 from uuid import UUID, uuid4
 from sqlalchemy import select
 from components.identity.model import Account, Persona
 from components.media.quota_service import set_account_quota_override, reserve_media_bytes, commit_media_bytes
 from components.model_registry import ensure_models_registered
 from database import Database
-uid, handle=UUID(sys.argv[1]),sys.argv[2]
-limit, used, reserved=map(int,sys.argv[3:])
-assert re.fullmatch(r'pwownquota[0-9a-f]{16}',handle)
+fixtures=json.loads(sys.argv[1])
+assert len(fixtures)==2 and len({item['uid'] for item in fixtures})==2
 assert os.environ['DB_HOST']=='127.0.0.1' and os.environ['DB_NAME']=='chat_browser_ci' and os.environ['DB_USER']=='pubchat'
 async def run():
     ensure_models_registered()
     async with Database.sessionmaker()() as db:
         async with db.begin():
-            row=(await db.execute(select(Account.uid).join(Persona, Persona.account_uid==Account.uid)
-                .where(Account.uid==uid, Persona.handle==handle, Persona.display_name=='Own quota '+handle,
-                       Account.status=='active',Account.deleted_at.is_(None)))).scalar_one()
-            assert row==uid
-            await set_account_quota_override(db,uid,limit)
-            for size, commit in ((used,True),(reserved,False)):
-                if size:
-                    key=uuid4()
-                    await reserve_media_bytes(db,uid,key,size,ttl_seconds=300)
-                    if commit:
-                        await commit_media_bytes(db,uid,key,verified_size_bytes=size)
+            for fixture in fixtures:
+                uid, handle=UUID(fixture['uid']),fixture['handle']
+                limit, used, reserved=map(int,(fixture['limit'],fixture['used'],fixture['reserved']))
+                assert re.fullmatch(r'pwownquota[0-9a-f]{16}',handle)
+                row=(await db.execute(select(Account.uid).join(Persona, Persona.account_uid==Account.uid)
+                    .where(Account.uid==uid, Persona.handle==handle, Persona.display_name=='Own quota '+handle,
+                           Account.status=='active',Account.deleted_at.is_(None)))).scalar_one()
+                assert row==uid
+                await set_account_quota_override(db,uid,limit)
+                for size, commit in ((used,True),(reserved,False)):
+                    if size:
+                        key=uuid4()
+                        await reserve_media_bytes(db,uid,key,size,ttl_seconds=300)
+                        if commit:
+                            await commit_media_bytes(db,uid,key,verified_size_bytes=size)
     await Database.dispose()
 asyncio.run(run())
-`,accountUid,handle,limit,used,reserved],{cwd:new URL('../../../backend/',import.meta.url),stdio:'pipe',timeout:12000});
+`,JSON.stringify(fixtures)],{cwd:new URL('../../../backend/',import.meta.url),timeout:30000,maxBuffer:65536});
 }
 const password='BrowserGate-2026!';
 const path='/api/media/v1/quota';
@@ -99,8 +104,12 @@ test('own Account quota summary keeps exact bytes and discards late previous ide
       await checkBytes(card,'limit',initialQuota.limit_bytes);
     }
 
-    seedQuota(baseURL,accountA,handles[0],'9223372036854775807','9007199254740993','17');
-    seedQuota(baseURL,accountB,handles[1],'111','3','5');
+    // One bounded, asynchronous fixture process keeps Playwright responsive
+    // even on slow runners; no browser action or server response is mocked.
+    await seedQuota(baseURL,[
+      {uid:accountA,handle:handles[0],limit:'9223372036854775807',used:'9007199254740993',reserved:'17'},
+      {uid:accountB,handle:handles[1],limit:'111',used:'3',reserved:'5'},
+    ]);
     await card.getByRole('button',{name:'Обновить квоту'}).click();
     await checkBytes(card,'limit','9223372036854775807');
     await checkBytes(card,'used','9007199254740993');
