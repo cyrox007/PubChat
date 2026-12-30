@@ -43,7 +43,7 @@ class RealtimeTraceMultiprocessTests(unittest.TestCase):
                     csrf = (await client.get("/csrf/get")).json()["csrf_token"]
                     secrets.append(csrf)
                     issued = await client.post("/realtime/v2/tickets", json={"target":"messenger"},
-                        headers={"Authorization": f"Bearer {token}", "X-CSRF-Token": csrf})
+                        headers={"Authorization": "Bearer " + token, "X-CSRF-Token": csrf})
                     self.assertEqual(issued.status_code, 201)
                     ticket = issued.json()["ticket"]
                     secrets.append(ticket)
