@@ -237,6 +237,29 @@ test('registration, refresh rotation, logout and login survive real browser cook
   );
   expect(permissionRequests).toBe(0);
 
+  if (testInfo.project.name === 'iphone-webkit') {
+    // The promotion used to intercept the actual privacy save in a narrow
+    // profile form. Keep it visible and use the real control/backend.
+    await page.locator('.mobile-nav').getByRole('link', {name:'Профиль'}).tap();
+    await page.getByRole('button', {name:'Настроить образ'}).tap();
+    const prompt = page.getByRole('region', {name:'PubChat можно установить'});
+    await expect(prompt).toBeVisible();
+    await page.getByLabel('Кто может начинать личный диалог').selectOption('everyone');
+    const saveButton = page.getByRole('button', {name:'Сохранить изменения'});
+    const layout = await page.evaluate(() => ({
+      saveBottom: [...document.querySelectorAll('button')].find(el=>el.textContent.trim()==='Сохранить изменения').getBoundingClientRect().bottom,
+      promptTop: document.querySelector('.install-prompt').getBoundingClientRect().top,
+    }));
+    expect(layout.promptTop).toBeGreaterThanOrEqual(layout.saveBottom - 1);
+    const [saved] = await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith('/identity/v2/privacy')&&r.request().method()==='PATCH',{timeout:10000}),
+      saveButton.tap({timeout:5000}),
+    ]);
+    expect(saved.ok()).toBe(true);
+    await expect(page.getByText('Изменения сохранены.',{exact:true})).toBeVisible();
+    await expect(prompt).toBeVisible();
+  }
+
   await logout(page);
   expect((await context.cookies()).some((item) => item.name === 'refresh_token')).toBe(false);
   await assertNoPersistedBearer(page);

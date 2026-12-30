@@ -348,7 +348,7 @@ watch(() => store.getters.isAuth, (isAuthenticated, wasAuthenticated) => {
 				</Transition>
 			</RouterView>
 		</div>
-		<PwaInstallPrompt :allow-prompt="!conversationMode" :inline="isGuestAuthPage" />
+		<PwaInstallPrompt :allow-prompt="!conversationMode" />
 	</div>
 </template>
 
