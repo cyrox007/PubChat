@@ -1,88 +1,229 @@
-"""Per-worker flight recorder. No network probes or frame/body inspection."""
+"""Opt-in bounded per-worker #181 flight recorder; never inspect frame bodies."""
+from __future__ import annotations
+
 import asyncio
+from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
-from collections import Counter
-from contextlib import asynccontextmanager, suppress
-from contextvars import ContextVar
 from uuid import uuid4
 
-_current = ContextVar("realtime_trace", default=None)
-_active = {}
-_totals = Counter()
-_events = queue.Queue(maxsize=1024)
-_running = False
-_tick = 0.0
-_dropped = 0
+PREFIX = "PUBCHAT_RT_DIAG "
+MAX_WINDOW = 1800
+MAX_EVENTS = 2048
+MAX_EXPORT = 8192
+MAX_LINE = 1024
+_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_TARGETS = {"ticket", "messenger", "room"}
+_CLIENTS = {"iphone_safari", "iphone_other", "other"}
+_STAGES = {"upgrade_accepted", "auth_frame", "ticket_validated", "identity_validated",
+           "ready", "heartbeat_received", "heartbeat_processed"}
+_CLOSE_CODES = {0, 1000, 1001, 1002, 1003, 1005, 1006, 1007, 1008, 1009, 1010,
+                1011, 1012, 1013, 1014, 1015, 4001, 4003, 4401}
+_COMMON = {"event", "pid", "ts_ms"}
+_FIELDS = {
+    "begin": {"attempt", "target", "client"},
+    "phase": {"attempt", "stage", "elapsed_ms"},
+    "link": {"attempt", "ticket_attempt"},
+    "end": {"attempt", "elapsed_ms", "status", "peer_code", "close_code", "outcome"},
+    "worker": {"http_busy", "http_p95_ms", "http_5xx_per_mille", "db_used", "db_limit",
+               "redis_listener", "dispatch_queued", "room_pumps", "messenger_pumps",
+               "queue_dropped", "lag_ms"},
+    "loop_stall": {"lag_ms"},
+}
 
 
-def _write(record):
+def _integer(value, low=0, high=2**53):
+    return type(value) is int and low <= value <= high
+
+
+def _identifier(value):
+    return isinstance(value, str) and _ID.fullmatch(value) is not None
+
+
+def valid_record(row):
+    """Same strict allowlist for the writer and operator export; reject extra keys."""
+    if not isinstance(row, dict) or not isinstance(row.get("event"), str):
+        return False
+    event = row["event"]
+    if event not in _FIELDS or set(row) != _COMMON | _FIELDS[event]:
+        return False
+    if not _integer(row["pid"], 1, 2**31 - 1) or not _integer(row["ts_ms"], 1):
+        return False
+    for key in ("attempt", "ticket_attempt"):
+        if key in row and not _identifier(row[key]):
+            return False
+    if event == "begin":
+        return isinstance(row["target"], str) and row["target"] in _TARGETS and isinstance(row["client"], str) and row["client"] in _CLIENTS
+    if event == "phase":
+        return isinstance(row["stage"], str) and row["stage"] in _STAGES and _integer(row["elapsed_ms"])
+    if event == "end":
+        return (_integer(row["elapsed_ms"]) and _integer(row["status"], 0, 599)
+                and (row["status"] == 0 or row["status"] >= 100)
+                and type(row["peer_code"]) is int and row["peer_code"] in _CLOSE_CODES
+                and type(row["close_code"]) is int and row["close_code"] in _CLOSE_CODES
+                and isinstance(row["outcome"], str) and row["outcome"] in {"returned", "cancelled", "error"})
+    if event == "worker":
+        return type(row["redis_listener"]) is bool and all(_integer(row[key]) for key in _FIELDS[event] - {"redis_listener"})
+    if event == "loop_stall":
+        return _integer(row["lag_ms"])
+    return True
+
+
+def _configured_deadline():
+    if os.getenv("PUBCHAT_RT_TRACE") != "1":
+        return None
     try:
-        print("PUBCHAT_RT " + json.dumps(record, separators=(",", ":")), file=sys.stderr, flush=True)
-    except Exception:
-        pass
+        until = int(os.getenv("PUBCHAT_RT_TRACE_UNTIL", ""))
+    except ValueError:
+        return None
+    now = time.time()
+    # Absolute UTC deadline prevents restarts from rearming an expired window.
+    return until if now < until <= now + MAX_WINDOW else None
 
 
-def _emit(event, **fields):
-    global _dropped
-    try:
-        _events.put_nowait(dict(event=event, pid=os.getpid(), ts=round(time.time(), 3), **fields))
-    except queue.Full:
-        _dropped += 1
+class Recorder:
+    def __init__(self, until, *, max_events=MAX_EVENTS, queue_size=128, sink=None):
+        self.until = until
+        self.monotonic_until = time.monotonic() + min(MAX_WINDOW, max(0, until - time.time()))
+        self.maximum = max(1, min(MAX_EVENTS, max_events))
+        self.events = queue.Queue(maxsize=max(1, min(128, queue_size)))
+        self.lock = threading.Lock()
+        self.budget_used = 0
+        self.dropped = 0
+        self.tick = time.monotonic()
+        self.stop = threading.Event()
+        self.sink = sink or self._write
+        self.thread = threading.Thread(target=self._writer, name="rt-incident-recorder", daemon=True)
+
+    def active(self):
+        return (not self.stop.is_set() and time.time() < self.until
+                and time.monotonic() < self.monotonic_until and self.budget_used < self.maximum)
+
+    @staticmethod
+    def _write(row):
+        print(PREFIX + json.dumps(row, separators=(",", ":"), ensure_ascii=True), file=sys.stderr, flush=True)
+
+    def emit(self, event, **fields):
+        if not self.active():
+            return False
+        row = dict(event=event, pid=os.getpid(), ts_ms=int(time.time() * 1000), **fields)
+        if not valid_record(row):
+            return False
+        with self.lock:
+            if not self.active():
+                return False
+            # Even dropped attempts consume budget, so a blocked output
+            # stream cannot keep generating allocation/locking work forever.
+            self.budget_used += 1
+            try:
+                self.events.put_nowait(row)
+            except queue.Full:
+                self.dropped = min(self.dropped + 1, 2**31 - 1)
+                return False
+        return True
+
+    def _writer(self):
+        last_stall = 0.0
+        while self.active() or not self.events.empty():
+            try:
+                row = self.events.get(timeout=0.5)
+            except queue.Empty:
+                row = None
+            if row is not None:
+                try:
+                    self.sink(row)
+                except Exception:
+                    pass  # diagnostic output cannot fail the application
+            now = time.monotonic()
+            if now - self.tick > 5 and now - last_stall >= 10:
+                self.emit("loop_stall", lag_ms=int((now - self.tick) * 1000))
+                last_stall = now
 
 
-def _writer(stop):
-    # This thread can still report a stalled asyncio loop if the GIL is available.
-    last_warning = 0.0
-    while not stop.is_set() or not _events.empty():
-        try:
-            _write(_events.get(timeout=0.5))
-        except queue.Empty:
-            pass
-        now = time.monotonic()
-        if not stop.is_set() and now - _tick > 5 and now - last_warning >= 5:
-            _write(dict(event="loop_stall", pid=os.getpid(), ts=round(time.time(), 3),
-                        lag_ms=int((now - _tick) * 1000)))
-            last_warning = now
+@dataclass
+class Attempt:
+    key: str
+    target: str
+    started: float
+    recorder: Recorder
+    last_heartbeat: float | None = None
+
+    def elapsed(self):
+        return int(max(0, time.monotonic() - self.started) * 1000)
+
+    def phase(self, stage):
+        return self.recorder.emit("phase", attempt=self.key, stage=stage, elapsed_ms=self.elapsed())
 
 
-def trace_id():
-    return (_current.get() or {}).get("id")
+_current: ContextVar[Attempt | None] = ContextVar("incident_attempt", default=None)
+_recorder: Recorder | None = None
+
+
+def ticket_trace_id():
+    attempt = _current.get()
+    return attempt.key if attempt and attempt.target == "ticket" and attempt.recorder.active() else None
 
 
 def link_ticket(key):
-    if trace_id() and isinstance(key, str) and len(key) == 16 and all(c in "0123456789abcdef" for c in key):
-        _emit("link", id=trace_id(), ticket_request=key)
+    attempt = _current.get()
+    if attempt and attempt.target != "ticket" and _identifier(key):
+        attempt.recorder.emit("link", attempt=attempt.key, ticket_attempt=key)
 
 
-def count_bus_event():
-    if _running:
-        _totals["redis_events"] += 1
+def phase(stage):
+    attempt = _current.get()
+    if attempt:
+        attempt.phase(stage)
 
 
-def phase(name):
-    trace = _current.get()
-    if trace is None or trace["id"] not in _active:
-        return
+def heartbeat_received():
+    attempt = _current.get()
+    if not attempt or not attempt.recorder.active():
+        return False
     now = time.monotonic()
-    _emit("phase", id=trace["id"], stage=name, previous=trace["stage"],
-          previous_ms=int((now - trace["since"]) * 1000))
-    trace.update(stage=name, since=now)
+    if attempt.last_heartbeat is not None and now - attempt.last_heartbeat < 30:
+        return False
+    attempt.last_heartbeat = now
+    return attempt.phase("heartbeat_received")
+
+
+def heartbeat_processed(sample):
+    if sample:
+        phase("heartbeat_processed")
 
 
 def _client(headers):
-    ua = next((v.lower() for k, v in headers if k == b"user-agent"), b"")
-    if b"iphone" in ua:
-        if b"version/" in ua and b"safari/" in ua:
-            return "iphone_safari"
-        return "iphone_other"
-    if b"android" in ua or b"okhttp" in ua:
-        return "android_or_okhttp"
-    return "other"
+    # Raw UA is consulted transiently only; never retained in an event or attempt.
+    ua = next((v[:512].lower() for k, v in headers if k.lower() == b"user-agent"), b"")
+    if b"iphone" not in ua:
+        return "other"
+    if (b"version/" in ua and b"safari/" in ua and
+            not any(x in ua for x in (b"crios/", b"fxios/", b"edgios/", b"opios/"))):
+        return "iphone_safari"
+    return "iphone_other"
+
+
+def _target(scope):
+    path = scope.get("path", "")
+    if scope["type"] == "http" and scope.get("method") == "POST" and path in {"/realtime/v2/tickets", "/realtime/v2/tickets/"}:
+        return "ticket"
+    if scope["type"] == "websocket":
+        if path == "/ws/v2/messenger":
+            return "messenger"
+        if path.startswith("/ws/v2/rooms/") and path.count("/") == 4:
+            return "room"
+    return None
+
+
+def _close_code(value):
+    return value if type(value) is int and value in _CLOSE_CODES else 0
 
 
 class RealtimeTrace:
@@ -90,55 +231,50 @@ class RealtimeTrace:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        path = scope.get("path", "").rstrip("/")
-        if not _running:
+        recorder = _recorder
+        if not recorder or not recorder.active():
             return await self.app(scope, receive, send)
-        if scope["type"] == "http" and path.endswith("/realtime/v2/tickets"):
-            target = "ticket"
-        elif scope["type"] == "websocket" and "/ws/v2/" in path:
-            target = "room" if "/rooms/" in path else "messenger" if path.endswith("/messenger") else "other"
-        else:
+        target = _target(scope)
+        if not target:
             return await self.app(scope, receive, send)
-
-        key = uuid4().hex[:16]
-        started = time.monotonic()
-        trace = dict(id=key, stage="entry", since=started)
-        _active[key] = trace
-        token = _current.set(trace)
-        _emit("begin", id=key, target=target, client=_client(scope.get("headers", ())))
-        outcome = {}
+        attempt = Attempt(uuid4().hex, target, time.monotonic(), recorder)
+        if not recorder.emit("begin", attempt=attempt.key, target=target, client=_client(scope.get("headers", ()))):
+            return await self.app(scope, receive, send)
+        marker = _current.set(attempt)
+        status = peer_code = close_code = 0
+        outcome = "returned"
 
         async def observed_receive():
+            nonlocal peer_code
             message = await receive()
             if message["type"] == "websocket.disconnect":
-                outcome["peer_code"] = message.get("code")
-            elif message["type"] == "websocket.receive":
-                _totals["ws_in"] += 1
+                peer_code = _close_code(message.get("code"))
             return message
 
         async def observed_send(message):
+            nonlocal status, close_code
             kind = message["type"]
-            if kind == "http.response.start":
-                outcome["status"] = message["status"]
+            if kind in {"http.response.start", "websocket.http.response.start"}:
+                candidate = message.get("status")
+                status = candidate if _integer(candidate, 100, 599) else 0
             elif kind == "websocket.close":
-                outcome["close_code"] = message.get("code", 1000)
-                phase("closing")
+                close_code = _close_code(message.get("code", 1000))
             await send(message)
-            if kind == "websocket.send":
-                _totals["ws_out"] += 1
             if kind == "websocket.accept":
-                phase("await_auth")
+                attempt.phase("upgrade_accepted")
 
         try:
             return await self.app(scope, observed_receive, observed_send)
-        except BaseException as exc:
-            outcome["error"] = type(exc).__name__
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except BaseException:
+            outcome = "error"
             raise
         finally:
-            _current.reset(token)
-            _active.pop(key, None)
-            _emit("end", id=key, stage=trace["stage"],
-                  elapsed_ms=int((time.monotonic() - started) * 1000), **outcome)
+            _current.reset(marker)
+            recorder.emit("end", attempt=attempt.key, elapsed_ms=attempt.elapsed(),
+                          status=status, peer_code=peer_code, close_code=close_code, outcome=outcome)
 
 
 def _snapshot():
@@ -150,61 +286,78 @@ def _snapshot():
 
     http = http_runtime_metrics.snapshot()
     listener = realtime_service._listener_task
-    data = dict(http_busy=http["in_flight_requests"], http_done=http["total_requests_since_process_start"],
-                http_p95_ms=http["sample"]["latency_ms"]["p95"],
-                http_5xx_pct=http["sample"]["error_5xx_percent"],
-                redis_listener=listener is not None and not listener.done(),
-                room_pumps=len(room_manager.outbound_pumps),
-                messenger_pumps=len(private_manager.outbound_pumps),
-                db_limit=config.DB_POOL_SIZE + config.DB_POOL_MAX_OVERFLOW)
-    if Database._engine is not None:
-        data["db_used"] = Database._engine.pool.checkedout()
-    return data
+    return dict(
+        http_busy=http["in_flight_requests"],
+        http_p95_ms=int(http["sample"]["latency_ms"]["p95"]),
+        http_5xx_per_mille=int(http["sample"]["error_5xx_percent"] * 10),
+        db_used=Database._engine.pool.checkedout() if Database._engine is not None else 0,
+        db_limit=config.DB_POOL_SIZE + config.DB_POOL_MAX_OVERFLOW,
+        redis_listener=listener is not None and not listener.done(),
+        dispatch_queued=sum(q.qsize() for q in realtime_service._dispatch_queues.values()),
+        room_pumps=len(room_manager.outbound_pumps),
+        messenger_pumps=len(private_manager.outbound_pumps),
+    )
 
 
-async def _monitor():
-    global _tick
-    count = 0
-    while True:
+async def _monitor(recorder):
+    last_sample = 0.0
+    while recorder.active():
         await asyncio.sleep(1)
         now = time.monotonic()
-        lag = max(0, int((now - _tick - 1) * 1000))
-        _tick = now
-        count += 1
-        if count % 5 and lag < 1000:
-            continue
-        stages = Counter(t["stage"] for t in _active.values())
-        oldest = min((t for t in _active.values() if t["stage"] != "serving"),
-                     key=lambda t: t["since"], default=None)
-        try:
-            fields = _snapshot()
-        except Exception as exc:
-            fields = {"sample_error": type(exc).__name__}
-        if oldest:
-            fields.update(oldest=oldest["id"], waiting_ms=int((now - oldest["since"]) * 1000))
-        _emit("worker", lag_ms=lag, stages=dict(stages), dropped=_dropped, **_totals, **fields)
+        lag = max(0, int((now - recorder.tick - 1) * 1000))
+        recorder.tick = now
+        if now - last_sample >= 10 and recorder.active():
+            try:
+                recorder.emit("worker", lag_ms=lag, queue_dropped=recorder.dropped, **_snapshot())
+            except Exception:
+                pass
+            last_sample = now
 
 
 @asynccontextmanager
-async def recorder():
-    global _running, _tick
-    if os.getenv("PUBCHAT_RT_TRACE", "1") == "0":
+async def incident_recorder():
+    global _recorder
+    until = _configured_deadline()
+    if until is None:
         yield
         return
-    stop = threading.Event()
-    _tick = time.monotonic()
-    thread = threading.Thread(target=_writer, args=(stop,), name="rt-recorder", daemon=True)
-    thread.start()
-    _running = True
-    task = asyncio.create_task(_monitor())
-    _emit("start")
+    recorder = Recorder(until)
+    try:
+        recorder.thread.start()
+    except RuntimeError:
+        # Resource-limited worker must still start without optional diagnostics.
+        yield
+        return
+    _recorder = recorder
+    task = asyncio.create_task(_monitor(recorder))
     try:
         yield
     finally:
-        _running = False
+        _recorder = None
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
-        _emit("stop", dropped=_dropped)
-        stop.set()
-        await asyncio.to_thread(thread.join, 1)
+        recorder.stop.set()
+        await asyncio.to_thread(recorder.thread.join, 1)
+
+
+def export_records(lines, output, limit=MAX_EXPORT):
+    count = 0
+    for line in lines:
+        if count >= min(limit, MAX_EXPORT) or len(line) > MAX_LINE or not line.startswith(PREFIX):
+            continue
+        try:
+            row = json.loads(line[len(PREFIX):])
+        except (ValueError, RecursionError):
+            continue
+        if valid_record(row):
+            print(json.dumps(row, separators=(",", ":"), ensure_ascii=True), file=output)
+            count += 1
+    return count
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--export"]:
+        sys.exit("usage: realtime_trace.py --export")
+    if not export_records(sys.stdin, sys.stdout):
+        sys.exit("No valid PUBCHAT_RT_DIAG records in the bounded window.")

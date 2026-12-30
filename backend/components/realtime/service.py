@@ -12,8 +12,8 @@ from redis.asyncio import Redis
 
 from components.realtime.redis_client import RedisClientHandle, create_redis_client
 from settings import config
-from utils.logger import setup_logger
-from utils.realtime_trace import count_bus_event, link_ticket, trace_id
+from utils.logger import setup_logger, safe_exception
+from utils.realtime_trace import ticket_trace_id, link_ticket
 
 logger = setup_logger(__name__)
 
@@ -37,6 +37,8 @@ class RealtimeService:
     """
 
     CHANNEL = "pubchat:realtime:v2"
+    DISPATCH_SHARDS = 4
+    DISPATCH_QUEUE_SIZE = 64
 
     def __init__(self) -> None:
         self._redis: Optional[Redis] = None
@@ -44,6 +46,9 @@ class RealtimeService:
         self._listener_task: Optional[asyncio.Task] = None
         self._pubsub = None
         self._callbacks: list[RealtimeCallback] = []
+        self._callback_prepares: dict[RealtimeCallback, Callable[[dict], None]] = {}
+        self._dispatch_queues: dict[tuple[RealtimeCallback, int], asyncio.Queue] = {}
+        self._dispatch_tasks: dict[tuple[RealtimeCallback, int], asyncio.Task] = {}
         self._fallback_tickets: dict[str, dict] = {}
         self._fallback_connections: dict[str, dict] = {}
         self._fallback_rate_limits: dict[str, tuple[int, float]] = {}
@@ -62,9 +67,83 @@ class RealtimeService:
     def redis_mode(self) -> str | None:
         return self._redis_handle.mode if self._redis_handle else None
 
-    def register_callback(self, callback: RealtimeCallback) -> None:
+    def register_callback(self, callback: RealtimeCallback, *, prepare=None) -> None:
         if callback not in self._callbacks:
             self._callbacks.append(callback)
+        if prepare is not None:
+            self._callback_prepares[callback] = prepare
+
+    @staticmethod
+    def _dispatch_lane(event: dict) -> int:
+        kind = event.get("kind")
+        control = kind in {"room_control", "session_control", "account_control"}
+        scope = event.get("room_uid") or event.get("account_uid") or event.get("user_uid") or kind
+        shard = hash(str(scope)) % RealtimeService.DISPATCH_SHARDS
+        return shard + (RealtimeService.DISPATCH_SHARDS if control else 0)
+
+    def _prepare_dispatch(self, event: dict) -> None:
+        # Apply local access revocation before a slow control worker can wait
+        # on transport/Redis. Other callbacks still run if preparation fails.
+        for callback in tuple(self._callbacks):
+            prepare = self._callback_prepares.get(callback)
+            if prepare is not None:
+                try:
+                    prepare(event)
+                except Exception:
+                    safe_exception(logger, "Realtime callback preparation failed")
+
+    async def _enqueue_dispatch(self, event: dict) -> None:
+        self._prepare_dispatch(event)
+        lane = self._dispatch_lane(event)
+        full = []
+        for callback in tuple(self._callbacks):
+            key = (callback, lane)
+            if key not in self._dispatch_queues:
+                queue = asyncio.Queue(maxsize=self.DISPATCH_QUEUE_SIZE)
+                self._dispatch_queues[key] = queue
+                self._dispatch_tasks[key] = asyncio.create_task(
+                    self._run_dispatch_lane(callback, lane, queue),
+                    name="pubchat-realtime-dispatch",
+                )
+            queue = self._dispatch_queues[key]
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                full.append(queue)
+        if full:
+            # Preserve accepted events (including revocations) at saturation.
+            # Backpressure is explicit instead of creating unlimited tasks.
+            logger.warning("Realtime dispatch queue saturated: lanes=%s", len(full))
+            await asyncio.gather(*(queue.put(event) for queue in full))
+
+    async def _run_dispatch_lane(self, callback, lane: int, queue: asyncio.Queue) -> None:
+        while True:
+            event = await queue.get()
+            try:
+                if lane >= self.DISPATCH_SHARDS:
+                    # Control callbacks bound individual socket operations. Do
+                    # not drop remaining revocations with a whole-event timeout.
+                    await asyncio.create_task(callback(event))
+                else:
+                    await asyncio.wait_for(callback(event), timeout=max(0.1, config.REALTIME_SEND_TIMEOUT_SECONDS))
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                logger.warning("Realtime callback cancelled itself")
+            except asyncio.TimeoutError:
+                logger.warning("Realtime callback timed out: lane=%s", lane)
+            except Exception:
+                safe_exception(logger, "Realtime callback failed: lane=%s", lane)
+            finally:
+                queue.task_done()
+
+    async def _stop_dispatch_workers(self) -> None:
+        tasks = list(self._dispatch_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._dispatch_tasks.clear()
+        self._dispatch_queues.clear()
 
     async def start(self) -> None:
         if self._redis is not None or self._listener_task is not None:
@@ -78,7 +157,7 @@ class RealtimeService:
                     "Redis не настроен: realtime v2 работает в process-local DEBUG fallback"
                 )
                 return
-            logger.error("Некорректная Redis/realtime конфигурация: %s", exc)
+            logger.error("Некорректная Redis/realtime конфигурация: %s", type(exc).__name__)
             return
 
         if not config.redis_configured():
@@ -105,7 +184,7 @@ class RealtimeService:
                 except Exception:
                     pass
             await self._reset_redis()
-            logger.exception("Не удалось подключить realtime v2 к Redis: %s", exc)
+            safe_exception(logger, "Не удалось подключить realtime v2 к Redis")
             if not config.DEBUG:
                 logger.error("Production realtime операции будут отклоняться до восстановления Redis")
 
@@ -124,6 +203,8 @@ class RealtimeService:
             except asyncio.CancelledError:
                 pass
             self._listener_task = None
+
+        await self._stop_dispatch_workers()
 
         if self._pubsub:
             try:
@@ -172,7 +253,7 @@ class RealtimeService:
             await self._pubsub.subscribe(self.CHANNEL)
             return True
         except Exception:
-            logger.exception("Не удалось восстановить Redis PubSub subscription")
+            safe_exception(logger, "Не удалось восстановить Redis PubSub subscription")
             self._pubsub = None
             return False
 
@@ -193,10 +274,10 @@ class RealtimeService:
                         continue
                     try:
                         event = json.loads(message["data"])
-                        await self._dispatch(event)
-                        count_bus_event()
+                        if isinstance(event, dict):
+                            await self._enqueue_dispatch(event)
                     except Exception:
-                        logger.exception("Ошибка обработки Redis realtime event")
+                        safe_exception(logger, "Ошибка обработки Redis realtime event")
 
                 logger.warning("Redis realtime PubSub iterator завершился; восстанавливаем подписку")
                 if self._pubsub:
@@ -208,7 +289,7 @@ class RealtimeService:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Redis realtime listener потерял соединение; восстанавливаем подписку")
+                safe_exception(logger, "Redis realtime listener потерял соединение; восстанавливаем подписку")
                 if self._pubsub:
                     try:
                         await self._pubsub.aclose()
@@ -220,6 +301,9 @@ class RealtimeService:
             retry_delay = min(retry_delay * 2, 30.0)
 
     async def _dispatch(self, event: dict) -> None:
+        # Preserve the synchronous local DEBUG fallback (including recursive
+        # publish from callbacks); production uses the bounded listener lanes.
+        self._prepare_dispatch(event)
         if not self._callbacks:
             return
         results = await asyncio.gather(
@@ -228,7 +312,7 @@ class RealtimeService:
         )
         for result in results:
             if isinstance(result, Exception):
-                logger.error("Realtime callback завершился ошибкой: %s", result)
+                logger.error("Realtime callback завершился ошибкой: %s", type(result).__name__)
 
     async def publish(self, event: dict) -> None:
         event.setdefault("protocol", 2)
@@ -237,7 +321,7 @@ class RealtimeService:
                 await self._redis.publish(self.CHANNEL, json.dumps(event, default=str))
                 return
             except Exception as exc:
-                logger.exception("Redis publish failed: %s", exc)
+                safe_exception(logger, "Redis publish failed")
                 if not config.DEBUG:
                     raise RealtimeUnavailable("Redis realtime delivery is unavailable") from exc
         if not config.DEBUG:
@@ -287,8 +371,8 @@ class RealtimeService:
             "device_uid": str(device_uid) if device_uid else None,
             "expires_at": time.time() + ttl,
         }
-        if request_id := trace_id():
-            payload["_trace"] = request_id
+        if attempt_id := ticket_trace_id():
+            payload["_incident_trace"] = attempt_id
         key = self._ticket_key(raw_ticket)
 
         if self._redis:
@@ -328,7 +412,7 @@ class RealtimeService:
         expected_resource = str(resource_uid) if resource_uid else None
         if payload.get("resource_uid") != expected_resource:
             return None
-        link_ticket(payload.pop("_trace", None))
+        link_ticket(payload.pop("_incident_trace", None))
         return payload
 
     def _purge_fallback_tickets(self) -> None:

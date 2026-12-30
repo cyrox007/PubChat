@@ -3,6 +3,8 @@ import os
 import unittest
 from tests.test_realtime_database_lifetime import RealtimeDatabasePoolIntegrationTests  # noqa: F401
 
+from tests.test_identity_registration_postgres_integration import RegistrationPostgresIntegrationTests  # noqa: F401
+
 from sqlalchemy import text
 
 from components.model_registry import ensure_models_registered

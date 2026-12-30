@@ -8,7 +8,7 @@
   min-height: 0;
 }
 
-.conversation-area > .message-stream {
+.conversation-area > .message-viewport {
   grid-column: 1;
   grid-row: 1;
   min-height: 0;

@@ -3,6 +3,8 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
+import { clearConversationDrafts } from '@/utils/conversationDrafts';
+import { useMobileChatViewport } from '@/composables/useMobileChatViewport';
 import HeaderComponent from './components/HeaderComponent/index.vue';
 import CallOverlay from '@/components/Calls/CallOverlay.vue';
 import MessageNotifications from './components/Notifications/MessageNotifications.vue';
@@ -34,6 +36,10 @@ const TRANSIENT_BOOTSTRAP_STATUSES = new Set([502, 503, 504]);
 // Guest auth pages need a full-bleed background; the app content container
 // is intentionally constrained for authenticated routes only.
 const isGuestAuthPage = computed(() => route.name === 'login' || route.name === 'registration');
+const conversationMode = computed(() => SPACE_CONTEXT_ROUTES.has(String(route.name || '')) || route.name === 'messenger');
+const conversationDetail = computed(() => route.name === 'space' || (route.name === 'messenger' && Boolean(store.getters['messenger/getActiveDialog'])));
+useMobileChatViewport(conversationMode);
+watch(() => store.getters.isAuth ? store.getters.getAccount?.uid : null, (next, previous) => { if (next !== previous) { clearConversationDrafts(); store.commit('messenger/RESET_DIALOG_INDEX'); } }, { flush: 'sync' });
 const spaceContextUid = computed(() => {
 	if (!SPACE_CONTEXT_ROUTES.has(String(route.name || ''))) return '';
 	return String(route.params.uid || '');
@@ -241,6 +247,7 @@ const handleVisibilityChange = () => {
         return;
     }
     if (document.visibilityState === 'visible') {
+        networkOnline.value = navigator.onLine;
         const backgroundDuration = tabHiddenSince ? Date.now() - tabHiddenSince : 0;
         tabHiddenSince = null;
         reconnectAfterWake(backgroundDuration >= IOS_WAKE_RECONNECT_AFTER_MS).catch(() => {});
@@ -248,6 +255,7 @@ const handleVisibilityChange = () => {
 };
 
 const handlePageShow = (event) => {
+    networkOnline.value = navigator.onLine;
     if (event.persisted) reconnectAfterWake(true).catch(() => {});
 };
 
@@ -303,11 +311,11 @@ watch(() => store.getters.isAuth, (isAuthenticated, wasAuthenticated) => {
 </script>
 
 <template>
-	<div class="app-shell" :class="{ 'app-shell--auth': isGuestAuthPage }">
+	<div class="app-shell" :class="{ 'app-shell--auth': isGuestAuthPage, 'app-shell--conversation': conversationMode, 'app-shell--detail': conversationDetail }">
 		<MessageNotifications />
 		<CallOverlay />
 		<HeaderComponent />
-		<PwaInstallPrompt />
+		<PwaInstallPrompt :allow-prompt="!conversationMode" />
 		<PwaUpdateNotice />
 
 		<Transition name="route-progress">

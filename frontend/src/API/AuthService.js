@@ -5,12 +5,12 @@ export default class AuthService {
 		return $api.post('/identity/v2/register', data);
 	}
 
-	static async handleAvailability(handle, signal) {
-		return $api.get('/identity/v2/handle-availability', { params: { handle }, signal });
+	static async registrationPolicy(signal) {
+		return $api.get('/service/version', { signal });
 	}
 
-	static async emailAvailability(email, signal) {
-		return $api.post('/identity/v2/email-availability', { email }, { signal });
+	static async handleAvailability(handle, signal) {
+		return $api.get('/identity/v2/handle-availability', { params: { handle }, signal });
 	}
 
 	static async login(data) {

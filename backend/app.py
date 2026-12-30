@@ -8,18 +8,18 @@ from fastapi.staticfiles import StaticFiles
 from components.realtime import realtime_service
 from middlewares import csrf_middleware, error_handling_middleware, http_observability_middleware, security_headers_middleware
 from settings import config
-from utils.realtime_trace import RealtimeTrace, recorder
 from utils.version import PROJECT_VERSION
+from utils.realtime_trace import RealtimeTrace, incident_recorder
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with recorder():
-        await realtime_service.start()
-        try:
+    await realtime_service.start()
+    try:
+        async with incident_recorder():
             yield
-        finally:
-            await realtime_service.stop()
+    finally:
+        await realtime_service.stop()
 
 
 def create_app() -> FastAPI:

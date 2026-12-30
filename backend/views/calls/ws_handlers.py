@@ -9,7 +9,7 @@ from components.decorators.db import get_realtime_session, release_realtime_sess
 from components.moderation.policy import assert_allowed
 from components.realtime import realtime_service
 from socket_manager import call_manager
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 from views.messenger.ws_handlers import _dm_allowed
 from views.calls.pending_offers import save_pending_offer, clear_pending_offer
 from views.calls.call_wakeup import wake_android_recipient
@@ -184,7 +184,7 @@ async def handle_call_connection(websocket: WebSocket, user: dict, db_session: A
         logger.info("Call signaling disconnected: user=%s", user_uid)
     except Exception:
         # Never log SDP, ICE candidates or arbitrary signaling payloads here.
-        logger.exception("Call signaling failed: user=%s", user_uid)
+        safe_exception(logger, "Call signaling failed: user=%s", user_uid)
         try:
             await websocket.close(code=1011, reason="Call signaling error")
         except Exception:

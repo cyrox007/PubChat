@@ -1,0 +1,62 @@
+.message-viewport {
+  position: relative; display: flex; flex: 1 1 0%; flex-direction: column;
+  min-height: 0; min-width: 0;
+}
+.message-viewport > .message-stream, .message-viewport > .dm-stream {
+  scroll-behavior: auto; overscroll-behavior: contain;
+}
+/* Native anchoring would fight the bottom-follow policy during reflow.
+   Readers who move up retain native anchoring. */
+.message-viewport > .message-stream--pinned { overflow-anchor: none; }
+.jump-latest {
+  position: absolute; inset-inline-end: .6rem; bottom: .6rem; z-index: 3;
+  color: var(--ui-primary); background: var(--ui-surface-raised);
+  border: 1px solid var(--ui-border); border-radius: var(--ui-radius-lg);
+  padding: .5rem .75rem; box-shadow: var(--ui-shadow-lg); cursor: pointer;
+}
+@media (max-width: 720px) {
+  html.pubchat-chat-viewport, html.pubchat-chat-viewport body {
+    overflow: hidden; overscroll-behavior: none; background: var(--ui-bg);
+  }
+  html.pubchat-chat-viewport .app-shell--conversation {
+    position: fixed; inset-inline: 0; top: var(--pubchat-visual-top, 0px);
+    height: var(--pubchat-visual-height, 100dvh); min-height: 0;
+    display: flex; flex-direction: column; overflow: hidden; padding: 0;
+    background: var(--ui-bg);
+  }
+  .app-shell--conversation > .app-topbar {
+    flex: 0 0 auto; padding-top: env(safe-area-inset-top);
+  }
+  .app-shell--conversation > .connection-notice { flex: 0 0 auto; }
+  html.pubchat-chat-viewport .app-shell--conversation > .app-content,
+  html.pubchat-chat-viewport .app-shell--conversation > .app-content > .route-view-frame {
+    display: flex; flex: 1 1 0%; flex-direction: column; min-height: 0;
+    width: 100%; max-width: none; margin: 0; padding: 0; overflow: hidden;
+  }
+  /* Route animation previously translated the entire chat by 7px while
+     bottom navigation stayed fixed. Retain opacity but never move a chat. */
+  .app-shell--conversation .route-view-frame.ui-route-enter-from,
+  .app-shell--conversation .route-view-frame.ui-route-leave-to {
+    transform: none;
+  }
+  html.pubchat-chat-viewport .app-shell--conversation > .app-content > .route-view-frame > :is(.space-shell, .dm-shell) {
+    flex: 1 1 0%; min-height: 0; width: 100%; height: auto !important; margin: 0;
+    max-height: 100%; box-sizing: border-box; overflow: hidden;
+  }
+  .app-shell--conversation :is(.space-main, .conversation-area, .dm-conversation) {
+    min-height: 0; min-width: 0; overflow: hidden;
+  }
+  /* Space no longer stacks separate guessed grid row heights on mobile.
+     Both conversations reserve the exact header/composer sizes in a column. */
+  .app-shell--conversation .conversation-area {
+    display: flex !important; flex-direction: column; flex: 1 1 0%;
+  }
+  .app-shell--conversation :is(.space-header, .dm-conversation__header, .composer, .composer-state) {
+    flex-shrink: 0;
+  }
+  html.pubchat-chat-viewport .app-shell--conversation > .mobile-nav {
+    position: static; order: 10; flex-shrink: 0; margin: 0; width: 100%;
+    background: var(--ui-surface);
+  }
+  html.pubchat-chat-keyboard .app-shell--conversation > .mobile-nav { display: none; }
+}

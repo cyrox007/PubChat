@@ -16,22 +16,22 @@ def get_session(func, *, lazy=False):
             return response
         except HTTPException as http_exc:
             await db_session.rollback()
-            logger.warning(f"HTTP exception: {http_exc.detail}")
+            logger.warning("HTTP exception: status=%s", http_exc.status_code)
             raise http_exc
         except Exception as e:
             await db_session.rollback()
-            logger.error(f"Database error: {str(e)}")
+            logger.error("Database error: %s", type(e).__name__)
             if "websocket" in kwargs:
                 try:
                     await kwargs["websocket"].close(code=1011, reason="Internal error")
                 except Exception as ws_err:
-                    logger.error(f"WebSocket close error: {ws_err}")
+                    logger.error("WebSocket close error: %s", type(ws_err).__name__)
             raise HTTPException(
                 status_code=500,
                 detail="Internal server error"
             )
         finally:
-            await db_session.close()
+            await Database.close_session(db_session)
     return _wrapper
 
 
@@ -46,5 +46,7 @@ async def release_realtime_session(db_session):
     AsyncSession.close returns its connection to the pool and resets the session;
     the same session object can acquire a connection for the next frame.
     """
-    await db_session.commit()
-    await db_session.close()
+    try:
+        await db_session.commit()
+    finally:
+        await Database.close_session(db_session)

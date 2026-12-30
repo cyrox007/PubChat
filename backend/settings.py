@@ -37,6 +37,11 @@ class Config:
             return f"{protocol}{address}"
         return f"{protocol}{address}:{port}"
 
+    # Stage verifier-first rolling deployment before enabling new writes.
+    PASSWORD_HASH_WRITE_SCHEME = os.getenv('PASSWORD_HASH_WRITE_SCHEME', 'bcrypt').strip().lower()
+    if PASSWORD_HASH_WRITE_SCHEME not in {'bcrypt', 'bcrypt_sha256'}:
+        raise ValueError('Unsupported PASSWORD_HASH_WRITE_SCHEME')
+
     # Database
     DB_HOST = os.getenv("DB_HOST", "localhost")
     DB_PORT = os.getenv("DB_PORT", "5432")
@@ -93,6 +98,7 @@ class Config:
 
     REALTIME_TICKET_TTL_SECONDS = int(os.getenv("REALTIME_TICKET_TTL_SECONDS", "30"))
     REALTIME_AUTH_TIMEOUT_SECONDS = int(os.getenv("REALTIME_AUTH_TIMEOUT_SECONDS", "8"))
+    REALTIME_INIT_TIMEOUT_SECONDS = max(0.1, float(os.getenv("REALTIME_INIT_TIMEOUT_SECONDS", "8")))
     REALTIME_PRESENCE_TTL_SECONDS = int(os.getenv("REALTIME_PRESENCE_TTL_SECONDS", "90"))
     REALTIME_HEARTBEAT_SECONDS = int(os.getenv("REALTIME_HEARTBEAT_SECONDS", "25"))
     REALTIME_SEND_TIMEOUT_SECONDS = float(os.getenv("REALTIME_SEND_TIMEOUT_SECONDS", "5"))

@@ -1,56 +1,58 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
+const props = defineProps({ allowPrompt: { type: Boolean, default: true } });
 const installEvent = ref(null);
 const dismissed = ref(false);
 const installed = ref(false);
-
-const isStandalone = () => (
-	window.matchMedia?.('(display-mode: standalone)').matches
-	|| window.navigator.standalone === true
-);
-
-const canInstall = computed(() => (
-	Boolean(installEvent.value)
-	&& !dismissed.value
-	&& !installed.value
-	&& !isStandalone()
-));
-
+const manual = ref(false);
+const standaloneQuery = window.matchMedia?.('(display-mode: standalone)');
+const isStandalone = () => standaloneQuery?.matches || window.navigator.standalone === true;
+const standalone = ref(isStandalone());
+const isIosSafari = () => {
+    const { userAgent, platform, maxTouchPoints } = navigator;
+    const ios = /iPhone|iPad|iPod/.test(userAgent) || (platform === 'MacIntel' && maxTouchPoints > 1);
+    return ios && /Safari/.test(userAgent) && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(userAgent);
+};
+const iosManual = ref(isIosSafari());
+const storageKey = 'pubchat:pwa-install-dismissed';
+const canInstall = computed(() => props.allowPrompt && !dismissed.value && !installed.value
+    && !standalone.value && (Boolean(installEvent.value) || iosManual.value));
+const updateStandalone = () => { standalone.value = isStandalone(); };
 const handleBeforeInstall = (event) => {
-	event.preventDefault();
-	if (sessionStorage.getItem('pubchat:pwa-install-dismissed') === '1') return;
-	installEvent.value = event;
+    event.preventDefault();
+    if (!dismissed.value) installEvent.value = event;
 };
-
 const handleInstalled = () => {
-	installed.value = true;
-	installEvent.value = null;
+    installed.value = true;
+    installEvent.value = null;
 };
-
 const install = async () => {
-	const event = installEvent.value;
-	if (!event) return;
-
-	await event.prompt();
-	const choice = await event.userChoice;
-	installEvent.value = null;
-	if (choice?.outcome === 'accepted') installed.value = true;
+    const event = installEvent.value;
+    if (!event) { manual.value = !manual.value; return; }
+    try {
+        await event.prompt();
+        const choice = await event.userChoice;
+        if (choice?.outcome === 'accepted') installed.value = true;
+    } catch { /* The browser may have revoked the prompt. */ }
+    finally { installEvent.value = null; }
 };
-
 const dismiss = () => {
-	dismissed.value = true;
-	sessionStorage.setItem('pubchat:pwa-install-dismissed', '1');
+    dismissed.value = true;
+    try { (iosManual.value ? localStorage : sessionStorage).setItem(storageKey, '1'); } catch {}
 };
-
 onMounted(() => {
-	window.addEventListener('beforeinstallprompt', handleBeforeInstall);
-	window.addEventListener('appinstalled', handleInstalled);
+    try { dismissed.value = (iosManual.value ? localStorage : sessionStorage).getItem(storageKey) === '1'; } catch {}
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleInstalled);
+    window.addEventListener('pageshow', updateStandalone);
+    standaloneQuery?.addEventListener?.('change', updateStandalone);
 });
-
 onUnmounted(() => {
-	window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
-	window.removeEventListener('appinstalled', handleInstalled);
+    window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.removeEventListener('appinstalled', handleInstalled);
+    window.removeEventListener('pageshow', updateStandalone);
+    standaloneQuery?.removeEventListener?.('change', updateStandalone);
 });
 </script>
 
@@ -60,9 +62,10 @@ onUnmounted(() => {
 		<div class="install-prompt__copy">
 			<strong id="pubchat-install-title">PubChat можно установить</strong>
 			<span>Откроется как отдельное приложение, без лишней вкладки браузера.</span>
+			<span v-if="manual" role="status">В Safari нажмите «Поделиться» → «На экран Домой» → «Добавить».</span>
 		</div>
 		<div class="install-prompt__actions">
-			<button class="ui-button" type="button" @click="install">Установить</button>
+			<button class="ui-button" type="button" @click="install">{{ installEvent ? 'Установить' : 'Как установить' }}</button>
 			<button class="ui-button ui-button--ghost" type="button" @click="dismiss">Не сейчас</button>
 		</div>
 	</aside>
@@ -104,7 +107,7 @@ onUnmounted(() => {
 }
 .ui-button--ghost { border: 1px solid var(--ui-border); background: transparent; color: var(--ui-text-muted); }
 @media (max-width: 720px) {
-	.install-prompt { right: .6rem; bottom: 5.35rem; width: calc(100vw - 1.2rem); }
+	.install-prompt { right: .6rem; bottom: calc(5.35rem + env(safe-area-inset-bottom)); width: calc(100vw - 1.2rem); }
 	.install-prompt__actions { display: grid; grid-template-columns: 1fr 1fr; }
 }
 </style>

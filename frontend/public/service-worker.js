@@ -1,93 +1,83 @@
-const SHELL_CACHE = 'pubchat-shell-v1';
-const RUNTIME_CACHE = 'pubchat-runtime-v1';
-
-const SHELL_URLS = [
-  '/',
-  '/index.html',
-  '/favicons/site.webmanifest',
-  '/favicons/favicon-32x32.png',
-  '/favicons/android-chrome-192x192.png',
-  '/favicons/android-chrome-512x512.png',
-];
-
+const SHELL_CACHE = 'pubchat-shell-v3';
+const RUNTIME_CACHE = 'pubchat-runtime-v3';
+const OFFLINE_URL = '/offline.html';
 const STATIC_DESTINATIONS = new Set(['script', 'style', 'font', 'image']);
-
-const isStaticAsset = (request, url) => {
-  if (!STATIC_DESTINATIONS.has(request.destination)) return false;
-  return url.pathname.startsWith('/assets/')
-    || url.pathname.startsWith('/favicons/')
-    || url.pathname === '/favicon.ico';
-};
-
+const isStaticAsset = (request, url) => (
+  STATIC_DESTINATIONS.has(request.destination)
+  && !url.search && !request.headers.has('authorization')
+  && /^\/assets\/[A-Za-z0-9_./-]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/.test(url.pathname)
+);
+const isAppNavigation = (url) => (
+  ['/', '/login', '/registration', '/messenger', '/profile', '/people', '/friends', '/invitations', '/notifications', '/safety', '/settings/devices', '/safety/restricted', '/persona-style', '/achievements'].includes(url.pathname)
+  || /^\/profile\/[^/]+$/.test(url.pathname)
+  || /^\/spaces\/[^/]+(?:\/(?:community|life|support|moderation))?$/.test(url.pathname)
+);
 const safePushUrl = (value) => {
   if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) return '/messenger';
   return value;
 };
-
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_URLS))
-      .then(() => self.skipWaiting()),
-  );
+  event.waitUntil((async () => {
+    // A misconfigured static server may return the SPA index for a missing
+    // file. Never cache that response as the neutral offline screen.
+    const response = await fetch(new URL(OFFLINE_URL, self.location.origin), {
+      credentials: 'omit', cache: 'no-store', redirect: 'error',
+    });
+    const text = await response.text();
+    if (!response.ok || response.redirected
+      || !response.headers.get('content-type')?.includes('text/html')
+      || !text.includes('data-pubchat-offline="v1"')) {
+      throw new Error('Public offline document is unavailable');
+    }
+    const cache = await caches.open(SHELL_CACHE);
+    await cache.put(OFFLINE_URL, new Response(text, {
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    }));
+    await self.skipWaiting();
+  })());
 });
-
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((key) => key.startsWith('pubchat-') && ![SHELL_CACHE, RUNTIME_CACHE].includes(key))
-          .map((key) => caches.delete(key)),
-      ))
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys
+    .filter(key => key.startsWith('pubchat-') && ![SHELL_CACHE, RUNTIME_CACHE].includes(key))
+    .map(key => caches.delete(key)))).then(() => self.clients.claim()));
 });
-
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
-
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Navigation gets network-first semantics. The cached index is only an offline
-  // application shell; auth/API state is never persisted by this worker.
+  // Never store a navigation response (including a login or personalized page).
+  // Only known SPA routes can use the dedicated neutral offline document.
   if (request.mode === 'navigate') {
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response.ok && response.headers.get('content-type')?.includes('text/html')) {
-            const clone = response.clone();
-            caches.open(SHELL_CACHE).then((cache) => cache.put('/index.html', clone));
-          }
-          return response;
-        })
-        .catch(async () => (
-          (await caches.match('/index.html'))
-          || (await caches.match('/'))
-          || Response.error()
-        )),
-    );
+    if (!isAppNavigation(url)) return;
+    event.respondWith(fetch(request, { cache: 'no-store' }).catch(async () => {
+      const offline = await caches.match(OFFLINE_URL, { cacheName: SHELL_CACHE });
+      return offline ? new Response(await offline.text(), {
+        status: 503,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      }) : Response.error();
+    }));
     return;
   }
-
-  // Only static browser resources are cached. fetch/XHR/API requests have an
-  // empty destination and intentionally bypass the service worker cache.
   if (!isStaticAsset(request, url)) return;
-
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const network = fetch(request).then((response) => {
-        if (response.ok) {
-          const clone = response.clone();
-          caches.open(RUNTIME_CACHE).then((cache) => cache.put(request, clone));
-        }
-        return response;
-      });
-      return cached || network;
-    }),
-  );
+  event.respondWith((async () => {
+    const cache = await caches.open(RUNTIME_CACHE);
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    const response = await fetch(request);
+    const policy = response.headers.get('cache-control') || '';
+    const contentType = response.headers.get('content-type') || '';
+    if (response.ok && !response.redirected && !/private|no-store/i.test(policy)
+      && !contentType.includes('text/html')) {
+      try {
+        await cache.put(request, response.clone());
+        const keys = await cache.keys();
+        await Promise.all(keys.slice(0, Math.max(0, keys.length - 96)).map(key => cache.delete(key)));
+      } catch { /* Offline optimization must not block a live network response. */ }
+    }
+    return response;
+  })());
 });
 
 self.addEventListener('push', (event) => {

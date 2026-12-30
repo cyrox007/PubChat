@@ -3,7 +3,6 @@
 		<aside class="dm-list" aria-label="Личные разговоры">
 			<header class="dm-list__header">
 				<div>
-					<span class="dm-eyebrow">Личные разговоры</span>
 					<h1>Сообщения</h1>
 				</div>
 				<span class="connection-chip" :class="`connection-chip--${connectionState}`" role="status">
@@ -14,17 +13,22 @@
 
 			<label class="dm-search">
 				<i class="fas fa-magnifying-glass" aria-hidden="true"></i>
-				<input v-model.trim="searchQuery" type="search" placeholder="Найти среди разговоров" :disabled="dialogsLoading" />
+				<input v-model.trim="searchQuery" type="search" aria-label="Поиск по чатам" placeholder="Поиск по чатам" :disabled="dialogsLoading" />
 			</label>
 
-			<div v-if="realtimeNotice" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
+			<div class="dialog-filter" role="group" aria-label="Фильтр разговоров">
+				<button type="button" :aria-pressed="!unreadOnly" @click="unreadOnly = false">Все</button>
+				<button type="button" :aria-pressed="unreadOnly" @click="unreadOnly = true">Непрочитанные</button>
+			</div>
+
+			<div v-if="realtimeNotice && !activeDialog" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
 				<i class="fas fa-circle-info" aria-hidden="true"></i>
 				<span>{{ realtimeNotice.message }}</span>
 			</div>
 
-			<div class="conversation-list" :aria-busy="dialogsLoading ? 'true' : 'false'">
+			<div ref="conversationList" class="conversation-list" :aria-busy="dialogsLoading ? 'true' : 'false'">
 				<Transition name="ui-state" mode="out-in">
-					<div v-if="dialogsLoading" key="loading" class="conversation-skeleton" role="status" aria-live="polite">
+					<div v-if="dialogsLoading && !dialogs.length" key="loading" class="conversation-skeleton" role="status" aria-live="polite">
 						<span class="conversation-skeleton__label">Загружаем разговоры…</span>
 						<div v-for="index in 5" :key="index" class="conversation-skeleton__row" aria-hidden="true">
 							<span class="conversation-skeleton__avatar ui-skeleton"></span>
@@ -35,7 +39,7 @@
 						</div>
 					</div>
 
-					<div v-else-if="dialogsError" key="error" class="conversation-empty conversation-empty--error" role="alert">
+					<div v-else-if="dialogsError && !dialogs.length" key="error" class="conversation-empty conversation-empty--error" role="alert">
 						<div class="conversation-empty__icon" aria-hidden="true"><i class="fas fa-triangle-exclamation"></i></div>
 						<strong>Не удалось загрузить разговоры</strong>
 						<span>{{ dialogsError }}</span>
@@ -48,6 +52,7 @@
 							:key="dialog.partner_id"
 							type="button"
 							class="conversation-card"
+							:data-peer="dialog.partner_id" :aria-current="isActiveDialog(dialog.partner_id) ? 'true' : undefined"
 							:class="{ 'conversation-card--active': isActiveDialog(dialog.partner_id) }"
 							@click="openConversation(dialog.partner_id)"
 						>
@@ -67,8 +72,8 @@
 
 						<div v-if="!filteredDialogs.length" class="conversation-empty">
 							<div class="conversation-empty__icon" aria-hidden="true"><i class="fas fa-message"></i></div>
-							<strong>{{ searchQuery ? 'Ничего не найдено' : 'Здесь появятся ваши разговоры' }}</strong>
-							<span v-if="!searchQuery">Личное общение в PubChat начинается из профиля или общего пространства.</span>
+							<strong>{{ searchQuery ? 'Ничего не найдено' : unreadOnly ? 'Нет непрочитанных разговоров' : 'Здесь появятся ваши разговоры' }}</strong>
+							<span v-if="!searchQuery && !unreadOnly">Личное общение в PubChat начинается из профиля или общего пространства.</span>
 						</div>
 					</div>
 				</Transition>
@@ -92,9 +97,16 @@
 							<small>{{ isOnline(activeDialog) ? 'Сейчас в PubChat' : 'Не в сети' }}</small>
 						</span>
 					</RouterLink>
+					<CallLauncher />
 				</header>
 
-				<div ref="messagesContainer" class="dm-stream" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
+				<div class="dm-privacy" aria-label="Защита разговора">
+					<ConversationEncryptionControl :key="`mode:${activeDialog}`" />
+					<MessengerSecurityPanel :key="`keys:${activeDialog}`" />
+				</div>
+
+				<div class="message-viewport">
+				<div ref="messagesContainer" tabindex="0" @scroll.passive="onScroll" class="dm-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="История личного разговора" :aria-busy="conversationLoadingUid === activeDialog ? 'true' : 'false'">
 					<div v-if="conversationLoadingUid === activeDialog" class="dm-stream__loading" role="status" aria-live="polite">
 						<span>Загружаем историю…</span>
 						<div class="message-skeleton message-skeleton--left ui-skeleton" aria-hidden="true"></div>
@@ -125,15 +137,20 @@
 						/>
 					</template>
 				</div>
+				<button v-if="!pinned" class="jump-latest" type="button" @click="scrollToLatest">{{ hasNew ? 'Новые сообщения ↓' : 'К последним ↓' }}</button>
+				</div>
 
-				<div v-if="!isRealtimeReady" class="composer-state" role="status">
+				<div v-if="realtimeNotice" class="dm-inline-notice" :class="`dm-inline-notice--${realtimeNotice.type}`" role="status">
+                    <i class="fas fa-circle-info" aria-hidden="true"></i><span>{{ realtimeNotice.message }}</span>
+                </div>
+                <div v-if="!isRealtimeReady" class="composer-state" role="status">
 					<span v-if="connectionState === 'offline'">Нет сети. История останется на экране, связь восстановится автоматически.</span>
 					<span v-else>Восстанавливаем личные сообщения…</span>
 				</div>
 
 				<MessageComposer
-					ref="messageComposer"
-					@send-message="handleSendMessage"
+					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
+					:send-message="handleSendMessage" :delivery-messages="getConversation(activeDialog)" :sender-uid="currentUser.uid"
 					:isDisabled="!isRealtimeReady"
 				/>
 			</template>
@@ -154,15 +171,24 @@ import { useStore } from 'vuex';
 import DOMPurify from 'dompurify';
 import { v4 as uuidv4 } from 'uuid';
 
-import MessengerService from '@/API/MessengerService';
+import { useConversationScroll } from '@/composables/useConversationScroll';
+import CallLauncher from '@/components/Calls/CallLauncher.vue';
+import ConversationEncryptionControl from '@/components/Messenger/ConversationEncryptionControl.vue';
+import MessengerSecurityPanel from '@/components/Messenger/MessengerSecurityPanel.vue';
+import { conversationDraftKey } from '@/utils/conversationDrafts';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
 import MessageComposer from '@/components/MessageComposer/index.vue';
 import PrivateMessage from '@/components/Message/PrivateMessage.vue';
 
 const store = useStore();
 const searchQuery = ref('');
+const unreadOnly = ref(false);
+const conversationList = ref(null);
+let listScrollTop = 0;
 const messagesContainer = ref(null);
 const observerTargets = ref([]);
-const dialogs = ref([]);
+const dialogs = computed(() => store.getters['messenger/getDialogs']);
+const subscribedPeers = new Set();
 const dialogsLoading = ref(true);
 const dialogsError = ref('');
 const conversationLoadingUid = ref(null);
@@ -173,6 +199,7 @@ let intersectionObserver = null;
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
 const currentUser = computed(() => store.getters.getUser || {});
 const activeDialog = computed(() => store.getters['messenger/getActiveDialog']);
+const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'dm', activeDialog.value));
 const connectionState = computed(() => store.getters['messenger/getConnectionState']);
 const realtimeNotice = computed(() => store.getters['messenger/getRealtimeNotice']);
 const isRealtimeReady = computed(() => connectionState.value === 'connected');
@@ -184,8 +211,9 @@ const activeDialogUser = computed(() => {
 
 const filteredDialogs = computed(() => {
 	const query = searchQuery.value.toLocaleLowerCase();
-	if (!query) return dialogs.value;
 	return dialogs.value.filter((dialog) => {
+		if (unreadOnly.value && !Number(dialog.unread_count || 0)) return false;
+		if (!query) return true;
 		const name = dialog.partner?.display_name || dialog.partner?.username || '';
 		return name.toLocaleLowerCase().includes(query);
 	});
@@ -209,9 +237,11 @@ const avatarFallback = (name = '?') => String(name || '?').slice(0, 1).toUpperCa
 const isOnline = (userId) => store.getters['messenger/isUserOnline'](userId);
 const isActiveDialog = (userId) => activeDialog.value === userId;
 const getConversation = (userId) => store.getters['messenger/getConversation'](userId);
+const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messagesContainer, () => activeDialog.value, () => getConversation(activeDialog.value));
 
 const openConversation = async (userId) => {
 	if (!userId) return;
+	if (!activeDialog.value && conversationList.value) listScrollTop = conversationList.value.scrollTop;
 	conversationLoadingUid.value = userId;
 	conversationError.value = '';
 	await store.dispatch('messenger/setActiveDialog', userId);
@@ -230,10 +260,17 @@ const openConversation = async (userId) => {
 	}
 };
 
-const closeConversation = () => {
+const closeConversation = async () => {
+	const peer = activeDialog.value;
 	conversationLoadingUid.value = null;
 	conversationError.value = '';
-	store.dispatch('messenger/setActiveDialog', null);
+	await store.dispatch('messenger/setActiveDialog', null);
+	await nextTick();
+	if (conversationList.value) {
+		conversationList.value.scrollTop = listScrollTop;
+		const card = [...conversationList.value.querySelectorAll('[data-peer]')].find(el => el.dataset.peer === peer);
+		(card || conversationList.value.closest('.dm-list')?.querySelector('.dm-search input'))?.focus({ preventScroll: true });
+	}
 };
 
 const markMessageAsRead = (messageId) => store.dispatch('messenger/markMessageAsRead', messageId);
@@ -263,10 +300,33 @@ const setupIntersectionObserver = () => {
 	observerTargets.value.forEach((target) => intersectionObserver.observe(target));
 };
 
+const runDmAttempt = (frontId, scope, send) => {
+    const peer = scope.target;
+    const readRows = () => store.getters['messenger/getConversation'](peer);
+    return runMessageAttempt(store, scope, frontId, async () => {
+        if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed:true };
+        if (!isRealtimeReady.value || String(activeDialog.value) !== String(peer)
+            || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+        try {
+            const result = await send(readRows);
+            // Protected HTTP sends only return encrypted:true after the
+            // store has confirmed each canonical server message.
+            if (result?.encrypted) return { confirmed:true };
+            await nextTick();
+            if (activeDialog.value === peer) scrollToLatest();
+            return await waitForMessageConfirmation(store, readRows, scope, frontId);
+        } catch (error) {
+            if (error?.timedOut) store.commit('messenger/SET_PENDING_STATUS', { userId:peer, frontId, status:'uncertain' });
+            throw error;
+        }
+    });
+};
 const handleRetryMessage = async (frontId) => {
-    if (!activeDialog.value) return;
+    if (!activeDialog.value || messageComposer.value?.retryFrontId(frontId)) return;
+    const peer = activeDialog.value;
+    const scope = { surface:'dm', target:peer, senderUid:currentUser.value.uid };
     try {
-        await store.dispatch('messenger/retryPrivateMessage', { peerUid: activeDialog.value, frontId });
+        await runDmAttempt(frontId, scope, () => store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId }));
     } catch (error) {
         store.commit('messenger/SET_REALTIME_NOTICE', {
             type: 'warning', message: error.message || 'Не удалось повторить отправку.',
@@ -274,63 +334,52 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData) => {
-	if (!isRealtimeReady.value || !activeDialog.value) return;
-	const rawContent = messageData.content || '';
-	if (!rawContent.trim() && !messageData.media_metadata?.files?.length && !messageData.media_metadata?.voice) return;
-
-	const sanitizedContent = DOMPurify.sanitize(rawContent);
-	try {
-        await store.dispatch('messenger/sendPrivateMessage', {
-		frontId: uuidv4(),
-		content: sanitizedContent,
-		content_type: messageData.content_type,
-		media_metadata: messageData.media_metadata,
-		sender: {
-			uid: currentUser.value.uid,
-			name: currentUser.value.display_name || currentUser.value.username,
-			avatar: currentUser.value.avatar,
-		},
-		receiver_uid: activeDialog.value,
-		reply_to_uid: messageData.reply_to_uid,
-		status: 'sending',
-	    });
-    } catch (error) {
-        store.commit('messenger/SET_REALTIME_NOTICE', {
-            type: 'warning', message: error.message || 'Сообщение не отправлено.',
+const handleSendMessage = (messageData, retry, scope) => {
+    const peer = scope.target;
+    const frontId = messageData.frontId;
+    return runDmAttempt(frontId, scope, readRows => {
+        if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
+            return store.dispatch('messenger/retryPrivateMessage', { peerUid:peer, frontId });
+        }
+        return store.dispatch('messenger/sendPrivateMessage', {
+            frontId, attachmentFrontIds:messageData.attachmentFrontIds,
+            content: DOMPurify.sanitize(messageData.content || ''),
+            content_type: messageData.content_type, media_metadata: messageData.media_metadata,
+            sender: { uid:scope.senderUid, name:currentUser.value.display_name || currentUser.value.username, avatar:currentUser.value.avatar },
+            receiver_uid:peer, reply_to_uid:messageData.reply_to_uid, status:'sending',
         });
-    }
-	await nextTick();
-	scrollToBottom();
-};
-
-const scrollToBottom = () => {
-	if (messagesContainer.value) messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight;
+    });
 };
 
 const hydrateDialogs = async () => {
-	dialogsLoading.value = true;
-	dialogsError.value = '';
-	try {
-		const response = await MessengerService.getDialogs();
-		if (response.data.status !== 'ok') throw new Error('unexpected_dialogs_response');
-		dialogs.value = response.data.dialogs || [];
-		const userIds = dialogs.value.map((dialog) => dialog.partner_id).filter(Boolean);
-		if (userIds.length) store.dispatch('messenger/subscribeToStatuses', userIds);
-	} catch (error) {
-		console.error('Ошибка загрузки личных разговоров:', error);
-		dialogsError.value = 'Проверьте соединение и повторите загрузку.';
-	} finally {
-		dialogsLoading.value = false;
-	}
+    dialogsLoading.value = true;
+    dialogsError.value = '';
+    try {
+        await store.dispatch('messenger/hydrateDialogs');
+    } catch (error) {
+        console.error('Ошибка загрузки личных разговоров:', error);
+        dialogsError.value = 'Проверьте соединение и повторите загрузку.';
+    } finally {
+        dialogsLoading.value = false;
+    }
 };
+// Status subscription follows the same reactive dialog index, including
+// a peer whose first message arrives after the HTTP list was loaded.
+watch(() => dialogs.value.map(dialog => dialog.partner_id).filter(Boolean), ids => {
+    const next = new Set(ids);
+    const added = [...next].filter(id => !subscribedPeers.has(id));
+    const removed = [...subscribedPeers].filter(id => !next.has(id));
+    added.forEach(id => subscribedPeers.add(id));
+    removed.forEach(id => subscribedPeers.delete(id));
+    if (added.length) store.dispatch('messenger/subscribeToStatuses', added);
+    if (removed.length) store.dispatch('messenger/unsubscribeFromStatuses', removed);
+}, {immediate:true});
 
 watch(
 	() => getConversation(activeDialog.value)?.length,
 	async () => {
 		observerTargets.value = [];
 		await nextTick();
-		scrollToBottom();
 		setupIntersectionObserver();
 	},
 );
@@ -342,7 +391,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
 	intersectionObserver?.disconnect();
-	const userIds = dialogs.value.map((dialog) => dialog.partner_id).filter(Boolean);
+	const userIds = [...subscribedPeers];
 	if (userIds.length) store.dispatch('messenger/unsubscribeFromStatuses', userIds);
 });
 </script>
@@ -441,5 +490,12 @@ onBeforeUnmount(() => {
 	.dm-shell--conversation-open .dm-conversation { display: flex; }
 	.back-button { display: grid; }
 	.dm-list { border-right: 0; }
+}
+
+/* Real centered reading area on wide screens. Scoped specificity is
+   intentionally above the base stream padding shorthand. The scroll
+   container remains full-width and keyboard focus is unchanged. */
+@media (min-width: 1101px) {
+    .dm-shell .dm-stream { padding-inline:max(24px, calc((100% - var(--chat-reading-width,780px)) / 2)); }
 }
 </style>

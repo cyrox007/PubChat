@@ -197,5 +197,134 @@ class SpaceReplyRealtimeTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class _PoolSession:
+    """Model a transaction retaining one pool slot until commit or close."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.checked_out = False
+
+    async def query(self, value):
+        if not self.checked_out:
+            await self.pool.acquire()
+            self.checked_out = True
+        return value
+
+    async def commit(self):
+        if self.checked_out:
+            self.pool.release()
+            self.checked_out = False
+
+    async def close(self):
+        await self.commit()
+
+
+class SpaceInitializationPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_five_stalled_clients_leave_pool_available(self):
+        for stage in ("connect", "mute_status", "room_info", "initial_data"):
+            with self.subTest(stage=stage):
+                pool = asyncio.Semaphore(5)
+                sessions = [_PoolSession(pool) for _ in range(5)]
+                arrived, resume = asyncio.Queue(), asyncio.Event()
+                events = [[] for _ in sessions]
+
+                async def pause(name):
+                    if name == stage:
+                        arrived.put_nowait(None)
+                        await resume.wait()
+
+                def socket(index):
+                    async def send(payload):
+                        events[index].append(payload["type"])
+                        await pause(payload["type"])
+                    return SimpleNamespace(send_json=AsyncMock(side_effect=send))
+
+                async def query(db, *args, **kwargs):
+                    return await db.query(None)
+
+                async def room(db, *args):
+                    return await db.query(SimpleNamespace(is_active=True))
+
+                async def mute(db, *args):
+                    return await db.query({"expires_at": "later", "reason": "test"})
+
+                async def details(db, *args):
+                    return await db.query({"name": "test"})
+
+                async def history(db, *args, **kwargs):
+                    return await db.query([{"uid": "m"}])
+
+                async def connect(*args):
+                    await pause("connect")
+
+                with (
+                    patch.object(room_ws.RoomBan, "is_user_banned", side_effect=query),
+                    patch.object(room_ws.Room, "get_room_by_uid", side_effect=room),
+                    patch.object(room_ws.manager, "connect_to_room", side_effect=connect),
+                    patch.object(room_ws.manager, "update_user_activity", side_effect=query),
+                    patch.object(room_ws.Penalty, "get_active_mute", side_effect=mute),
+                    patch.object(room_ws.Room, "get_room_with_details", side_effect=details),
+                    patch.object(room_ws.Message, "get_last_messages", side_effect=history),
+                ):
+                    tasks = [
+                        asyncio.create_task(room_ws.initialize_websocket(
+                            socket(i), db, uuid4(), uuid4(),
+                        ))
+                        for i, db in enumerate(sessions)
+                    ]
+                    try:
+                        for _ in sessions:
+                            await asyncio.wait_for(arrived.get(), 1)
+                        self.assertFalse(any(db.checked_out for db in sessions))
+                        probe = _PoolSession(pool)
+                        self.assertEqual(await asyncio.wait_for(probe.query("ok"), 1), "ok")
+                        await probe.close()
+                    finally:
+                        resume.set()
+                        results = await asyncio.wait_for(asyncio.gather(*tasks), 2)
+                    self.assertEqual(results, [True] * 5)
+                    self.assertEqual(
+                        events, [["mute_status", "room_info", "initial_data"]] * 5,
+                    )
+
+    async def test_rejected_space_releases_pool_before_close(self):
+        for banned in (True, False):
+            with self.subTest(banned=banned):
+                db = _PoolSession(asyncio.Semaphore(1))
+
+                async def check(session, *args):
+                    return await session.query(banned)
+
+                async def info(session, *args):
+                    return await session.query({"reason": "test"} if banned else None)
+
+                async def close(**kwargs):
+                    self.assertFalse(db.checked_out)
+                    self.assertEqual(kwargs["code"], 4001 if banned else 1008)
+
+                with (
+                    patch.object(room_ws.RoomBan, "is_user_banned", side_effect=check),
+                    patch.object(room_ws.RoomBan, "get_active_ban_info", side_effect=info),
+                    patch.object(room_ws.Room, "get_room_by_uid", side_effect=info),
+                ):
+                    websocket = SimpleNamespace(close=AsyncMock(side_effect=close))
+                    self.assertFalse(await room_ws.initialize_websocket(
+                        websocket, db, uuid4(), uuid4(),
+                    ))
+                    websocket.close.assert_awaited_once()
+
+    async def test_missing_room_details_releases_pool(self):
+        db = _PoolSession(asyncio.Semaphore(1))
+
+        async def missing(session, *args):
+            return await session.query(None)
+
+        websocket = SimpleNamespace(send_json=AsyncMock())
+        with patch.object(room_ws.Room, "get_room_with_details", side_effect=missing):
+            await room_ws.send_initial_data(websocket, db, uuid4())
+        self.assertFalse(db.checked_out)
+        websocket.send_json.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

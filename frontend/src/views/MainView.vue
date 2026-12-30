@@ -11,10 +11,11 @@
 
 		<section class="space-main">
 			<header class="space-header">
+				<button type="button" class="space-header__icon space-back" aria-label="Назад к пространствам" @click="goToDiscovery"><i class="fas fa-arrow-left" aria-hidden="true"></i></button>
 				<button
-					class="space-header__icon"
+					class="space-header__icon space-switch"
 					type="button"
-					aria-label="Открыть список пространств"
+					aria-label="Открыть список пространств" :aria-expanded="isLeftSidebarActive"
 					@click="toggleLeftSidebar"
 				>
 					<i class="fas fa-layer-group" aria-hidden="true"></i>
@@ -39,7 +40,7 @@
 				<button
 					class="space-header__icon"
 					type="button"
-					aria-label="Открыть информацию о пространстве"
+					aria-label="Открыть информацию о пространстве" :aria-expanded="isRightSidebarActive"
 					:disabled="!currentRoom?.uid || Boolean(accessGate)"
 					@click="toggleRightSidebar"
 				>
@@ -88,7 +89,8 @@
 			</section>
 
 			<div v-else-if="currentRoom?.uid" class="conversation-area">
-				<section id="chat-messages" class="message-stream" aria-label="Сообщения пространства">
+				<div class="message-viewport">
+				<section ref="messagesContainer" tabindex="0" @scroll.passive="onScroll" id="chat-messages" class="message-stream" :class="{ 'message-stream--pinned': pinned }" aria-label="Сообщения пространства">
 					<div v-if="messages.length === 0" class="stream-empty">
 						<div class="stream-empty__icon" aria-hidden="true"><i class="fas fa-mug-hot"></i></div>
 						<strong>Здесь пока тихо</strong>
@@ -103,6 +105,8 @@
                         @retry="handleRetryMessage"
 					/>
 				</section>
+				<button v-if="!pinned" class="jump-latest" type="button" @click="scrollToLatest">{{ hasNew ? 'Новые сообщения ↓' : 'К последним ↓' }}</button>
+				</div>
 
 				<div v-if="!isRealtimeReady" class="composer-state" role="status">
 					<span v-if="connectionState === 'restricted'">Отправка сообщений недоступна в этом пространстве.</span>
@@ -110,9 +114,10 @@
 					<span v-else>Восстанавливаем связь с пространством…</span>
 				</div>
 
+				<SpaceLivePresence />
 				<MessageComposer
-					ref="messageComposer"
-					@send-message="handleSendMessage"
+					ref="messageComposer" :key="draftKey" :draft-key="draftKey"
+					:send-message="handleSendMessage" :delivery-messages="messages" :sender-uid="currentUser.uid"
 					:isDisabled="isComposerDisabled"
 				/>
 			</div>
@@ -145,7 +150,11 @@ import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import { v4 as uuidv4 } from 'uuid';
 import DOMPurify from 'dompurify';
+import SpaceLivePresence from '@/components/Spaces/SpaceLivePresence.vue';
+import { conversationDraftKey } from '@/utils/conversationDrafts';
+import { isCanonicalDelivery, waitForMessageConfirmation, runMessageAttempt } from '@/utils/messageConfirmation';
 
+import { useConversationScroll } from '@/composables/useConversationScroll';
 import SpacesService from '@/API/SpacesService';
 import LeftSidebar from '@/components/LeftSidebar/index.vue';
 import RightSidebar from '@/components/RightSidebar/index.vue';
@@ -167,6 +176,8 @@ let loadGeneration = 0;
 
 const currentRoom = computed(() => store.getters['chat/getCurrentRoom']);
 const messages = computed(() => store.getters['chat/getMessages']);
+const messagesContainer = ref(null);
+const { pinned, hasNew, onScroll, scrollToLatest } = useConversationScroll(messagesContainer, () => route.params.uid, () => messages.value);
 const connectedUsers = computed(() => store.getters['chat/getConnectedUsers']);
 const connectionState = computed(() => store.getters['chat/getConnectionState']);
 const realtimeNotice = computed(() => store.getters['chat/getRealtimeNotice']);
@@ -174,6 +185,7 @@ const isUserMuted = computed(() => store.getters['chat/isUserMuted']);
 const isRealtimeReady = computed(() => connectionState.value === 'connected');
 const isComposerDisabled = computed(() => isUserMuted.value || !isRealtimeReady.value);
 const currentUser = computed(() => store.getters.getUser || {});
+const draftKey = computed(() => conversationDraftKey(store.getters.getAccount?.uid, store.getters.getPersona?.uid || currentUser.value.uid, 'space', currentRoom.value?.uid));
 const loadingTitle = computed(() => isLoading.value ? 'Открываем пространство…' : 'Пространство');
 
 const connectionLabel = computed(() => ({
@@ -248,7 +260,7 @@ const openRealtimeSpace = async (space) => {
 		return;
 	}
 	await store.dispatch('chat/switchRoom', { room: space, roomId: space.uid });
-	isRightSidebarActive.value = window.innerWidth >= 1100;
+	isRightSidebarActive.value = false;
 };
 
 const loadRouteSpace = async (spaceUid) => {
@@ -311,11 +323,27 @@ const requestMembership = async () => {
 const handleMessageReply = (message) => {
     if (!message.uid) return; // An uncommitted optimistic row cannot be quoted.
 	messageComposer.value?.setReply(message);
-	scrollToBottom();
+};
+const runSpaceAttempt = (frontId, scope, send) => {
+    const readRows = () => store.getters['chat/getMessages'] || [];
+    return runMessageAttempt(store, scope, frontId, async () => {
+        if (readRows().some(row => isCanonicalDelivery(row, scope, frontId))) return { confirmed:true };
+        if (isComposerDisabled.value || String(currentRoom.value?.uid) !== String(scope.target)
+            || String(currentUser.value.uid) !== String(scope.senderUid)) throw new Error('Разговор сейчас недоступен.');
+        try {
+            await send(readRows);
+            return await waitForMessageConfirmation(store, readRows, scope, frontId);
+        } catch (error) {
+            if (error?.timedOut) store.commit('chat/SET_MESSAGE_STATUS', { frontId, status:'uncertain' });
+            throw error;
+        }
+    });
 };
 const handleRetryMessage = async (frontId) => {
+    if (messageComposer.value?.retryFrontId(frontId)) return;
+    const scope = { surface:'space', target:currentRoom.value?.uid, senderUid:currentUser.value.uid };
     try {
-        await store.dispatch('chat/retryMessage', frontId);
+        await runSpaceAttempt(frontId, scope, () => store.dispatch('chat/retryMessage', frontId));
     } catch (error) {
         store.commit('chat/setRealtimeNotice', {
             type: 'warning', message: error.message || 'Не удалось повторить отправку.',
@@ -323,28 +351,23 @@ const handleRetryMessage = async (frontId) => {
     }
 };
 
-const handleSendMessage = async (messageData) => {
-	if (isComposerDisabled.value) return;
-	const sanitizedContent = DOMPurify.sanitize(messageData.content || '');
-	try {
-        await store.dispatch('chat/sendMessage', {
-		frontId: uuidv4(),
-		content: sanitizedContent,
-		content_type: messageData.content_type,
-		media_metadata: messageData.media_metadata,
-		sender: {
-			uid: currentUser.value.uid,
-			name: currentUser.value.display_name || currentUser.value.username,
-			avatar: currentUser.value.avatar,
-		},
-		reply_to_uid: messageData.reply_to_uid,
-		status: 'sending',
-	    });
-    } catch (error) {
-        store.commit('chat/setRealtimeNotice', {
-            type: 'warning', message: error.message || 'Отправка недоступна.',
+const handleSendMessage = (messageData, retry, scope) => {
+    const frontId = messageData.frontId;
+    scrollToLatest();
+    return runSpaceAttempt(frontId, scope, readRows => {
+        if (retry && readRows().some(row => row.frontId === frontId && row.outgoing && !row.uid)) {
+            return store.dispatch('chat/retryMessage', frontId);
+        }
+        return store.dispatch('chat/sendMessage', {
+            frontId,
+            content: DOMPurify.sanitize(messageData.content || ''),
+            content_type: messageData.content_type,
+            media_metadata: messageData.media_metadata,
+            sender: { uid: scope.senderUid, name: currentUser.value.display_name || currentUser.value.username, avatar: currentUser.value.avatar },
+            reply_to_uid: messageData.reply_to_uid,
+            status: 'sending',
         });
-    }
+    });
 };
 
 const refreshCurrentSpace = async () => {
@@ -402,12 +425,6 @@ const closeRightSidebar = () => {
 	if (route.name !== 'space') router.push({ name: 'space', params: { uid: route.params.uid } });
 };
 
-const scrollToBottom = async () => {
-	await nextTick();
-	const container = document.getElementById('chat-messages');
-	if (container) container.scrollTop = container.scrollHeight;
-};
-
 watch(
 	() => route.params.uid,
 	(spaceUid) => {
@@ -416,12 +433,14 @@ watch(
 	{ immediate: true },
 );
 
-watch(
-	() => messages.value.length,
-	() => scrollToBottom(),
-);
-
+const handlePanelEscape = (event) => {
+	if (event.key !== 'Escape') return;
+	if (isRightSidebarActive.value || route.name !== 'space') { closeRightSidebar(); document.querySelector('.space-header__icon[aria-label="Открыть информацию о пространстве"]')?.focus(); }
+	else if (isLeftSidebarActive.value) { closeLeftSidebar(); document.querySelector('.space-switch')?.focus(); }
+};
+window.addEventListener('keydown', handlePanelEscape);
 onBeforeUnmount(() => {
+	window.removeEventListener('keydown', handlePanelEscape);
 	loadGeneration += 1;
 	store.dispatch('chat/disconnectSocket');
 });
@@ -456,7 +475,7 @@ onBeforeUnmount(() => {
 .space-loading__bubble--right { align-self: flex-end; width: min(52%, 23rem); }
 .space-loading__bubble--short { width: min(38%, 16rem); height: 2.6rem; }
 .conversation-area { min-height: 0; flex: 1; display: flex; flex-direction: column; }
-.message-stream { min-height: 0; flex: 1; overflow-y: auto; padding: var(--ui-space-4) clamp(var(--ui-space-3), 3vw, var(--ui-space-6)); scroll-behavior: smooth; }
+.message-stream { min-height: 0; flex: 1; overflow-y: auto; padding: var(--ui-space-4) clamp(var(--ui-space-3), 3vw, var(--ui-space-6)); scroll-behavior: auto; }
 .stream-empty { min-height: 100%; display: grid; place-items: center; align-content: center; gap: var(--ui-space-2); text-align: center; color: var(--ui-text-muted); }
 .stream-empty__icon { width: 3.25rem; height: 3.25rem; display: grid; place-items: center; border-radius: 50%; background: var(--ui-primary-soft); color: var(--ui-primary); font-size: var(--ui-text-xl); }
 .stream-empty strong { color: var(--ui-text); font-size: var(--ui-text-lg); }
@@ -495,5 +514,12 @@ onBeforeUnmount(() => {
 	.message-stream { padding-inline: var(--ui-space-3); }
 	.space-loading { padding: var(--ui-space-3); }
 	.access-gate, .space-placeholder { padding-inline: var(--ui-space-4); }
+}
+
+/* Real centered reading area on wide screens. Scoped specificity is
+   intentionally above the base stream padding shorthand. The scroll
+   container remains full-width and keyboard focus is unchanged. */
+@media (min-width: 1101px) {
+    .space-shell .message-stream { padding-inline:max(24px, calc((100% - var(--chat-reading-width,780px)) / 2)); }
 }
 </style>

@@ -6,7 +6,7 @@ PubChat — SPA-приложение для свободного общения 
 
 ## Статус
 
-Release candidate текущей ветки: `0.6.30-alpha.1` — PostgreSQL pool observability. Последний выпущенный `main` checkpoint — `0.6.29-alpha.1`.
+Версия в `VERSION` и контрольная точка в `CHANGELOG.md` — `0.6.30-alpha.1` (наблюдение за пулом PostgreSQL). Последующие изменения в основных ветках и результаты испытаний сверяйте по [реестру клиентов](docs/cross-client-delivery-status.md). Номер версии сам по себе не подтверждает выкладку.
 
 Текущая development-линия: `0.6.x-alpha` — Pre-beta hardening продолжается.
 
@@ -69,7 +69,8 @@ Message delivery различает online presence и активный conversa
 - [`docs/realtime-backpressure-v1.md`](docs/realtime-backpressure-v1.md) — bounded per-socket outbound queues и slow-consumer isolation;
 - [`docs/web-application-maturity-v1.md`](docs/web-application-maturity-v1.md) — PWA/offline shell и client lifecycle;
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — типовые проблемы;
-- [`docs/roadmap.md`](docs/roadmap.md) — актуальная дорожная карта;
+- [`docs/roadmap.md`](docs/roadmap.md) — приоритеты, зависимости и условия выпуска;
+- [`docs/living-spaces-proposals.md`](docs/living-spaces-proposals.md) — предложения для развития живых сообществ;
 - [`CHANGELOG.md`](CHANGELOG.md) — история версий.
 
 ## Технологии

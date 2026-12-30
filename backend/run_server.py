@@ -1,6 +1,8 @@
 import os
+from copy import deepcopy
 
 import uvicorn
+from uvicorn.config import LOGGING_CONFIG
 
 from settings import config
 
@@ -13,7 +15,16 @@ def build_server_options() -> dict:
     even while the Uvicorn supervisor itself is restarted. The production
     supervisor still keeps at least two workers for rolling SIGHUP reloads.
     """
+    # Default Uvicorn access/WS handshakes include the complete query string.
+    # Protocol DEBUG traces may include full ASGI messages and headers.
+    log_config = deepcopy(LOGGING_CONFIG)
+    log_config['filters'] = {'safe_transport': {'()': 'utils.logger.SafeTransportLogFilter'}}
+    for handler in ('default', 'access'):
+        log_config['handlers'][handler]['filters'] = ['safe_transport']
+    for name in ('uvicorn.asgi', 'websockets', 'sqlalchemy.engine', 'sqlalchemy.pool', 'redis'):
+        log_config['loggers'][name] = {'level': 'WARNING'}
     options = {
+        'log_config': log_config,
         "proxy_headers": True,
         "forwarded_allow_ips": os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
     }

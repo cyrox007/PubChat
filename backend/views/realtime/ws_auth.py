@@ -12,7 +12,7 @@ from components.realtime import realtime_service
 from components.realtime.schemas import RealtimeAuthFrame
 from database import Database
 from settings import config
-from utils.logger import setup_logger
+from utils.logger import setup_logger, safe_exception
 from utils.realtime_trace import phase
 
 logger = setup_logger(__name__)
@@ -22,6 +22,8 @@ async def authenticate_websocket(
     websocket: WebSocket,
     target: str,
     resource_uid: Optional[UUID] = None,
+    *,
+    defer_ready: bool = False,
 ) -> Optional[dict]:
     """
     Accept a WebSocket and authenticate it through the first protocol frame.
@@ -30,7 +32,6 @@ async def authenticate_websocket(
     one-time and scoped to the requested realtime target/resource and, for modern
     Identity v2 clients, the exact auth session/device that requested it.
     """
-    phase("accept")
     await websocket.accept()
 
     try:
@@ -39,6 +40,7 @@ async def authenticate_websocket(
             timeout=config.REALTIME_AUTH_TIMEOUT_SECONDS,
         )
         frame = RealtimeAuthFrame.model_validate(raw_frame)
+        phase("auth_frame")
     except asyncio.TimeoutError:
         await websocket.close(code=4401, reason="Realtime authentication timed out")
         return None
@@ -48,16 +50,15 @@ async def authenticate_websocket(
         await websocket.close(code=4401, reason="Invalid realtime authentication frame")
         return None
     except Exception:
-        logger.exception("Ошибка чтения realtime auth frame")
+        safe_exception(logger, "Ошибка чтения realtime auth frame")
         await websocket.close(code=status.WS_1011_INTERNAL_ERROR, reason="Realtime handshake failed")
         return None
 
-    # The browser times out its ticket/upgrade/auth attempt after 15s. A
+    # A
     # saturated PostgreSQL pool can otherwise wait 30s for a connection, and
     # Safari will retry while the previous authentication is still running.
     # Bound Redis ticket consumption AND all identity database checks.
     async def verify_ticket_and_identity() -> Optional[dict]:
-        phase("consume_redis")
         ticket_payload = await realtime_service.consume_ticket(
             raw_ticket=frame.ticket,
             target=target,
@@ -67,10 +68,9 @@ async def authenticate_websocket(
             await websocket.close(code=4401, reason="Invalid or expired realtime ticket")
             return None
 
-        phase("db_checkout")
+        phase("ticket_validated")
         session = await Database.get_session()
         try:
-            phase("identity")
             restriction = await active_account_access_restriction(
                 session,
                 ticket_payload["account_uid"],
@@ -94,7 +94,7 @@ async def authenticate_websocket(
                     await websocket.close(code=4401, reason="Session device mismatch")
                     return None
         finally:
-            await session.close()
+            await Database.close_session(session)
         return ticket_payload
 
     try:
@@ -117,7 +117,7 @@ async def authenticate_websocket(
     except Exception:
         # Redis and DB failures must terminate this handshake, not leave a
         # half-authorized socket waiting indefinitely for realtime_ready.
-        logger.exception("Realtime ticket/identity verification failed: target=%s", target)
+        safe_exception(logger, "Realtime ticket/identity verification failed: target=%s", target)
         try:
             await asyncio.wait_for(
                 websocket.close(code=1013, reason="Realtime temporarily unavailable"),
@@ -129,6 +129,7 @@ async def authenticate_websocket(
     if not ticket_payload:
         return None
 
+    phase("identity_validated")
     user_data = {
         "user_uid": ticket_payload["account_uid"],
         "session_uid": ticket_payload.get("session_uid"),
@@ -143,8 +144,18 @@ async def authenticate_websocket(
     websocket.state.session_uid = ticket_payload.get("session_uid")
     websocket.state.device_uid = ticket_payload.get("device_uid")
 
+    if not defer_ready and not await send_realtime_ready(websocket, target, resource_uid):
+        return None
+    return user_data
+
+
+async def send_realtime_ready(
+    websocket: WebSocket,
+    target: str,
+    resource_uid: Optional[UUID] = None,
+) -> bool:
+    """Confirm a fully initialized Space/Messenger connection."""
     try:
-        phase("send_ready")
         await asyncio.wait_for(
             websocket.send_json(
                 {
@@ -166,12 +177,12 @@ async def authenticate_websocket(
             )
         except Exception:
             pass
-        return None
+        return False
     except WebSocketDisconnect:
         # A replaced or closed client may disappear after ticket validation.
-        return None
+        return False
     except Exception:
-        logger.exception("Realtime ready frame failed: target=%s", target)
-        return None
-    phase("ready_sent")
-    return user_data
+        safe_exception(logger, "Realtime ready frame failed: target=%s", target)
+        return False
+    phase("ready")
+    return True
