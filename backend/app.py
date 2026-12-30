@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     from views.admin import operations_routers as admin_operations_routes
+    from views.admin import media_quota_routers as admin_media_quota_routes
     from views.admin import profile_routers as admin_profile_routes
     from views.admin import routers as admin_routers
     from views.achievements import routers as achievement_routes
@@ -115,6 +116,7 @@ def create_app() -> FastAPI:
     message_routes.install(app)
     admin_routers.install(app)
     admin_profile_routes.install(app)
+    admin_media_quota_routes.install(app)
     admin_operations_routes.install(app)
 
     return app

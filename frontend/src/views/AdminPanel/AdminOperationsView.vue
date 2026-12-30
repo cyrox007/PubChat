@@ -32,11 +32,13 @@
 				<p v-else class="metric-empty">Метрики пока не получены.</p>
 			</article>
 		</div>
+		<MediaQuotaPolicyPanel />
 	</section>
 </template>
 
 <script setup>
 import { computed, onMounted, ref } from 'vue';
+import MediaQuotaPolicyPanel from '@/components/AdminComponents/MediaQuotaPolicyPanel.vue';
 import AdminService from '@/API/Admin/AdminService';
 
 const loading = ref(false);

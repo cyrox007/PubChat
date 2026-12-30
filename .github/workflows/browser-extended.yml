@@ -2,7 +2,7 @@ name: Extended browser validation
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feature/135-private-local-media-asset-lifecycle]
     paths:
       - 'frontend/**'
       - 'backend/**'

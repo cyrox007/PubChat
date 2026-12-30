@@ -1,6 +1,16 @@
 import $api from '@/API';
 
 export default class AdminService {
+	static getMediaQuota(accountUid, signal) {
+		const path = accountUid ? '/accounts/' + encodeURIComponent(accountUid) : '/default';
+		return $api.get('/admin/media-quota' + path, { signal });
+	}
+
+	static updateMediaQuota(accountUid, payload, signal) {
+		const path = accountUid ? '/accounts/' + encodeURIComponent(accountUid) : '/default';
+		return $api.patch('/admin/media-quota' + path, payload, { signal });
+	}
+
 	static spaceCategories() {
 		return $api.get('/admin/space-categories');
 	}
