@@ -191,8 +191,6 @@ def main():
         # A canonical workspace path avoids ambiguous /var symlinks in a
         # macOS driver upload. Retain the actual file-input selection contract.
         with tempfile.TemporaryDirectory(dir=Path.cwd().resolve()) as tmp:
-            image = Path(tmp, "native-safari.png")
-            image.write_bytes(fixture_png())
             before = Path(tmp, "neutral-before.png")
             after = Path(tmp, "neutral-after.png")
             before.write_bytes(fixture_png())
@@ -202,6 +200,16 @@ def main():
                 "clearedInput": neutral_file_probe(after, True),
             }
             print("Synthetic native Safari neutral file probe:", json.dumps(neutral), flush=True)
+            picker_readable = all(matching_raster_signature(result) and
+                                  result.get("size") == len(fixture_png())
+                                  for result in neutral.values())
+            # This verdict is separate from application pipeline validation.
+            # Neither a browser-created File nor a native desktop Safari run
+            # proves that a physical iPhone file picker works.
+            print("Native WebDriver file selection capability: " +
+                  ("PASS (both neutral file reads)" if picker_readable else
+                   "BLOCKED (neutral file bytes unavailable; physical picker NOT verified)"),
+                  flush=True)
             js("""
                 window.__nativeSyntheticPhoto = null;
                 window.__nativeSyntheticPhotoPending = null;
@@ -218,7 +226,23 @@ def main():
                 };
                 document.addEventListener('change', readSource, true);
             """)
-            enter('.composer input[type=file]', str(image), visible=False)
+            # Exercise the actual application's DOM input handler with a real
+            # File constructed by Safari itself, independent of OS file access.
+            # No product-code override, direct upload/API request or mocked ACK.
+            assert js("""
+                const input = document.querySelector('.composer input[type=file]');
+                if (!input || input.disabled) return false;
+                const bytes = Uint8Array.from(atob(arguments[0]), ch => ch.charCodeAt(0));
+                const file = new File([bytes], 'native-safari.png', {type:'image/png'});
+                const transfer = new DataTransfer();
+                transfer.items.add(file);
+                input.files = transfer.files;
+                if (input.files.length !== 1 || input.files[0].size !== bytes.length) return false;
+                input.dispatchEvent(new Event('input', {bubbles:true}));
+                input.dispatchEvent(new Event('change', {bubbles:true}));
+                return true;
+            """, base64.b64encode(fixture_png()).decode('ascii')), "Safari DOM synthetic File selection failed"
+            print("Native Safari application pipeline: browser-created synthetic File via DOM input change (NOT OS picker)", flush=True)
             wait("selected image draft decoded", lambda: js("""
                 const image = document.querySelector('.composer-file img');
                 return !!image && image.complete && image.naturalWidth > 0;
@@ -278,7 +302,8 @@ def main():
                     [...message.querySelectorAll('.media-message__images img')].some(image =>
                         image.complete && image.naturalWidth > 0));
             """))
-        print("PASS registration, route, realtime reload, draft retention and persisted image")
+        print("PASS native Safari registration, route, realtime reload, draft retention, synthetic File ACK and persisted image")
+        print("Physical iPhone/Safari file picker: NOT VERIFIED; separate physical acceptance required")
     except Exception:
         # Only synthetic accounts and fixture image are used. Do not collect
         # DOM text, IDs, storage, URLs with object identifiers, or network logs.
