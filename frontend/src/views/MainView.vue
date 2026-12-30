@@ -98,7 +98,7 @@
 						<span>Можно начать разговор без формальностей.</span>
 					</div>
 
-                    <p v-if="replyOutsideWindow" class="reply-context-note" role="status">Показан ответ из уведомления отдельно от последних сообщений. Промежуточная история не загружена.</p>
+                    <p v-if="replyOutsideWindow" class="reply-context-note" role="status">Показано сообщение из уведомления отдельно от последних сообщений. Промежуточная история не загружена.</p>
 					<Message
 						v-for="msg in messages"
 						:key="msg.frontId || msg.uid || msg.tempId"
@@ -265,8 +265,8 @@ const buildGate = (space, errorType = null) => {
 };
 
 const replyGate = (retry = false) => ({
-    icon: 'fas fa-info-circle', eyebrow: 'Ответ из уведомления',
-    title: retry ? 'Не удалось открыть ответ' : 'Ответ недоступен',
+    icon: 'fas fa-info-circle', eyebrow: 'Сообщение из уведомления',
+    title: retry ? 'Не удалось открыть сообщение' : 'Сообщение недоступно',
     message: retry ? 'Проверьте соединение и попробуйте ещё раз.' : 'Сообщение или уведомление больше недоступно, либо у вас нет доступа к пространству.',
     action: retry ? 'retry-reply' : null,
 });

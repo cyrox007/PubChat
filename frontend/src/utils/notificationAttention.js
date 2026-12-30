@@ -21,6 +21,15 @@ export const shouldShowForegroundNotice = (
     && !isViewingNotificationTarget(notice, routeName, roomUid, activeDialog)
 );
 
+// Both addressed Space events use the same opaque recipient-only destination.
+export const isAddressedSpaceKind = kind => kind === 'space_reply' || kind === 'space_mention';
+export const isAddressedSpaceNotice = notice => Boolean(
+    notice?.uid?.startsWith('space-reply:') || notice?.uid?.startsWith('space-mention:')
+);
+export const addressedSpaceNoticeLocation = notice => isAddressedSpaceNotice(notice)
+    ? (notice.serverNotificationUid ? spaceReplyLocation(notice.roomUid, notice.serverNotificationUid) : { name: 'notifications' })
+    : spaceReplyLocation(notice.roomUid, null);
+
 // Opaque durable notification reference; never trust a client-supplied message UID.
 export const spaceReplyLocation = (roomUid, notificationUid) => ({
     name: 'space', params: { uid: roomUid },

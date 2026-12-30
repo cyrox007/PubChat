@@ -51,6 +51,15 @@
 						@change="toggleSpaceReplyPush" />
 				</label>
 				<label class="delivery-option">
+					<span class="delivery-option__icon"><i class="fas fa-at" aria-hidden="true"></i></span>
+					<span class="delivery-option__copy">
+						<strong>Упоминания внутри PubChat</strong>
+						<small>Личные уведомления, когда в Space указали ваш основной публичный @адрес. Внешний Push не включается.</small>
+					</span>
+					<input type="checkbox" :checked="preferences.space_mentions_in_app"
+						:disabled="deliveryLoading || savingMention" @change="toggleMentions" />
+				</label>
+				<label class="delivery-option">
 					<span class="delivery-option__icon"><i class="fas fa-volume-high" aria-hidden="true"></i></span>
 					<span class="delivery-option__copy"><strong>Звук личных сообщений</strong>
 						<small>Отдельная мелодия в открытом Web PubChat; системный Push использует настройки устройства.</small></span>
@@ -130,7 +139,7 @@
 </template>
 
 <script setup>
-import { spaceReplyLocation } from '@/utils/notificationAttention';
+import { spaceReplyLocation, isAddressedSpaceKind } from '@/utils/notificationAttention';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
@@ -162,10 +171,12 @@ const savingBirthday = ref(false);
 const savingPush = ref(false);
 const savingSpacePush = ref(false);
 const savingSound = ref(false);
+const savingMention = ref(false);
 const preferences = ref({
 	email_unread_dm_nudge: false,
 	friend_birthday_reminders: false,
 	web_push_messenger: false,
+    space_mentions_in_app: false,
 });
 const pushState = ref({
 	supported: false,
@@ -251,6 +262,21 @@ const toggleSpaceReplyPush = async (event) => {
     }
 };
 
+const toggleMentions = async (event) => {
+    const enabled = Boolean(event.target.checked);
+    savingMention.value = true;
+    deliveryError.value = '';
+    try {
+        const res = await NotificationService.updateMessagePreferences({ space_mentions_in_app: enabled });
+        preferences.value = { ...preferences.value, ...(res.data?.preferences || {}) };
+    } catch {
+        event.target.checked = !enabled;
+        deliveryError.value = 'Не удалось изменить уведомления об упоминаниях.';
+    } finally {
+        savingMention.value = false;
+    }
+};
+
 const toggleSoundPreference = async (name, event) => {
     const enabled = Boolean(event.target.checked);
     savingSound.value = true;
@@ -330,7 +356,7 @@ const markAll = async () => {
 };
 
 const openNotification = async (item) => {
-	if (!item.is_read && !(item.kind === 'space_reply' && item.context_space_uid)) {
+	if (!item.is_read && !(isAddressedSpaceKind(item.kind) && item.context_space_uid)) {
 		try {
 			const response = await NotificationService.markRead(item.uid);
 			const index = items.value.findIndex((candidate) => candidate.uid === item.uid);
@@ -341,8 +367,8 @@ const openNotification = async (item) => {
 		}
 	}
     if (item.context_space_uid) {
-        await router.push(item.kind === 'space_reply'
-            ? spaceReplyLocation(item.context_space_uid, item.uid)
+        await router.push(isAddressedSpaceKind(item.kind)
+            ? (item.uid ? spaceReplyLocation(item.context_space_uid, item.uid) : { name: 'notifications' })
             : { name: 'space-life', params: { uid: item.context_space_uid } });
     }
 };

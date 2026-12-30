@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.dialects.postgresql import UUID
 
 from database import Database
@@ -28,6 +28,7 @@ class MessageNotificationPreference(Database.Base):
     account_uid = Column(UUID(as_uuid=True), ForeignKey("accounts.uid", ondelete="CASCADE"), primary_key=True)
     messenger_in_app = Column(Boolean, nullable=False, default=True)
     space_in_app = Column(Boolean, nullable=False, default=True)
+    space_mentions_in_app = Column(Boolean, nullable=False, default=False, server_default=false())
     messenger_sound = Column(Boolean, nullable=False, default=True)
     space_sound = Column(Boolean, nullable=False, default=True)
     email_unread_dm_nudge = Column(Boolean, nullable=False, default=False)

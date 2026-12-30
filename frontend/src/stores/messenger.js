@@ -567,23 +567,29 @@ export default {
 					if (!isFromCurrentUser && shouldPlaySound) dispatch('playNotificationSound');
 					break;
 				}
-                case 'space_reply_notification': {
+                case 'space_reply_notification':
+                case 'space_mention_notification': {
+                    const mention = data.type === 'space_mention_notification';
+                    if (mention && !data.notification_uid) break;
                     // Do not reannounce the same durable reply on the next
                     // foreground fallback poll if its realtime frame arrived.
-                    if (data.notification_uid) {
-                        dispatch('notifications/recordReplyNotice', data.notification_uid, { root: true });
-                    }
+                    const firstArrival = data.notification_uid
+                        ? await dispatch('notifications/recordReplyNotice', data.notification_uid, { root: true })
+                        : true;
+                    // The awaited dedupe must never propagate the old user's
+                    // addressed event across logout or Account switching.
+                    if (!currentUser?.uid || rootGetters.getUser?.uid !== currentUser.uid) return;
                     const viewingRoom = typeof document !== 'undefined'
                         && document.visibilityState === 'visible'
                         && typeof window !== 'undefined'
                         && window.location.pathname.split('/')[1] === 'spaces'
                         && window.location.pathname.split('/')[2] === String(data.room_uid);
-                    if (!viewingRoom) {
+                    if (!viewingRoom && firstArrival) {
                         commit('ADD_SPACE_NOTIFICATION', {
-                            uid: `space-reply:${data.notification_uid || data.message_uid}`,
+                            uid: `${mention ? 'space-mention' : 'space-reply'}:${data.notification_uid || data.message_uid}`,
                             serverNotificationUid: data.notification_uid || null,
                             surface: 'space',
-                            content: 'Ответили на ваше сообщение в пространстве',
+                            content: mention ? 'Вас упомянули в пространстве' : 'Ответили на ваше сообщение в пространстве',
                             timestamp: new Date(data.created_at || Date.now()),
                             roomUid: data.room_uid,
                         });

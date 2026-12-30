@@ -1,10 +1,12 @@
 import NotificationService from '@/API/NotificationService';
+import { isAddressedSpaceKind } from '@/utils/notificationAttention';
 
 // Keep the badge current if the realtime connection is unavailable.
 const POLL_INTERVAL_MS = 30000;
 let pollingTimer = null;
 let refreshOnFocus = null;
 let observedReplyIds = null;
+const beforeFirstSnapshot = new Set();
 let inboxRequest = null;
 let inboxGeneration = 0;
 
@@ -53,7 +55,7 @@ export default {
                 const response = await NotificationService.list({ limit: 50 });
                 if (generation !== inboxGeneration) return;
                 const inbox = response.data?.notifications || [];
-                const replies = inbox.filter((item) => item.kind === 'space_reply' && item.uid);
+                const replies = inbox.filter((item) => isAddressedSpaceKind(item.kind) && item.uid);
                 if (observedReplyIds !== null && document.visibilityState === 'visible') {
                     // The original inbox snapshot must not create a storm of
                     // banners for replies received before the tab was opened.
@@ -62,7 +64,7 @@ export default {
                     ));
                     for (const item of fresh.slice(0, 5).reverse()) {
                         commit('messenger/ADD_SPACE_NOTIFICATION', {
-                            uid: `space-reply:${item.uid}`,
+                            uid: `${item.kind === 'space_mention' ? 'space-mention' : 'space-reply'}:${item.uid}`,
                             serverNotificationUid: item.uid,
                             surface: 'space',
                             roomUid: item.context_space_uid,
@@ -70,7 +72,10 @@ export default {
                         }, { root: true });
                     }
                 }
-                if (observedReplyIds === null) observedReplyIds = new Set();
+                if (observedReplyIds === null) {
+                    observedReplyIds = new Set(beforeFirstSnapshot);
+                    beforeFirstSnapshot.clear();
+                }
                 for (const item of replies) observedReplyIds.add(item.uid);
                 if (observedReplyIds.size > 500) {
                     observedReplyIds = new Set([...observedReplyIds].slice(-300));
@@ -84,7 +89,12 @@ export default {
         recordReplyNotice(_, uid) {
             // The first inbox snapshot is always a silent baseline even if a
             // realtime frame was delivered before it finished loading.
-            if (uid && observedReplyIds !== null) observedReplyIds.add(uid);
+            if (!uid) return true;
+            const seen = observedReplyIds ?? beforeFirstSnapshot;
+            if (seen.has(uid)) return false;
+            seen.add(uid);
+            if (seen.size > 500) seen.delete(seen.values().next().value);
+            return true;
         },
         async refreshSoundPreference({ commit }) {
             const response = await NotificationService.messagePreferences();
@@ -114,6 +124,7 @@ export default {
 		clear({ commit }) {
             inboxGeneration += 1;
             observedReplyIds = null;
+            beforeFirstSnapshot.clear();
             inboxRequest = null;
 			commit('setUnread', 0);
 			commit('setInitialized', false);

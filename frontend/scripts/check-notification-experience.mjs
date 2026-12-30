@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
     isViewingNotificationTarget,
-    shouldShowForegroundNotice, spaceReplyLocation, spaceReplyLoginQuery, spaceReplyAfterLogin,
+    shouldShowForegroundNotice, spaceReplyLocation, spaceReplyLoginQuery, spaceReplyAfterLogin, isAddressedSpaceKind, addressedSpaceNoticeLocation,
 } from '../src/utils/notificationAttention.js';
 
 const spaceReply = { uid: 'space-reply:1', surface: 'space', roomUid: 'room-1' };
@@ -34,6 +34,10 @@ assert.equal(shouldShowForegroundNotice(dm, {
 
 assert.deepEqual(spaceReplyLocation('room-1', 'notice-1'), {name:'space', params:{uid:'room-1'}, query:{reply:'notice-1'}});
 assert.deepEqual(spaceReplyLocation('room-1', null), {name:'space', params:{uid:'room-1'}});
+assert.equal(isAddressedSpaceKind('space_mention'),true);
+assert.deepEqual(addressedSpaceNoticeLocation({uid:'space-mention:1',roomUid:'room-1',serverNotificationUid:'notice-1'}),spaceReplyLocation('room-1','notice-1'));
+assert.deepEqual(addressedSpaceNoticeLocation({uid:'space-mention:1',roomUid:'room-1'}),{name:'notifications'});
+
 const room = '11111111-1111-4111-8111-111111111111';
 const notice = '22222222-2222-4222-8222-222222222222';
 assert.deepEqual(spaceReplyLoginQuery({name:'space',params:{uid:room},query:{reply:notice}}), {replyRoom:room,reply:notice});
@@ -61,10 +65,10 @@ assert.match(toast, /deep: true/,
     'Vuex in-place notification pushes must trigger the toast observer');
 assert.doesNotMatch(app, /<ReplyNotifications\s*\/>/,
     'Do not mount the old duplicate notification overlay');
-assert.match(notificationView, /item\.kind === 'space_reply'\s*\? spaceReplyLocation\(item\.context_space_uid, item\.uid\)/,
-    'Clicking a direct reply must pass the durable recipient notification, not its Life tab');
-assert.match(toast, /spaceReplyLocation\(notice\.roomUid, notice\.uid\?\.startsWith\('space-reply:'\) \? notice\.serverNotificationUid : null\)/,
-    'Foreground reply uses the same opaque notification target, generic notices stay room-only');
+assert.match(notificationView, /isAddressedSpaceKind\(item\.kind\)\s*\? \(item\.uid \? spaceReplyLocation\(item\.context_space_uid, item\.uid\)/,
+    'Direct reply or mention must pass the durable recipient notification');
+assert.match(toast, /addressedSpaceNoticeLocation\(notice\)/,
+    'Foreground addressed events use the opaque target, missing UID goes inbox');
 assert.match(store, /POLL_INTERVAL_MS = 30000/,
     'Foreground fallback updates should run within a reasonable interval');
 assert.match(store, /dispatch\('pollInbox'\)/,
@@ -76,4 +80,8 @@ assert.match(store, /observedReplyIds !== null/,
 assert.match(messenger, /serverNotificationUid: data\.notification_uid/,
     'Realtime reply should retain the durable notification ID for read receipts');
 
+assert.match(messenger, /if \(!viewingRoom && firstArrival\)/,
+    'Duplicate frames or an already-observed inbox event must not produce another toast or sound');
+assert.match(store, /if \(seen.has\(uid\)\) return false;/,
+    'The same opaque notice is remembered before the first snapshot too');
 console.log('Foreground/web push Space and DM notification regression guard passed');

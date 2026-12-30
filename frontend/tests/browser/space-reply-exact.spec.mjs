@@ -203,7 +203,7 @@ with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbna
       return page;
     };
     const wrongAccount=await loginFromDestination(ownerHandle);
-    await expect(wrongAccount.getByRole('heading',{name:'Ответ недоступен'})).toBeVisible();
+    await expect(wrongAccount.getByRole('heading',{name:'Сообщение недоступно'})).toBeVisible();
     await expect(wrongAccount.locator('.message')).toHaveCount(0);
     expect(readState()).toBe('unread');
     const wrongContext=wrongAccount.context();
@@ -224,7 +224,7 @@ with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbna
     const joins=[];
     peer.on('request', req => { if(req.method()==='POST' && req.url().endsWith('/join')) joins.push(req.url()); });
     await (await inbox(peer)).click();
-    await expect(peer.getByRole('heading',{name:'Ответ недоступен'})).toBeVisible();
+    await expect(peer.getByRole('heading',{name:'Сообщение недоступно'})).toBeVisible();
     await expect(peer.locator('.message')).toHaveCount(0);
     expect(joins).toEqual([]);
     expect(pageErrors).toEqual([]);

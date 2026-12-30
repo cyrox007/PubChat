@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     # Temporary stacked base for #217; remove when retargeted to main.
-    branches: [main, feature/156-exact-space-reply-link]
+    branches: [main, feature/156-exact-space-reply-link, feature/156-web-push-exact-link]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -101,6 +101,7 @@ jobs:
         run: |
           python -m unittest tests.test_postgres_integration
           python -m unittest tests.test_space_reply_postgres_integration
+          python -m unittest tests.test_space_mention_postgres_integration
           python -m unittest tests.test_message_frontid_postgres_integration
           python -m unittest tests.test_moderation_lexicon_postgres_integration
       - name: Verify Account media quota and reservation ledger on PostgreSQL

@@ -3,7 +3,7 @@ name: Extended browser validation
 on:
   pull_request:
     # Temporary stacked base for #217; remove when retargeted to main.
-    branches: [main, feature/156-exact-space-reply-link]
+    branches: [main, feature/156-exact-space-reply-link, feature/156-web-push-exact-link]
     paths:
       - 'frontend/**'
       - 'backend/**'
