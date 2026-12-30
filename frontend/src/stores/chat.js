@@ -204,6 +204,20 @@ export default {
             };
             roomConnectTimer = setTimeout(onHandshakeTimeout, 15000);
 
+            // WebKit can leave OPEN set after a suspended or failed transport.
+            // Retire this generation before close (which may never be delivered).
+            const recoverReadySocket = (socket) => {
+                if (generation !== roomConnectionGeneration || handshakeStage !== 'ready') return;
+                roomConnectionGeneration += 1;
+                clearHeartbeatTimer();
+                clearConnectTimer();
+                commit('setSocket', null);
+                commit('setConnectionStatus', false);
+                commit('MARK_UNCONFIRMED');
+                try { socket.close(4000, 'Realtime transport interrupted'); } catch { /* noop */ }
+                dispatch('scheduleReconnect', roomId);
+            };
+
 			try {
 				const prepared = await RealtimeService.prepareSocket('room', roomId);
                 handshakeStage = 'upgrade';
@@ -243,11 +257,25 @@ export default {
 							clearHeartbeatTimer();
 							clearConnectTimer();
 							const heartbeatMs = Math.max(10, data.heartbeat_seconds || 25) * 1000;
-							roomHeartbeatTimer = setInterval(() => {
-								if (socket.readyState === WebSocket.OPEN) {
-									socket.send(JSON.stringify({ type: 'heartbeat' }));
-								}
-							}, heartbeatMs);
+                            let lastHeartbeatAt = Date.now();
+                            roomHeartbeatTimer = setInterval(() => {
+                                if (generation !== roomConnectionGeneration) return;
+                                const now = Date.now();
+                                // Detect a local suspension, not a missing server ACK.
+                                // Both server endpoints accept heartbeat without replying.
+                                if (now - lastHeartbeatAt > heartbeatMs + 45000) {
+                                    if (globalThis.document?.visibilityState === 'hidden') return;
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                lastHeartbeatAt = now;
+                                if (socket.readyState !== WebSocket.OPEN) {
+                                    recoverReadySocket(socket);
+                                    return;
+                                }
+                                try { socket.send(JSON.stringify({ type: 'heartbeat' })); }
+                                catch { recoverReadySocket(socket); }
+                            }, heartbeatMs);
 							return;
 						}
 						dispatch('handleSocketMessage', data);
@@ -283,10 +311,11 @@ export default {
 					dispatch('scheduleReconnect', roomId);
 				};
 
-				socket.onerror = () => {
-					if (generation !== roomConnectionGeneration) return;
-					commit('setConnectionStatus', false);
-				};
+                socket.onerror = () => {
+                    if (generation !== roomConnectionGeneration) return;
+                    if (handshakeStage === 'ready') recoverReadySocket(socket);
+                    else commit('setConnectionStatus', false);
+                };
 			} catch (error) {
 				console.error('Не удалось подготовить realtime room socket:', error);
 				if (generation !== roomConnectionGeneration) return;
