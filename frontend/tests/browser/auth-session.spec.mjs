@@ -290,7 +290,24 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
   test.setTimeout(90_000);
   const pageErrors = [], discoveryErrors = [];
   let refreshRequests = 0;
-  page.on('request', request => { if (request.url().endsWith('/api/identity/v2/refresh')) refreshRequests++; });
+  const companionRequests = new Set();
+  page.on('request', request => {
+    if (request.url().endsWith('/api/identity/v2/refresh')) refreshRequests++;
+    if (request.url().includes('/api/') && !request.url().endsWith('/api/appearance/v1/spaces/batch')) companionRequests.add(request);
+  });
+  page.on('requestfinished', request => companionRequests.delete(request));
+  page.on('requestfailed', request => companionRequests.delete(request));
+  const waitCompanionRequests = () => expect.poll(() => companionRequests.size).toBe(0);
+  const waitRoomMembers = () => ['active', 'pending'].map(status => page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname.includes('/api/spaces/v1/') && url.pathname.endsWith('/members') && url.searchParams.get('status') === status;
+  }));
+  const waitRead = async pending => {
+    const response = await pending;
+    expect(response.ok()).toBe(true);
+    expect(await response.finished()).toBeNull();
+  };
+  const waitCategories = () => page.waitForResponse(response => response.url().endsWith('/api/spaces/v1/categories'));
   page.on('pageerror', error => pageErrors.push(String(error)));
   page.on('console', message => {
     if (message.type() === 'error' && message.text().includes('Не удалось загрузить оформление пространств')) discoveryErrors.push(message.text());
@@ -336,14 +353,20 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
   const name = `Discovery cancellation ${handle}`;
   await page.getByRole('button', {name:'Создать пространство'}).first().click();
   await page.getByLabel('Название').fill(name);
+  const initialMembers = waitRoomMembers();
   await page.getByRole('dialog', {name:'Создать пространство'}).getByRole('button', {name:'Создать пространство'}).click();
   await expect(page).toHaveURL(/\/spaces\/[^/]+$/);
   await expect(page.getByRole('heading', {name})).toBeVisible();
+  await Promise.all(initialMembers.map(waitRead));
+  await waitCompanionRequests();
   const roomUrl = page.url();
   const returnToDiscovery = async () => {
+    const categories = waitCategories();
     if (['mobile-chromium','iphone-webkit'].includes(testInfo.project.name)) await page.getByRole('button', {name:'Назад к пространствам'}).click();
     else await page.locator('a[href="/"]:visible').first().click();
     await expect(page).toHaveURL(/\/$/);
+    await waitRead(categories);
+    await waitCompanionRequests();
   };
   const abortCount = () => page.evaluate(() => Number(sessionStorage.getItem('discovery-test-aborts') || 0));
   let pending = null, failNext = false;
@@ -377,19 +400,29 @@ test('discovery cancels pending appearance reads on reload and logout', async ({
     await expect(page.getByRole('heading', {name})).toBeVisible();
     expect(await abortCount()).toBeGreaterThan(before);
     await expect.poll(unloadCount).toBe(baselineUnload);
+    await waitCompanionRequests();
   } finally { await gate.release(); }
   // Navigate away from the completed view and revisit through real history.
   // Where supported the page may be restored from BFCache; otherwise it boots fresh.
+  const revisitMembers = waitRoomMembers();
   await page.goto(roomUrl); await expect(page.getByRole('heading', {name})).toBeVisible();
+  await Promise.all(revisitMembers.map(waitRead));
+  await waitCompanionRequests();
   await page.goBack();
   await expect(page.getByRole('heading', {name:'Найдите место, куда хочется вернуться'})).toBeVisible();
   await expect(page.getByRole('heading', {name})).toBeVisible();
   await expect.poll(unloadCount).toBe(baselineUnload);
+  await waitCompanionRequests();
   console.log('DISCOVERY_HISTORY_RESTORED', await page.evaluate(() => sessionStorage.getItem('discovery-test-restored') === 'true'));
-  await page.goto(roomUrl); await expect(page.getByRole('heading', {name})).toBeVisible();
   gate = holdNext();
   try {
-    await returnToDiscovery(); expect(await gate.ready).toBe(200);
+    // Fresh document starts the next real discovery batch. Only appearance
+    // is held; incidental category/member reads must not race document exit.
+    const logoutCategories = waitCategories();
+    await page.reload();
+    await waitRead(logoutCategories);
+    expect(await gate.ready).toBe(200);
+    await waitCompanionRequests();
     const before = await abortCount(), refreshBefore = refreshRequests;
     expect(await unloadCount()).toBe(baselineUnload + 1); await logout(page);
     await expect.poll(abortCount).toBeGreaterThan(before);
