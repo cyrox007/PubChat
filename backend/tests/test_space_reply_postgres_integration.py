@@ -27,7 +27,7 @@ from database import Database
 
 
 @asynccontextmanager
-async def reply_fixture(channel=None):
+async def reply_fixture(channel=None, target_count=2):
     """Only synthetic rows on the isolated CI PostgreSQL database."""
     ensure_models_registered()
     writer, peer, other = (uuid4() for _ in range(3))
@@ -59,7 +59,7 @@ async def reply_fixture(channel=None):
         if channel:
             db.add(MessageNotificationPreference(account_uid=peer_account,
                 native_push_space=channel == "native_push", web_push_space=channel == "web_push"))
-            for i in range(2):
+            for i in range(target_count):
                 if channel == "native_push":
                     db.add(NativePushDevice(account_uid=peer_account, installation_uid=uuid4(),
                         platform="android", provider="fcm", token=f"synthetic-{uuid4()}",
@@ -238,12 +238,15 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
     def test_workers_revalidate_between_targets_without_retrying_cancelled_space_reply(self):
         async def scenario():
             for channel in ("native_push", "web_push"):
-                modes = ["before", "after_success", "after_retryable", "after_read"]
+                modes = ["before", "after_success", "after_retryable", "after_read", "last_retryable",
+                         "last_live_retryable", "last_opt_out", "partial_success"]
                 if channel == "native_push":
                     modes.append("before_with_receipt")
+                else:
+                    modes.extend(["last_unexpected", "partial_unexpected"])
                 for mode in modes:
                     with self.subTest(channel=channel, mode=mode):
-                        async with reply_fixture(channel) as ids:
+                        async with reply_fixture(channel, target_count=1 if mode.startswith("last_") else 2) as ids:
                             self.assertEqual(await queue_fixture(ids), ids.peer_account)
                             async with Database.sessionmaker()() as db:
                                 ledger = (await db.execute(select(ExternalDeliveryLedger).where(
@@ -269,17 +272,30 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                             async def deliver(target, payload):
                                 calls.append(target.uid)
                                 self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room))
-                                # Commit from another independent session while the first
+                                # The live-retry control must retain existing backoff;
+                                # the partial cases preserve the first success.
+                                if mode == "last_live_retryable":
+                                    raise error_class("synthetic_retryable", retryable=True)
+                                if mode.startswith("partial_") and len(calls) == 1:
+                                    return "synthetic-provider-receipt"
+                                # Commit from another independent session while the
                                 # synthetic provider operation is in progress. No HTTP IO.
                                 async with Database.sessionmaker()() as db:
-                                    if mode == "after_read":
+                                    if mode == "last_opt_out":
+                                        field = "native_push_space" if channel == "native_push" else "web_push_space"
+                                        await db.execute(update(MessageNotificationPreference).where(
+                                            MessageNotificationPreference.account_uid == ids.peer_account).values(**{field: False}))
+                                        await db.commit()
+                                    elif mode == "after_read":
                                         await db.execute(update(UserNotification).where(
                                             UserNotification.account_uid == ids.peer_account).values(read_at=datetime.utcnow()))
                                         await db.commit()
                                     else:
                                         await soft_delete_message(db, "room", ids.reply, ids.writer)
-                                if mode == "after_retryable":
+                                if mode in {"after_retryable", "last_retryable", "last_opt_out", "partial_success"}:
                                     raise error_class("synthetic_retryable", retryable=True)
+                                if mode in {"last_unexpected", "partial_unexpected"}:
+                                    raise RuntimeError("synthetic_worker_error")
                                 return "synthetic-provider-receipt"
 
                             provider = SimpleNamespace(configured=True, send=AsyncMock(side_effect=deliver))
@@ -288,17 +304,22 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                             with patch.object(type(realtime_service), "distributed", new_callable=PropertyMock, return_value=True), \
                                  patch.object(native_push, "queue_native_push_for_unread", new_callable=AsyncMock, return_value=(0, 0)):
                                 stats = await worker(Database.sessionmaker(), provider=provider, max_deliveries=1)
-                            delivered = mode in {"after_success", "after_read", "before_with_receipt"}
-                            self.assertEqual(len(calls), 0 if mode.startswith("before") else 1)
+                            delivered = mode in {"after_success", "after_read", "before_with_receipt", "partial_success", "partial_unexpected"}
+                            retry = mode == "last_live_retryable"
+                            self.assertEqual(len(calls), 0 if mode.startswith("before") else 2 if mode.startswith("partial_") else 1)
                             self.assertEqual(stats.claimed, 1)
-                            self.assertEqual(stats.retried, 0)
+                            self.assertEqual(stats.retried, int(retry))
                             self.assertEqual(stats.delivered, int(delivered))
-                            self.assertEqual(stats.suppressed, int(not delivered))
+                            self.assertEqual(stats.suppressed, int(not delivered and not retry))
                             async with Database.sessionmaker()() as db:
                                 final = await db.get(ExternalDeliveryLedger, ledger_uid)
-                                self.assertEqual(final.status, "delivered" if delivered else "suppressed")
+                                self.assertEqual(final.status, "delivered" if delivered else "pending" if retry else "suppressed")
                                 self.assertIsNone(final.claim_token)
-                                self.assertIsNone(final.next_attempt_at)
+                                if retry:
+                                    self.assertIsNotNone(final.next_attempt_at)
+                                    self.assertGreater(final.next_attempt_at, final.attempted_at)
+                                else:
+                                    self.assertIsNone(final.next_attempt_at)
                                 if channel == "native_push":
                                     receipts = (await db.execute(select(NativePushDeliveryReceipt).where(
                                         NativePushDeliveryReceipt.ledger_uid == ledger_uid))).scalars().all()
@@ -307,6 +328,105 @@ class SpaceReplyPostgresIntegrationTests(unittest.TestCase):
                                         self.assertEqual(receipts[0].device_uid, prior_device_uid or calls[0])
                                         self.assertEqual(receipts[0].status, "delivered")
                             print(f"SPACE_REPLY_CANCEL_WORKER_POSTGRES_PASS channel={channel} mode={mode}", flush=True)
+        asyncio.run(scenario())
+
+    def test_workers_skip_reassigned_revoked_or_rotated_targets(self):
+        async def scenario():
+            for channel in ("native_push", "web_push"):
+                model = NativePushDevice if channel == "native_push" else WebPushSubscription
+                worker = (native_push.run_native_push_worker if channel == "native_push"
+                          else web_push.run_web_push_delivery_worker)
+                for mode in ("owner", "inactive", "address", "credentials"):
+                    with self.subTest(channel=channel, mode=mode):
+                        async with reply_fixture(channel) as ids:
+                            self.assertEqual(await queue_fixture(ids), ids.peer_account)
+                            calls = []
+                            stale = []
+
+                            async def deliver(target, payload):
+                                calls.append(target.uid)
+                                self.assertEqual(payload, space_reply_delivery.space_reply_push_payload(ids.room))
+                                if len(calls) != 1:
+                                    return "synthetic-provider-receipt"
+                                # The original fan-out list already exists. Commit the
+                                # change on another independent connection inside first send.
+                                async with Database.sessionmaker()() as db:
+                                    other = (await db.execute(select(model).where(
+                                        model.account_uid == ids.peer_account, model.uid != target.uid
+                                    ))).scalar_one()
+                                    stale.append(other.uid)
+                                    if mode == "owner":
+                                        other.account_uid = ids.other_account
+                                    elif mode == "inactive":
+                                        if channel == "native_push":
+                                            other.revoked_at = datetime.utcnow()
+                                        else:
+                                            await db.delete(other)
+                                    elif mode == "address":
+                                        if channel == "native_push":
+                                            other.token = f"synthetic-rotated-{uuid4()}"
+                                            other.token_hash = native_push.token_fingerprint(other.token)
+                                        else:
+                                            other.endpoint = f"https://push.invalid/rotated-{uuid4()}"
+                                            other.endpoint_hash = web_push.endpoint_fingerprint(other.endpoint)
+                                    elif channel == "native_push":
+                                        other.platform, other.provider = "ios", "apns"
+                                    else:
+                                        other.p256dh, other.auth = "rotated-key", "rotated-auth"
+                                    await db.commit()
+                                return "synthetic-provider-receipt"
+
+                            provider = SimpleNamespace(configured=True, send=AsyncMock(side_effect=deliver))
+                            with patch.object(type(realtime_service), "distributed", new_callable=PropertyMock, return_value=True), \
+                                 patch.object(native_push, "queue_native_push_for_unread", new_callable=AsyncMock, return_value=(0, 0)):
+                                stats = await worker(Database.sessionmaker(), provider=provider, max_deliveries=1)
+                            self.assertEqual(len(stale), 1)
+                            self.assertEqual(len(calls), 1)
+                            self.assertNotIn(stale[0], calls)
+                            self.assertEqual((stats.delivered, stats.retried), (1, 0))
+                            async with Database.sessionmaker()() as db:
+                                ledger = (await db.execute(select(ExternalDeliveryLedger).where(
+                                    ExternalDeliveryLedger.account_uid == ids.peer_account,
+                                    ExternalDeliveryLedger.channel == channel))).scalar_one()
+                                self.assertEqual(ledger.status, "delivered")
+                                if channel == "native_push":
+                                    receipts = (await db.execute(select(NativePushDeliveryReceipt).where(
+                                        NativePushDeliveryReceipt.ledger_uid == ledger.uid))).scalars().all()
+                                    self.assertEqual([(r.device_uid, r.status) for r in receipts], [(calls[0], "delivered")])
+                            print(f"SPACE_REPLY_TARGET_REVALIDATION_POSTGRES_PASS channel={channel} mode={mode}", flush=True)
+        asyncio.run(scenario())
+
+    def test_terminal_response_never_revokes_reassigned_target(self):
+        async def scenario():
+            for channel in ("native_push", "web_push"):
+                with self.subTest(channel=channel):
+                    async with reply_fixture(channel, target_count=1) as ids:
+                        self.assertEqual(await queue_fixture(ids), ids.peer_account)
+                        model = NativePushDevice if channel == "native_push" else WebPushSubscription
+                        worker = (native_push.run_native_push_worker if channel == "native_push"
+                                  else web_push.run_web_push_delivery_worker)
+                        calls = []
+                        async def deliver(target, payload):
+                            calls.append(target.uid)
+                            await change_fixture(model, model.uid == target.uid, account_uid=ids.other_account)
+                            if channel == "native_push":
+                                raise native_push.NativePushProviderError("synthetic_terminal", retryable=False, terminal_device=True)
+                            raise web_push.WebPushProviderError("synthetic_terminal", retryable=False, terminal_subscription=True)
+                        provider = SimpleNamespace(configured=True, send=AsyncMock(side_effect=deliver))
+                        with patch.object(type(realtime_service), "distributed", new_callable=PropertyMock, return_value=True), \
+                             patch.object(native_push, "queue_native_push_for_unread", new_callable=AsyncMock, return_value=(0, 0)):
+                            stats = await worker(Database.sessionmaker(), provider=provider, max_deliveries=1)
+                        self.assertEqual(len(calls), 1)
+                        async with Database.sessionmaker()() as db:
+                            row = await db.get(model, calls[0])
+                            self.assertIsNotNone(row)
+                            self.assertEqual(row.account_uid, ids.other_account)
+                            if channel == "native_push":
+                                self.assertIsNone(row.revoked_at)
+                                self.assertEqual(stats.terminal_devices_revoked, 0)
+                            else:
+                                self.assertEqual(stats.terminal_subscriptions_removed, 0)
+                        print(f"SPACE_REPLY_TERMINAL_TARGET_REVALIDATION_POSTGRES_PASS channel={channel}", flush=True)
         asyncio.run(scenario())
 
 

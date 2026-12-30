@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import jwt
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -548,14 +548,36 @@ async def _mark_receipt(
     return True
 
 
-async def _revoke_terminal_device(session_factory: async_sessionmaker[AsyncSession], uid: UUID) -> None:
+def _target_identity(account_uid: UUID, target: NativePushTarget):
+    return (
+        NativePushDevice.uid == target.uid,
+        NativePushDevice.account_uid == account_uid,
+        NativePushDevice.revoked_at.is_(None),
+        NativePushDevice.token == target.token,
+        NativePushDevice.provider == target.provider,
+        NativePushDevice.platform == target.platform,
+    )
+
+
+async def _target_is_current(db: AsyncSession, account_uid: UUID, target: NativePushTarget) -> bool:
+    result = await db.execute(select(NativePushDevice.uid).where(*_target_identity(account_uid, target)))
+    return result.scalar_one_or_none() is not None
+
+
+async def _revoke_terminal_device(
+    session_factory: async_sessionmaker[AsyncSession], account_uid: UUID, target: NativePushTarget,
+) -> bool:
+    # Provider I/O may overlap a new login or token rotation. A terminal result
+    # applies only to the same current registration, not whoever owns its UID now.
     async with session_factory() as db:
-        result = await db.execute(select(NativePushDevice).where(NativePushDevice.uid == uid).limit(1))
-        item = result.scalar_one_or_none()
-        if item and item.revoked_at is None:
-            item.revoked_at = datetime.utcnow()
-            item.updated_at = datetime.utcnow()
-            await db.commit()
+        result = await db.execute(
+            update(NativePushDevice).where(*_target_identity(account_uid, target))
+            .values(revoked_at=datetime.utcnow(), updated_at=datetime.utcnow())
+            .returning(NativePushDevice.uid)
+        )
+        revoked = result.scalar_one_or_none() is not None
+        await db.commit()
+        return revoked
 
 
 async def run_native_push_worker(
@@ -625,8 +647,12 @@ async def run_native_push_worker(
                     preference = await db.get(MessageNotificationPreference, claim.account_uid)
                     payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
                     reply_cancelled = not (preference and preference.native_push_space and payload_for_claim)
+                if not reply_cancelled and not await _target_is_current(db, claim.account_uid, target):
+                    continue
             if reply_cancelled:
                 break
+            # The fresh registration check has completed; do not hold its
+            # transaction (or a row lock) across the provider request.
             try:
                 provider_id = await provider.send(target, payload_for_claim)
                 async with session_factory() as db:
@@ -635,8 +661,8 @@ async def run_native_push_worker(
                 if exc.terminal_device:
                     async with session_factory() as db:
                         await _mark_receipt(db, claim, target.uid, status="terminal", failure=exc.failure_class)
-                    await _revoke_terminal_device(session_factory, target.uid)
-                    stats.terminal_devices_revoked += 1
+                    revoked = await _revoke_terminal_device(session_factory, claim.account_uid, target)
+                    stats.terminal_devices_revoked += int(revoked)
                 elif exc.retryable:
                     retryable_failure = exc
                 else:
@@ -648,12 +674,20 @@ async def run_native_push_worker(
         # while B still needs a retry. Durable receipts skip A on the next run.
         if retryable_failure and not reply_cancelled:
             async with session_factory() as db:
-                retried = await _retry(db, claim, now=current, failure=retryable_failure.failure_class)
-            if retried:
-                stats.retried += 1
-            else:
-                stats.failed += 1
-            continue
+                # The last (or only) provider operation may have overlapped
+                # deletion/read/revocation. Recheck even without another target.
+                if is_reply:
+                    preference = await db.get(MessageNotificationPreference, claim.account_uid)
+                    payload_for_claim = await space_reply_claim_payload(db, claim.aggregate_key, claim.account_uid)
+                    reply_cancelled = not (preference and preference.native_push_space and payload_for_claim)
+                if not reply_cancelled:
+                    retried = await _retry(db, claim, now=current, failure=retryable_failure.failure_class)
+            if not reply_cancelled:
+                if retried:
+                    stats.retried += 1
+                else:
+                    stats.failed += 1
+                continue
 
         async with session_factory() as db:
             completed = (await db.execute(
