@@ -98,6 +98,15 @@ jobs:
       - name: Run branded Chrome, Edge and iPhone WebKit
         working-directory: frontend
         run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.extended.config.mjs
+      - name: Save synthetic browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extended-browser-failures
+          path: |
+            frontend/test-results/**/test-failed-*.png
+            frontend/test-results/**/error-context.md
+          if-no-files-found: warn
   native-safari:
     runs-on: macos-15
     timeout-minutes: 18

@@ -253,3 +253,37 @@ test('registration, refresh rotation, logout and login survive real browser cook
 
   expect(pageErrors).toEqual([]);
 });
+
+// Layout-only regression. The full journey above still authenticates against
+// PostgreSQL; here a controlled failing login proves a real tap reached its
+// submit handler without dismissing or bypassing the installation promotion.
+test('iPhone installation guidance never covers guest form controls', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'iphone-webkit', 'iPhone install guidance regression');
+  const prompt = page.getByRole('region', { name: 'PubChat можно установить' });
+  await page.route('**/api/csrf/get', route => route.fulfill({ json: { csrf_token: 'layout-test-proof' } }));
+  await page.route('**/api/identity/v2/login', route => route.fulfill({
+    status: 401, json: { detail: 'Synthetic layout test login rejected' },
+  }));
+  for (const [width, height] of [[320, 568], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/login');
+    await expect(prompt).toBeVisible();
+    await prompt.getByRole('button', { name: 'Как установить' }).tap();
+    await expect(prompt.getByRole('status')).toBeVisible();
+    const card = page.locator('.auth-card');
+    const layout = await page.evaluate(() => {
+      const form = document.querySelector('.auth-card').getBoundingClientRect();
+      const offer = document.querySelector('.install-prompt').getBoundingClientRect();
+      return { formBottom: form.bottom, promptTop: offer.top };
+    });
+    expect(layout.promptTop).toBeGreaterThanOrEqual(layout.formBottom - 1);
+    await card.getByLabel('Логин или email').fill('pwsynthetic');
+    await card.getByLabel('Пароль').fill(PASSWORD);
+    const submission = page.waitForRequest(request =>
+      request.url().endsWith('/api/identity/v2/login') && request.method() === 'POST');
+    await card.getByRole('button', { name: 'Войти', exact: true }).tap({ timeout: 5000 });
+    await submission;
+    await expect(prompt).toBeVisible();
+    await expect(card.getByRole('alert')).toBeVisible();
+  }
+});

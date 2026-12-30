@@ -1,7 +1,10 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
-const props = defineProps({ allowPrompt: { type: Boolean, default: true } });
+const props = defineProps({
+    allowPrompt: { type: Boolean, default: true },
+    inline: { type: Boolean, default: false },
+});
 const installEvent = ref(null);
 const dismissed = ref(false);
 const installed = ref(false);
@@ -57,7 +60,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-	<aside v-if="canInstall" class="install-prompt" role="region" aria-labelledby="pubchat-install-title">
+	<aside v-if="canInstall" class="install-prompt" :class="{ 'install-prompt--inline': inline }" role="region" aria-labelledby="pubchat-install-title">
 		<div class="install-prompt__icon" aria-hidden="true"><i class="fas fa-mobile-screen-button"></i></div>
 		<div class="install-prompt__copy">
 			<strong id="pubchat-install-title">PubChat можно установить</strong>
@@ -109,5 +112,16 @@ onUnmounted(() => {
 @media (max-width: 720px) {
 	.install-prompt { right: .6rem; bottom: calc(5.35rem + env(safe-area-inset-bottom)); width: calc(100vw - 1.2rem); }
 	.install-prompt__actions { display: grid; grid-template-columns: 1fr 1fr; }
+}
+/* Guest authentication must never require dismissing an installation
+   promotion to reach an input, link, or submit button. Keep it in the
+   document flow after the form, including short viewports and text zoom. */
+.install-prompt.install-prompt--inline {
+	position: static;
+	z-index: auto;
+	flex: 0 0 auto;
+	margin: var(--ui-space-2) auto var(--ui-space-4);
+	width: min(26rem, calc(100% - 1.2rem));
+	box-sizing: border-box;
 }
 </style>

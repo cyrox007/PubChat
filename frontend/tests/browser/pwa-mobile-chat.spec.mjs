@@ -9,6 +9,8 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
     baseURL: process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173',
   });
   const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  page.setDefaultNavigationTimeout(15_000);
   try {
     await page.goto('/registration');
     if (testInfo.project.name !== 'mobile-chromium') {
@@ -76,7 +78,7 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
         expect(box.width).toBeLessThanOrEqual(box.viewportWidth + 1);
         expect(box.topbar).toBeGreaterThanOrEqual(-1);
         expect(box.routeMoved).toBe(false);
-        await page.screenshot({path: testInfo.outputPath(surface + '-' + width + '.png')});
+        await page.screenshot({timeout: 10_000, path: testInfo.outputPath(surface + '-' + width + '.png')});
       }
       // Playwright does not expose a native finger-swipe API across these
       // engines: dispatch the gesture then perform its actual DOM scrolling.
@@ -117,14 +119,14 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
       });
       await expect(page.locator('.mobile-nav')).toBeHidden();
     };
-    await exercise('space', '.message-stream');
+    await test.step('Space viewport, scrolling and keyboard', () => exercise('space', '.message-stream'));
     await page.getByRole('button', {name:'Назад к пространствам'}).click();
     await expect(page).toHaveURL(/\/$/);
     await expect(page.locator('.mobile-nav a:visible')).toHaveCount(5);
     await page.locator('a[href="/messenger"]:visible').first().click();
     await expect(page).toHaveURL(/\/messenger$/);
     await expect(page.locator('.dm-shell')).toBeVisible();
-    await exercise('dm', '.dm-stream');
+    await test.step('Messenger viewport, scrolling and keyboard', () => exercise('dm', '.dm-stream'));
     await expect(page.locator('.dm-conversation .live-presence')).toHaveCount(0);
     await expect(page.locator('.dm-conversation__header .call-launcher button')).toHaveCount(2);
     await page.getByRole('button', {name:'Назад к разговорам'}).click();
@@ -133,7 +135,14 @@ test('installed-app guidance and bounded real chat views preserve the latest mes
     await page.getByRole('button', {name:'Непрочитанные'}).click();
     await expect(page.getByText('Нет непрочитанных разговоров')).toBeVisible();
     await page.getByRole('button',{name:'Все',exact:true}).click();
-  } finally { await context.close(); }
+  } catch (error) {
+    // Preserve the actual failing action even if WebKit teardown stalls.
+    console.error('PWA scenario failed before context disposal:', error.message);
+    throw error;
+  }
+  // The runner owns the context on failure. Closing here would mask the
+  // original assertion/action if the WebKit transport is already timing out.
+  await context.close();
 });
 
 test('actual service worker offline navigation contains no private HTML', async ({ browser }, testInfo) => {
