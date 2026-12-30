@@ -50,9 +50,29 @@ test('Device sessions: real current and remote controls, privacy and responsive 
       for(const width of ['iphone-webkit','mobile-chromium'].includes(testInfo.project.name)?[320,390,430]:[320,390,1440]){
         await page.setViewportSize({width,height:844});await page.evaluate(()=>window.scrollTo(0,0));
         const measure=()=>page.locator('.device-settings').evaluate(el=>({width:innerWidth,scrollWidth:document.documentElement.scrollWidth,first:Math.round(el.querySelector('.device-card').getBoundingClientRect().top),firstBottom:Math.round(el.querySelector('.device-card').getBoundingClientRect().bottom),currentFirst:el.querySelector('.device-card').classList.contains('device-card--current'),currentTop:Math.round(el.querySelector('.device-card--current').getBoundingClientRect().top),surface:getComputedStyle(el.querySelector('.device-card')).backgroundColor,targets:[...el.querySelectorAll('button,a')].filter(b=>b.getClientRects().length).map(b=>({w:b.getBoundingClientRect().width,h:b.getBoundingClientRect().height}))}));
-        if(!baseline)await expect.poll(async()=>{const m=await measure();return m.surface===(theme==='dark'?'rgb(25, 31, 53)':'rgb(255, 255, 255)');}).toBe(true);
+        if(!baseline){
+          // Route transition may briefly leave the previous frame mounted;
+          // verify the actual target route is the sole settled frame.
+          await expect(page.locator('.app-content > .route-view-frame')).toHaveCount(1);
+          await expect(page.locator('.route-view-frame .device-settings')).toBeVisible();
+          await expect(page.locator('.ui-route-enter-active,.ui-route-leave-active')).toHaveCount(0);
+          await expect(page.locator('.app-content')).toHaveAttribute('aria-busy','false');
+          // Independently settle media queries and actual geometry over three
+          // consecutive paint samples. No pass threshold participates in this
+          // readiness signal; the strict assertions below run once afterward.
+          await expect.poll(async()=>page.evaluate(async target=>{
+            if(document.fonts.status!=='loaded')return false;
+            if(innerWidth!==target || matchMedia('(max-width:680px)').matches!==(target<=680))return false;
+            const sample=()=>{const root=document.querySelector('.device-settings'),card=root?.querySelector('.device-card');if(!root||!card)return '';
+              const a=root.getBoundingClientRect(),b=card.getBoundingClientRect();
+              return JSON.stringify([innerWidth,document.documentElement.clientWidth,document.documentElement.scrollWidth,Math.round(a.x),Math.round(a.width),Math.round(b.y),Math.round(b.width),getComputedStyle(card).backgroundColor]);};
+            const samples=[];
+            for(let i=0;i<3;i++){await new Promise(r=>requestAnimationFrame(r));samples.push(sample());}
+            return Boolean(samples[0])&&samples.every(s=>s===samples[0]);
+          },width),{timeout:6000,message:`Actual viewport/route settled ${theme} ${width}`}).toBe(true);
+        }
         const m=await measure();console.log('DEVICES_LAYOUT',theme,JSON.stringify(m));
-        if(!baseline){expect(m.scrollWidth).toBeLessThanOrEqual(width+1);expect(m.currentFirst).toBe(true);expect(m.first).toBeLessThan(370);expect(m.targets.every(b=>b.w>=44&&b.h>=44)).toBe(true);}
+        if(!baseline){expect(m.scrollWidth).toBeLessThanOrEqual(width+1);expect(m.currentFirst).toBe(true);expect(m.first).toBeLessThan(370);expect(m.surface).toBe(theme==='dark'?'rgb(25, 31, 53)':'rgb(255, 255, 255)');expect(m.targets.every(b=>b.w>=44&&b.h>=44)).toBe(true);}
         await shot(`${theme}-${width}`);
       }
     }
