@@ -1,13 +1,13 @@
 <template>
 	<div class="registrations-table">
-		<h3>Последние регистрации</h3>
+		<h3>Последние исторические профили</h3>
 		<div v-if="users.length === 0" class="empty-message">
 			Нет данных о пользователях
 		</div>
 		<table v-else>
 			<thead>
 				<tr>
-					<th>Имя пользователя</th>
+					<th>Имя профиля</th>
 					<th>Дата регистрации</th>
 				</tr>
 			</thead>

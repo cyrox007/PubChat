@@ -1,7 +1,7 @@
 <template>
 	<section class="dashboard">
 		<header class="dashboard-header">
-			<div><p class="eyebrow">Обзор платформы</p><h1>Административная консоль</h1><p>Ключевые показатели PubChat и текущая активность.</p></div>
+			<div><p class="eyebrow">Обзор платформы</p><h1>Административная консоль</h1><p>Сводка аккаунтов и исторических профилей. Онлайн и популярность комнат относятся только к текущему процессу сервера.</p></div>
 			<button class="ui-button ui-button--secondary refresh-button" :disabled="loading" aria-label="Обновить статистику" @click="loadStats"><i class="fas fa-sync-alt" :class="{ spinning: loading }" aria-hidden="true"></i><span>Обновить</span></button>
 		</header>
 
@@ -9,21 +9,22 @@
 
 		<template v-else>
 			<div class="stats-grid">
-				<StatCard title="Всего пользователей" :value="stats.total_users" icon="users" color="blue" />
-				<StatCard title="Онлайн сейчас" :value="stats.online_users" icon="user-check" color="green" />
-				<StatCard title="Активных комнат" :value="stats.active_rooms" icon="comments" color="purple" />
-				<StatCard title="Новых сегодня" :value="stats.new_today" icon="user-plus" color="orange" />
+				<StatCard title="Всего аккаунтов" :value="stats.total_accounts ?? '—'" icon="users" color="blue" />
+				<StatCard title="Онлайн (этот процесс)" :value="stats.online_scope === 'current_process' ? stats.online_users : '—'" icon="user-check" color="green" />
+				<StatCard title="Действующих комнат" :value="stats.active_rooms" icon="comments" color="purple" />
+				<StatCard title="Новых аккаунтов сегодня (UTC)" :value="stats.new_accounts_today ?? '—'" icon="user-plus" color="orange" />
 			</div>
 
 			<div class="charts-grid">
-				<ChartContainer title="Пользователи по полу"><GenderChart :data="stats.gender_data" /></ChartContainer>
-				<ChartContainer title="География пользователей"><GeoChart :data="stats.geo_data" /></ChartContainer>
-				<ChartContainer title="Устройства"><DevicesChart :data="stats.devices_data" /></ChartContainer>
-				<ChartContainer title="Активность по времени"><ActivityChart :data="stats.activity_data" /></ChartContainer>
+				<ChartContainer title="Пол (исторические профили)"><GenderChart :data="stats.gender_data" /></ChartContainer>
+				<ChartContainer title="География (исторические профили)"><GeoChart :data="stats.geo_data" /></ChartContainer>
+				<ChartContainer title="Действующие legacy-записи устройств"><DevicesChart :data="stats.devices_data" /></ChartContainer>
+				<ChartContainer title="Последняя активность исторических профилей (24 ч, UTC)"><ActivityChart :data="stats.activity_data" /></ChartContainer>
 			</div>
 
 			<div class="tables-section">
-				<PopularRoomsTable :rooms="stats.popular_rooms" />
+				<PopularRoomsTable v-if="stats.popular_rooms_scope === 'current_process'" :rooms="stats.popular_rooms" />
+				<div v-else class="dashboard-state ui-surface">Область статистики комнат неизвестна.</div>
 				<RecentRegistrationsTable :users="stats.recent_users" />
 			</div>
 		</template>
@@ -42,7 +43,7 @@ import PopularRoomsTable from '@/components/AdminComponents/Tables/PopularRoomsT
 import RecentRegistrationsTable from '@/components/AdminComponents/Tables/RecentRegistrationsTable.vue';
 import AdminService from '@/API/Admin/AdminService';
 
-const emptyStats = () => ({ total_users: 0, online_users: 0, active_rooms: 0, new_today: 0, gender_data: [], geo_data: [], devices_data: { browsers: [], os: [], device_types: [], brands: [], active_now: 0 }, activity_data: [], popular_rooms: [], recent_users: [] });
+const emptyStats = () => ({ total_users: 0, total_accounts: null, new_accounts_today: null, online_scope: null, popular_rooms_scope: null, online_users: 0, active_rooms: 0, new_today: 0, gender_data: [], geo_data: [], devices_data: { browsers: [], os: [], device_types: [], brands: [], active_now: 0 }, activity_data: [], popular_rooms: [], recent_users: [] });
 const stats = ref(emptyStats());
 const loading = ref(false);
 const error = ref('');

@@ -1,5 +1,10 @@
 import { useStore } from 'vuex';
 
+// These predicates only control navigation. The API independently authorizes
+// the current Account using platform RBAC, not these client-side role hints.
+export const hasAdminRole = role => ['admin', 'superadmin'].includes(role);
+export const hasPlatformModeratorRole = role => role === 'moderator' || hasAdminRole(role);
+
 export function hasAccess(allowedRoles, options = {}) {
 	const store = useStore();
 	const userRole = store.getters['getUser'].global_role || 'guest'; // Получаем роль из хранилища
