@@ -35,6 +35,7 @@ def create_app() -> FastAPI:
     from views.engagement import round_routers as engagement_round_routes
     from views.engagement import routers as engagement_routes
     from views.identity import routers as identity_routes
+    from views.media import local_upload_routers
     from views.messages import routers as message_routes
     from views.messenger import routers as http_routers_messenger
     from views.messenger import ws_routers as ws_routers_messenger
@@ -113,6 +114,7 @@ def create_app() -> FastAPI:
     call_routes.install(app)
     call_ws_routes.install(app)
     message_routes.install(app)
+    local_upload_routers.install(app)
     admin_routers.install(app)
     admin_profile_routes.install(app)
     admin_operations_routes.install(app)

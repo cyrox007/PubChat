@@ -30,6 +30,12 @@ def build_server_options() -> dict:
         "forwarded_allow_ips": os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
     }
 
+    if config.LOCAL_MEDIA_UPLOAD_API_ENABLED:
+        config.ensure_local_media_upload_settings()
+        # The local test API cannot rely on a proxy-rewritten peer address.
+        # The route independently rejects forwarding headers.
+        options.update(proxy_headers=False, forwarded_allow_ips="")
+
     if config.DEBUG:
         options.update(
             host=os.getenv("SERVER_HOST", "0.0.0.0"),
