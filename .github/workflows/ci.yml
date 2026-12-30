@@ -105,7 +105,9 @@ jobs:
       - name: Verify Account media quota and reservation ledger on PostgreSQL
         env:
           PUBCHAT_MEDIA_QUOTA_POSTGRES: "1"
-        run: python -m unittest tests.test_media_quota_postgres_integration -v
+        run: |
+          python -m unittest tests.test_media_quota_postgres_integration -v
+          python -m unittest tests.test_media_asset_postgres_integration -v
       - name: Verify real Uvicorn HTTP and WebSocket transport redaction (R23)
         env:
           PUBCHAT_R23_TRANSPORT_INTEGRATION: "1"

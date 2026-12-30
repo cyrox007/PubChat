@@ -28,6 +28,25 @@ class LocalMediaStorageTests(unittest.TestCase):
         self.storage = LocalMediaStorage(self.root)
         self.key = uuid4()
 
+    def test_private_root_overlap_is_rejected(self):
+        for overlapping in (self.root, self.root.parent, self.root / "public"):
+            with self.subTest(path=overlapping), self.assertRaises(ValueError):
+                self.storage.ensure_disjoint(overlapping)
+        self.storage.ensure_disjoint(self.root.with_name("unrelated-root"))
+
+    def test_discard_is_scoped_to_intent_key(self):
+        sibling = uuid4()
+        data = b"fixture"
+        for key in (self.key, sibling):
+            self.storage.put(key, BytesIO(data), metadata(data))
+            (self.root / f".pending-{key.hex}-fixture").write_bytes(b"partial")
+        self.storage.discard_uncommitted(self.key)
+        self.storage.discard_uncommitted(self.key)
+        self.assertIsNone(self.storage.head(self.key))
+        self.assertEqual(self.storage.head(sibling), metadata(data))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()),
+                         sorted([sibling.hex, f".pending-{sibling.hex}-fixture"]))
+
     def test_roundtrip_head_and_delete(self):
         data = b"synthetic object" * 100000
         self.assertIsNone(self.storage.head(self.key))
