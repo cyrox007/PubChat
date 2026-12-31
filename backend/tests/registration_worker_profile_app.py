@@ -4,9 +4,8 @@ import os
 import time
 
 from app import app
-from run_server import build_server_options
+from run_server import run_app
 from utils.password import _run_password_work, hash_password, verify_password, password_workload
-import uvicorn
 
 if os.getenv("PUBCHAT_PRODUCTION_RELOAD_INTEGRATION") != "1":
     raise RuntimeError("Only permitted in isolated reload integration")
@@ -37,4 +36,4 @@ async def password_work(lane: str="registration", cancel: bool=False):
 
 
 if __name__ == "__main__":
-    uvicorn.run("tests.registration_worker_profile_app:app",**build_server_options())
+    run_app("tests.registration_worker_profile_app:app")
