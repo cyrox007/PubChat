@@ -320,9 +320,21 @@ const toggleWebPush = async () => {
 	}
 };
 
+const handleAccessDenial = (error) => {
+    const status = error.response?.status;
+    if (status !== 401 && status !== 403) return false;
+    // Invalidate pending list reads so a response from before the denial cannot restore private notices.
+    loadGeneration += 1;
+    loading.value = false;
+    terminalError.value = true;
+    items.value = [];
+    errorMessage.value = 'Доступ к уведомлениям ограничен. Проверьте состояние учётной записи.';
+    return true;
+};
+
 const load = async ({ silent = false } = {}) => {
     // A background refresh must not supersede the explicit loading state.
-    if (silent && (loading.value || terminalError.value || markingAll.value)) return;
+    if (terminalError.value || (silent && (loading.value || markingAll.value))) return;
     const generation = ++loadGeneration;
     if (!silent) {
         loading.value = true;
@@ -339,13 +351,7 @@ const load = async ({ silent = false } = {}) => {
         store.dispatch('notifications/setUnread', response.data.unread || 0);
     } catch (error) {
         if (generation !== loadGeneration) return;
-        const status = error.response?.status;
-        if (status === 401 || status === 403) {
-            // Never leave previously retrieved private notices visible after denial.
-            terminalError.value = true;
-            items.value = [];
-            errorMessage.value = 'Доступ к уведомлениям ограничен. Проверьте состояние учётной записи.';
-        } else if (!silent) {
+        if (!handleAccessDenial(error) && !silent) {
             errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
         }
     } finally {
@@ -361,23 +367,29 @@ const markAll = async () => {
 	loadGeneration += 1;
 	try {
 		await NotificationService.markAllRead();
+		if (terminalError.value) return;
 		items.value = items.value.map((item) => ({ ...item, is_read: true }));
 		store.dispatch('notifications/setUnread', 0);
-	} catch {
-		errorMessage.value = 'Не удалось обновить состояние уведомлений.';
+	} catch (error) {
+		if (!handleAccessDenial(error) && !terminalError.value) {
+			errorMessage.value = 'Не удалось обновить состояние уведомлений.';
+		}
 	} finally {
 		markingAll.value = false;
 	}
 };
 
 const openNotification = async (item) => {
+	if (terminalError.value) return;
 	if (!item.is_read) {
 		try {
 			const response = await NotificationService.markRead(item.uid);
+			if (terminalError.value) return;
 			const index = items.value.findIndex((candidate) => candidate.uid === item.uid);
 			if (index >= 0) items.value[index] = response.data.notification;
 			store.dispatch('notifications/decrementUnread');
-		} catch {
+		} catch (error) {
+			if (handleAccessDenial(error) || terminalError.value) return;
 			// Navigation stays useful even if read-state update temporarily fails.
 		}
 	}

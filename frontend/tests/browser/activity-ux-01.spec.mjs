@@ -156,3 +156,86 @@ test('Activity inbox before settings, responsive accessible states', async ({ br
     await screenshot('forbidden-320');
   }finally{release?.();await c.close()}
 });
+
+test.describe('Activity mutation failures', () => {
+  // Match the existing Activity fixture: intercept API calls, not cached service-worker data.
+  test.use({serviceWorkers:'block'});
+  for (const action of ['single', 'all']) {
+    test(`Activity ${action} read denial clears private inbox and prevents navigation`, async ({ page }) => {
+      const fixture = structuredClone(items);
+      // A real route target, but no real user's content or identity.
+      fixture[0].context_space_uid = '00000000-0000-4000-8000-000000000321';
+      let denied = 0, transient = action === 'all';
+      let holdList = false, releaseList, listHeld = false;
+      await page.route(/\/api\/notifications\/v1(?:\/|\?|$)/, async route => {
+        const {pathname: path} = new URL(route.request().url());
+        if (path.endsWith('/read') || path.endsWith('/read-all')) {
+          expect(path.endsWith(action === 'single' ? '/read' : '/read-all')).toBe(true);
+          if (transient) {
+            transient = false;
+            return route.fulfill({status:503,json:{detail:'synthetic unavailable'}});
+          }
+          denied++;
+          return route.fulfill({status:403,json:{detail:'synthetic access denied'}});
+        }
+        if (path.endsWith('/sync') || path.endsWith('/unread-count')) return route.fulfill({json:{unread:2}});
+        if (path.endsWith('/message-preferences')) return route.fulfill({json:{preferences:{}}});
+        if (path.endsWith('/web-push/config')) return route.fulfill({json:{enabled:false}});
+        if (path.endsWith('/subscriptions/status')) return route.fulfill({json:{registered_devices:0}});
+        if (path === '/api/notifications/v1') {
+          if (holdList && new URL(route.request().url()).searchParams.get('limit') === '100') {
+            holdList = false;
+            listHeld = true;
+            await new Promise(resolve => { releaseList = resolve; });
+          }
+          return route.fulfill({json:{notifications:fixture,unread:2}});
+        }
+        return route.continue();
+      });
+      await page.goto('/registration');
+      await page.getByLabel('Как вас называть?').fill('Activity denial fixture');
+      await page.getByLabel('Уникальный адрес').fill('pwdeny'+Date.now().toString(36)+Math.random().toString(36).slice(2,5));
+      await page.getByRole('button',{name:'Продолжить'}).click();
+      await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+      await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+      await page.getByRole('button',{name:'Войти в PubChat'}).click();
+      await expect(page).toHaveURL(/\/$/);
+      await page.locator('.mobile-nav a[href="/notifications"]:visible,.topbar-actions a[href="/notifications"]:visible').last().click();
+      await expect(page.locator('.notification-card')).toHaveCount(3);
+      if (action === 'all') {
+        // A temporary mutation failure remains retryable; it must not clear the inbox.
+        await page.getByRole('button',{name:'Прочитать все'}).click();
+        await expect(page.getByText('Не удалось обновить состояние уведомлений.')).toBeVisible();
+        await expect(page.locator('.notification-card')).toHaveCount(3);
+        await expect(page.getByRole('button',{name:'Прочитать все'})).toBeEnabled();
+      }
+      try {
+        // Start a real list request before the denied mutation. Its late successful
+        // response must not reopen access or repopulate the previously loaded inbox.
+        holdList = true;
+        await page.evaluate(() => window.dispatchEvent(new Event('pubchat:notifications-changed')));
+        await expect.poll(() => listHeld).toBe(true);
+        if (action === 'single') await page.locator('.notification-card').filter({hasText:fixture[0].title}).click();
+        else await page.getByRole('button',{name:'Прочитать все'}).click();
+        await expect.poll(()=>denied).toBe(1);
+        await expect(page.getByText('Уведомления недоступны')).toBeVisible();
+        const lateResponse = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === '/api/notifications/v1' && url.searchParams.get('limit') === '100' && response.status() === 200;
+        });
+        releaseList(); releaseList = undefined;
+        await (await lateResponse).finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await expect(page.getByText('Уведомления недоступны')).toBeVisible();
+        await expect(page).toHaveURL(/\/notifications$/);
+        await expect(page.locator('.notification-card')).toHaveCount(0);
+        await expect(page.locator('.delivery-card')).toHaveCount(0);
+        await expect(page.getByText('Статус недоступен')).toBeVisible();
+        await expect(page.getByRole('button',{name:'Обновить уведомления'})).toBeDisabled();
+        await expect(page.getByRole('button',{name:'Прочитать все'})).toBeDisabled();
+        await expect(page.getByRole('button',{name:'Повторить',exact:true})).toHaveCount(0);
+        await expect(page.getByText('Уведомлений пока нет')).toHaveCount(0);
+      } finally { releaseList?.(); }
+    });
+  }
+});

@@ -284,6 +284,181 @@ test('registration, refresh rotation, logout and login survive real browser cook
   expect(pageErrors).toEqual([]);
 });
 
+// Real authenticated response, intentionally withheld at the browser transport.
+// A document/view exit must explicitly abort the request, not mask an error.
+test('discovery cancels pending appearance reads on reload and logout', async ({ page, context }, testInfo) => {
+  test.setTimeout(90_000);
+  const pageErrors = [], discoveryErrors = [];
+  const failedRequests = new WeakMap();
+  page.on('requestfailed', request => failedRequests.set(request, request.failure()?.errorText));
+  let refreshRequests = 0;
+  const companionRequests = new Set();
+  page.on('request', request => {
+    if (request.url().endsWith('/api/identity/v2/refresh')) refreshRequests++;
+    if (request.url().includes('/api/') && !request.url().endsWith('/api/appearance/v1/spaces/batch')) companionRequests.add(request);
+  });
+  page.on('requestfinished', request => companionRequests.delete(request));
+  page.on('requestfailed', request => companionRequests.delete(request));
+  const waitCompanionRequests = () => expect.poll(() => companionRequests.size).toBe(0);
+  const waitRoomMembers = () => ['active', 'pending'].map(status => page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname.includes('/api/spaces/v1/') && url.pathname.endsWith('/members') && url.searchParams.get('status') === status;
+  }));
+  const waitRead = async pending => {
+    const response = await pending;
+    expect(response.ok()).toBe(true);
+    expect(await response.finished()).toBeNull();
+  };
+  const waitCategories = () => page.waitForResponse(response => response.url().endsWith('/api/spaces/v1/categories'));
+  page.on('pageerror', error => pageErrors.push(String(error)));
+  page.on('console', message => {
+    if (message.type() === 'error' && message.text().includes('Не удалось загрузить оформление пространств')) discoveryErrors.push(message.text());
+  });
+  await page.addInitScript(() => {
+    // Only this controlled response test disables SW registration.
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Disabled for isolated fixture'));
+    const {open, abort} = XMLHttpRequest.prototype, appearance = new WeakSet();
+    const {addEventListener, removeEventListener} = EventTarget.prototype, unload = new Set();
+    window.__discoveryTestUnloadListeners = () => unload.size;
+    EventTarget.prototype.addEventListener = function(type, handler, ...args) {
+      if (this === window && type === 'beforeunload') unload.add(handler);
+      return addEventListener.call(this, type, handler, ...args);
+    };
+    EventTarget.prototype.removeEventListener = function(type, handler, ...args) {
+      if (this === window && type === 'beforeunload') unload.delete(handler);
+      return removeEventListener.call(this, type, handler, ...args);
+    };
+    window.addEventListener('pageshow', event => {
+      if (event.persisted) sessionStorage.setItem('discovery-test-restored', 'true');
+    });
+    XMLHttpRequest.prototype.open = function(method, url, ...args) {
+      if (String(url).endsWith('/api/appearance/v1/spaces/batch')) appearance.add(this);
+      return open.call(this, method, url, ...args);
+    };
+    XMLHttpRequest.prototype.abort = function(...args) {
+      if (appearance.has(this)) sessionStorage.setItem('discovery-test-aborts', String(Number(sessionStorage.getItem('discovery-test-aborts') || 0) + 1));
+      return abort.apply(this, args);
+    };
+  });
+  const handle = projectHandle(testInfo.project.name + 'cancel');
+  await page.goto('/registration');
+  await expect(page.getByRole('heading', {name:'Создайте свой образ'})).toBeVisible();
+  // Vue Router already owns a document-level scroll-restoration listener.
+  const baselineUnload = await page.evaluate(() => window.__discoveryTestUnloadListeners());
+  await page.getByLabel('Как вас называть?').fill('Discovery cancellation fixture');
+  await page.getByLabel('Уникальный адрес').fill(handle);
+  await page.getByRole('button', {name:'Продолжить'}).click();
+  await page.getByLabel('Пароль', {exact:true}).fill(PASSWORD);
+  await page.getByLabel('Повторите пароль').fill(PASSWORD);
+  await page.getByRole('button', {name:'Войти в PubChat'}).click();
+  await expect(page).toHaveURL(/\/$/);
+  const name = `Discovery cancellation ${handle}`;
+  await page.getByRole('button', {name:'Создать пространство'}).first().click();
+  await page.getByLabel('Название').fill(name);
+  const initialMembers = waitRoomMembers();
+  await page.getByRole('dialog', {name:'Создать пространство'}).getByRole('button', {name:'Создать пространство'}).click();
+  await expect(page).toHaveURL(/\/spaces\/[^/]+$/);
+  await expect(page.getByRole('heading', {name})).toBeVisible();
+  await Promise.all(initialMembers.map(waitRead));
+  await waitCompanionRequests();
+  const roomUrl = page.url();
+  const returnToDiscovery = async () => {
+    const categories = waitCategories();
+    if (['mobile-chromium','iphone-webkit'].includes(testInfo.project.name)) await page.getByRole('button', {name:'Назад к пространствам'}).click();
+    else await page.locator('a[href="/"]:visible').first().click();
+    await expect(page).toHaveURL(/\/$/);
+    await waitRead(categories);
+    await waitCompanionRequests();
+  };
+  const abortCount = () => page.evaluate(() => Number(sessionStorage.getItem('discovery-test-aborts') || 0));
+  let pending = null, failNext = false;
+  const unloadCount = () => page.evaluate(() => window.__discoveryTestUnloadListeners());
+  await page.route('**/api/appearance/v1/spaces/batch', async route => {
+    if (failNext) {
+      failNext = false;
+      return route.fulfill({status:503, json:{detail:'Synthetic unavailable appearance'}});
+    }
+    const response = await route.fetch();
+    const gate = pending;
+    const held = gate && !gate.arrived;
+    if (held) { gate.request = route.request(); gate.arrived = true; gate.resolve(response.status()); await gate.release; }
+    try { await route.fulfill({response}); } catch (error) { if (!held) throw error; }
+    finally { if (held) gate.settled(); }
+  });
+  const holdNext = () => {
+    let resolve, release, settled;
+    const ready = new Promise(done => { resolve = done; });
+    const released = new Promise(done => { release = done; });
+    const finished = new Promise(done => { settled = done; });
+    const gate = {resolve, release:released, arrived:false, settled};
+    pending = gate;
+    return {ready, cancellation:() => failedRequests.get(gate.request), release:() => {pending = null; release(); return gate.arrived ? finished : Promise.resolve();}};
+  };
+  let gate = holdNext();
+  try {
+    await returnToDiscovery(); expect(await gate.ready).toBe(200);
+    const before = await abortCount(); await page.reload();
+    await expect(page.getByRole('heading', {name:'Найдите место, куда хочется вернуться'})).toBeVisible();
+    await expect(page.getByRole('heading', {name})).toBeVisible();
+    const after = await abortCount();
+    // Firefox can abort the held XHR natively before document-exit JS runs.
+    // Require that exact request's native cancellation, never any other error.
+    // WebKit/Chromium still require explicit abort; SPA logout does in every engine.
+    if (testInfo.project.name === 'firefox' && after === before) {
+      await expect.poll(gate.cancellation).toBe('NS_BINDING_ABORTED');
+      console.log('DISCOVERY_FIREFOX_NATIVE_RELOAD_ABORT');
+    } else {
+      expect(after).toBeGreaterThan(before);
+    }
+    expect(pageErrors).toEqual([]);
+    expect(discoveryErrors).toEqual([]);
+    await expect.poll(unloadCount).toBe(baselineUnload);
+    await waitCompanionRequests();
+  } finally { await gate.release(); }
+  // Navigate away from the completed view and revisit through real history.
+  // Where supported the page may be restored from BFCache; otherwise it boots fresh.
+  const revisitMembers = waitRoomMembers();
+  await page.goto(roomUrl); await expect(page.getByRole('heading', {name})).toBeVisible();
+  await Promise.all(revisitMembers.map(waitRead));
+  await waitCompanionRequests();
+  await page.goBack();
+  await expect(page.getByRole('heading', {name:'Найдите место, куда хочется вернуться'})).toBeVisible();
+  await expect(page.getByRole('heading', {name})).toBeVisible();
+  await expect.poll(unloadCount).toBe(baselineUnload);
+  await waitCompanionRequests();
+  console.log('DISCOVERY_HISTORY_RESTORED', await page.evaluate(() => sessionStorage.getItem('discovery-test-restored') === 'true'));
+  gate = holdNext();
+  try {
+    // Fresh document starts the next real discovery batch. Only appearance
+    // is held; incidental category/member reads must not race document exit.
+    const logoutCategories = waitCategories();
+    await page.reload();
+    await waitRead(logoutCategories);
+    expect(await gate.ready).toBe(200);
+    await waitCompanionRequests();
+    const before = await abortCount(), refreshBefore = refreshRequests;
+    expect(await unloadCount()).toBe(baselineUnload + 1); await logout(page);
+    await expect.poll(abortCount).toBeGreaterThan(before);
+    expect((await context.cookies()).some(item => item.name === 'refresh_token')).toBe(false);
+    await assertNoPersistedBearer(page);
+    await gate.release();
+    expect(refreshRequests).toBe(refreshBefore);
+    await expect.poll(unloadCount).toBe(baselineUnload);
+  } finally { await gate.release(); }
+  await expect(page).toHaveURL(/\/login$/);
+  expect(discoveryErrors).toEqual([]); expect(pageErrors).toEqual([]);
+  // A real failure on the current view must still be reported and fall back
+  // to the existing neutral styling, not be treated as cancellation.
+  failNext = true;
+  await page.getByLabel('Логин или email').fill(handle);
+  await page.getByLabel('Пароль').fill(PASSWORD);
+  await page.getByRole('button', {name:'Войти'}).click();
+  await expect(page.getByRole('heading', {name})).toBeVisible();
+  expect(discoveryErrors).toHaveLength(1);
+  await expect.poll(unloadCount).toBe(baselineUnload);
+  expect(pageErrors).toEqual([]);
+});
+
 // Layout-only regression. The full journey above still authenticates against
 // PostgreSQL; here a controlled failing login proves a real tap reached its
 // submit handler without dismissing or bypassing the installation promotion.

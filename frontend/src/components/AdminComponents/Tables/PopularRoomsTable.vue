@@ -1,20 +1,20 @@
 <template>
 	<div class="rooms-table">
-		<h3>Популярные комнаты</h3>
+		<h3>Популярные комнаты (этот процесс)</h3>
 		<div v-if="rooms.length === 0" class="empty-message">
-			Нет данных о комнатах
+			Нет подключённых комнат с сообщениями за последние 7 дней
 		</div>
 		<table v-else>
 			<thead>
 				<tr>
 					<th>Название</th>
-					<th>Участников</th>
+					<th>Онлайн</th>
 				</tr>
 			</thead>
 			<tbody>
 				<tr v-for="room in rooms" :key="room.id">
 					<td>{{ room.name }}</td>
-					<td>{{ room.members }}</td>
+					<td>{{ room.active_users }}</td>
 				</tr>
 			</tbody>
 		</table>

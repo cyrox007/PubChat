@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, chromium, webkit, devices } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 
 // Drive real composer controls with synthetic capture, not a fabricated WS
@@ -429,4 +429,175 @@ test('protected DM voice uses actual encrypted binary HTTP instead of oversized 
     expect(decrypted).toEqual({size:7*1024*1024,header:'RIFF',validBody:true});
     console.log('PROTECTED_VOICE_HTTP',JSON.stringify({raw:7*1024*1024,ciphertext:Number(uploaded.ciphertext_size),ordinaryFrames}));
   }finally{await recipientContext.close();}
+});
+
+
+// #181: one mixed-engine, real-server test (not repeated in every project).
+// Three independent synthetic accounts and browsers. The only fault is a
+// sender-side relay dropping one actual server ACK; no fabricated WS frames.
+test('Space photo reply survives one lost ACK and reconnect without stopping other clients', async ({ browser }, testInfo) => {
+  test.skip(testInfo.project.name !== 'chromium', 'Mixed-engine test launches WebKit and an independent observer');
+  test.setTimeout(180000);
+  const baseURL=process.env.PUBCHAT_BROWSER_BASE_URL || 'http://127.0.0.1:4173';
+  expect(['localhost','127.0.0.1']).toContain(new URL(baseURL).hostname);
+  expect(process.env.DB_HOST).toBe('127.0.0.1');
+  expect(process.env.DB_NAME).toBe('chat_browser_ci');
+  const mobileBrowser=await webkit.launch(), observerBrowser=await chromium.launch();
+  const contexts=await Promise.all([
+    browser.newContext({baseURL}),
+    mobileBrowser.newContext({baseURL,...devices['iPhone 13']}),
+    observerBrowser.newContext({baseURL}),
+  ]);
+  const [owner,sender,observer]=await Promise.all(contexts.map(context=>context.newPage()));
+  const suffix=Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  const names={seed:'181 source '+suffix,photo:'181 photo reply '+suffix,ordinary:'181 normal '+suffix,after:'181 after reconnect '+suffix};
+  const senderConnections=[],sent=[],acks=[];let dropped=0,roomTickets=0;
+  const roomSocketCloses={owner:0,observer:0},errors=[];
+  for(const [role,page] of [['owner',owner],['observer',observer]]) {
+    page.on('websocket',socket=>{if(socket.url().includes('/ws/v2/rooms/'))socket.on('close',()=>roomSocketCloses[role]++);});
+  }
+  sender.on('response',response=>{
+    if(response.status()===201&&response.url().endsWith('/realtime/v2/tickets')&&response.request().method()==='POST'&&response.request().postDataJSON()?.target==='room')roomTickets++;
+  });
+  await sender.routeWebSocket(/\/api\/ws\/v2\/rooms\/[^/]+$/,route=>{
+    const server=route.connectToServer();
+    const record={route,server,ready:false};senderConnections.push(record);
+    route.onMessage(raw=>{
+      try{const row=JSON.parse(raw);if(row.content===names.photo)sent.push({frontId:row.frontId,reply:row.reply_to_uid,raw});}catch{}
+      server.send(raw);
+    });
+    server.onMessage(raw=>{
+      try{
+        const row=JSON.parse(raw);
+        if(row.type==='realtime_ready')record.ready=true;
+        if(row.type==='message'&&row.frontId&&row.frontId===sent[0]?.frontId&&row.uid){
+          acks.push({uid:row.uid,frontId:row.frontId,reply:row.reply_to?.uid});
+          if(dropped===0){dropped++;return;}
+        }
+      }catch{}
+      route.send(raw);
+    });
+  });
+  const composer=page=>page.locator('.composer');
+  const input=page=>composer(page).getByPlaceholder('Сообщение',{exact:true});
+  const bubble=(page,text)=>page.locator('.message').filter({has:page.locator('.message-body').getByText(text,{exact:true})});
+  const ready=async page=>{
+    await expect(page.locator('.space-header .connection-chip--connected')).toBeVisible({timeout:30000});
+    await expect(input(page)).toBeEnabled({timeout:30000});
+  };
+  const sendText=async(page,text)=>{
+    await input(page).fill(text);await composer(page).getByRole('button',{name:'Отправить',exact:true}).click();
+    await expect(input(page)).toHaveValue('');
+  };
+  const canonical=async(page,text)=>page.evaluate(text=>{
+    const rows=document.querySelector('#app').__vue_app__.config.globalProperties.$store.getters['chat/getMessages'];
+    return rows.filter(row=>row.content===text&&row.uid).map(row=>({uid:row.uid,frontId:row.frontId,reply:row.reply_to?.uid||null,sender:row.sender?.uid,media:row.media_metadata?.files?.length||0}));
+  },text);
+  try {
+    const ownerUid=await registerFixture(owner,'pw181o'+suffix,'181 owner');
+    const senderUid=await registerFixture(sender,'pw181s'+suffix,'181 mobile sender');
+    const observerUid=await registerFixture(observer,'pw181w'+suffix,'181 observer');
+    expect(new Set([ownerUid,senderUid,observerUid]).size).toBe(3);
+    await owner.getByRole('button',{name:'Создать пространство'}).first().click();
+    await owner.getByLabel('Название').fill('181 multi-client '+suffix);
+    await owner.getByRole('dialog',{name:'Создать пространство'}).getByRole('button',{name:'Создать пространство'}).click();
+    await expect(owner).toHaveURL(/\/spaces\/[^/]+$/);
+    await ready(owner);
+    const roomUrl=new URL(owner.url()).pathname,roomUid=roomUrl.split('/').at(-1);
+    // Real open-join path: each account enters the public Space URL under its
+    // own HttpOnly refresh cookie and the ordinary member authorization.
+    for(const page of [sender,observer]){
+      await expect(page.locator('.discovery-state[role="status"]')).toHaveCount(0);
+      await page.goto(roomUrl);await ready(page);
+    }
+    await expect.poll(()=>senderConnections.at(-1)?.ready).toBe(true);
+    const peerClosesBefore={...roomSocketCloses};
+    for(const page of [owner,sender,observer])page.on('pageerror',error=>errors.push(String(error)));
+    await sendText(owner,names.seed);
+    for(const page of [owner,sender,observer])await expect(bubble(page,names.seed)).toHaveCount(1);
+    const seed=(await canonical(owner,names.seed))[0];
+    expect(seed.sender).toBe(ownerUid);expect(seed.uid).toBeTruthy();
+    await bubble(sender,names.seed).getByRole('button',{name:/Ответить на сообщение от/}).tap();
+    await expect(composer(sender).locator('.composer__reply')).toContainText(names.seed);
+    const png=Buffer.from(await sender.evaluate(()=>{
+      const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
+      const ctx=canvas.getContext('2d');ctx.fillStyle='#fe8a10';ctx.fillRect(0,0,32,32);
+      return canvas.toDataURL('image/png').split(',')[1];
+    }),'base64');
+    const workerRequests=[];
+    contexts[1].on('request',request=>{
+      if(request.url().includes('browser-image-compression'))workerRequests.push(new URL(request.url()));
+    });
+    await composer(sender).locator('input[type=file]').setInputFiles({name:'181-fixture.png',mimeType:'image/png',buffer:png});
+    await expect(composer(sender).getByText('Подготовка файлов…',{exact:true})).toHaveCount(0,{timeout:30000});
+    await expect.poll(()=>composer(sender).locator('.composer-file img').evaluate(img=>img.complete&&img.naturalWidth>0)).toBe(true);
+    await expect.poll(()=>workerRequests.some(url=>url.origin===new URL(baseURL).origin&&url.pathname.startsWith('/assets/browser-image-compression-'))).toBe(true);
+    expect(workerRequests.every(url=>url.origin===new URL(baseURL).origin)).toBe(true);
+    await input(sender).fill(names.photo);
+    await composer(sender).getByRole('button',{name:'Отправить',exact:true}).tap();
+    await expect.poll(()=>dropped).toBe(1);
+    expect(sent[0].reply).toBe(seed.uid);
+    for(const page of [owner,observer]) {
+      const row=bubble(page,names.photo);await expect(row).toHaveCount(1);
+      await expect(row.locator('.reply-preview')).toContainText(names.seed);
+      await expect.poll(()=>row.locator('.media-message__images img').evaluate(img=>img.complete&&img.naturalWidth>0)).toBe(true);
+    }
+    // Real ACK loss: neither fake rejection nor close notification. The UI
+    // must keep the actual original draft and retry with exactly the same bytes.
+    await expect(composer(sender).locator('.composer__delivery')).toContainText('Черновик сохранён',{timeout:20000});
+    await expect(input(sender)).toHaveValue(names.photo);
+    await expect(composer(sender).locator('.composer-file')).toHaveCount(1);
+    await expect(composer(sender).locator('.composer__reply')).toContainText(names.seed);
+    await composer(sender).getByRole('button',{name:'Повторить отправку'}).tap();
+    await expect.poll(()=>acks.length).toBe(2);
+    expect(sent).toHaveLength(2);expect(sent[1].frontId).toBe(sent[0].frontId);
+    expect(String(sent[1].raw)===String(sent[0].raw)).toBe(true);
+    expect(acks[0]).toEqual(acks[1]);
+    await expect(composer(sender).locator('.composer__delivery')).toHaveCount(0);
+    await expect(input(sender)).toHaveValue('');
+    await expect(composer(sender).locator('.composer-file')).toHaveCount(0);
+    await expect(composer(sender).locator('.composer__reply')).toHaveCount(0);
+    for(const page of [owner,sender,observer]){
+      await expect(bubble(page,names.photo)).toHaveCount(1);
+      const rows=await canonical(page,names.photo);
+      expect(rows).toEqual([{uid:acks[0].uid,frontId:sent[0].frontId,reply:seed.uid,sender:senderUid,media:1}]);
+    }
+    await sendText(sender,names.ordinary);
+    for(const page of [owner,sender,observer])await expect(bubble(page,names.ordinary)).toHaveCount(1);
+    const beforeTickets=roomTickets,beforeConnections=senderConnections.length;
+    await senderConnections.at(-1).route.close({code:1001,reason:'synthetic local disconnect'});
+    // Owner writes while sender recovers. Observer's actual room connection
+    // continues receiving; no global realtime stop or socket replacement.
+    await sendText(owner,names.after);
+    await expect(bubble(observer,names.after)).toHaveCount(1);
+    await expect.poll(()=>senderConnections.length>beforeConnections&&senderConnections.at(-1).ready&&roomTickets>beforeTickets,{timeout:30000}).toBe(true);
+    await ready(sender);
+    for(const text of Object.values(names))await expect(bubble(sender,text)).toHaveCount(1);
+    expect(roomSocketCloses).toEqual(peerClosesBefore);
+    expect(errors).toEqual([]);
+    // Independent read-only SQL verifies actual durable row count, quote FK,
+    // exact sender, one attachment, and no global room data loss.
+    const db=JSON.parse(execFileSync(process.env.PUBCHAT_TEST_PYTHON||'python',['-c',`
+import os,sys,json,uuid,psycopg2
+assert os.environ['DB_HOST']=='127.0.0.1' and os.environ['DB_NAME']=='chat_browser_ci'
+room, owner, sender, quote, photo = [uuid.UUID(x) for x in sys.argv[1:6]]
+names=json.loads(sys.argv[6]); assert all(v.startswith('181 ') for v in names.values())
+with psycopg2.connect(host=os.environ['DB_HOST'],port=os.environ['DB_PORT'],dbname=os.environ['DB_NAME'],user=os.environ['DB_USER'],password=os.environ['DB_PASSWORD']) as conn:
+    conn.set_session(readonly=True)
+    with conn.cursor() as cur:
+        cur.execute('SELECT text,uid,author_uid,front_id,reply_to_uid,content_type,media_metadata FROM messages WHERE room_uid=%s AND text=ANY(%s)',(str(room),list(names.values())))
+        rows=cur.fetchall(); counts={key:sum(row[0]==value for row in rows) for key,value in names.items()}
+        body=next(row for row in rows if row[0]==names['photo']); f=body[6]['files']
+        valid=str(body[1])==str(photo) and str(body[2])==str(sender) and str(body[4])==str(quote) and body[5]=='image' and len(f)==1 and f[0]['size']>0 and body[3]==sys.argv[7]
+        authors=all(str(row[2])==str(owner if row[0] in (names['seed'],names['after']) else sender) for row in rows)
+        print(json.dumps({'counts':counts,'photoValid':valid,'authorsValid':authors}))
+`,roomUid,ownerUid,senderUid,seed.uid,acks[0].uid,JSON.stringify(names),sent[0].frontId],{encoding:'utf8'}));
+    expect(db).toEqual({counts:{seed:1,photo:1,ordinary:1,after:1},photoValid:true,authorsValid:true});
+    console.log('SPACE_181_MULTI_CLIENT_PASS',JSON.stringify({accounts:3,engines:['Chromium','WebKit iPhone profile','Chromium separate browser'],droppedAck:dropped,exactRetry:sent.length===2,roomReconnect:roomTickets>beforeTickets,observerContinuity:true,db}));
+    await sender.screenshot({path:testInfo.outputPath('181-mobile-recovered.png')});
+    await observer.screenshot({path:testInfo.outputPath('181-observer.png')});
+  } finally {
+    await Promise.allSettled(contexts.map(context=>context.close()));
+    await Promise.allSettled([mobileBrowser.close(),observerBrowser.close()]);
+  }
 });

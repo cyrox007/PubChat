@@ -46,11 +46,5 @@ def install(app: FastAPI):
         status_code=status.HTTP_200_OK,
         endpoint=handlers.get_user_penalties,
     )
-    router.add_api_route(
-        "/users/{target_uid}",
-        methods=["PUT"],
-        status_code=status.HTTP_200_OK,
-        endpoint=handlers.update_user,
-    )
 
     app.include_router(router)
