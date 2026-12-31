@@ -1,9 +1,9 @@
 <template>
 	<div class="devices-chart">
 		<div class="header">
-			<h4>Устройства</h4>
+			<h4>Legacy-устройства</h4>
 			<div class="active-devices">
-				<span>Активных: </span>
+				<span>Неистёкших записей: </span>
 				<strong>{{ data.active_now }}</strong>
 			</div>
 		</div>
