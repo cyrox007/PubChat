@@ -168,3 +168,92 @@ test('Device sessions: real current and remote controls, privacy and responsive 
     expect((await stranger.get('/api/identity/v2/me',{headers:strangerHeaders})).ok()).toBe(true);
   }finally{for(const peer of peers)await peer.dispose();await context.close();}
 });
+
+// Read only synthetic token claims for equality assertions; never log tokens.
+const sessionIdentity = authorization => {
+  const claims=JSON.parse(Buffer.from(authorization.split('.')[1],'base64url').toString('utf8'));
+  return {account:claims.sub,session:claims.sid};
+};
+const revokeOthersPath='/api/identity/v2/sessions/revoke-others';
+for(const mode of ['different-account','same-account-new-session','same-session','refresh-in-flight']){
+  test(`Session mutation retry remains bound to originating login (${mode})`,async({browser},testInfo)=>{
+    test.setTimeout(120000);
+    const base=process.env.PUBCHAT_BROWSER_BASE_URL||'http://127.0.0.1:4173';
+    expect(['127.0.0.1','localhost']).toContain(new URL(base).hostname);
+    const handle='qaretry'+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+    const device=testInfo.project.name==='iphone-webkit'?devices['iPhone 13']:testInfo.project.name==='mobile-chromium'?devices['Pixel 5']:{};
+    const context=await browser.newContext({...device,baseURL:base,viewport:{width:390,height:844},reducedMotion:'reduce',serviceWorkers:'block'});
+    const page=await context.newPage(),peers=[],mutations=[];
+    let release, releaseRefresh, rejected=false, oldResponseReleased=false, refreshHeld=false, refreshReleased=false, refreshCount=0;
+    const open=async()=>{await page.locator('.persona-trigger').click();await page.getByRole('menuitem',{name:'Устройства и сеансы'}).click();await expect(page).toHaveURL(/\/settings\/devices/);};
+    const login=async identifier=>{await page.getByLabel('Логин или email').fill(identifier);await page.getByPlaceholder('Ваш пароль').fill(password);await page.getByRole('button',{name:'Войти',exact:true}).click();await expect(page).toHaveURL(/\/$/);};
+    const apiAccount=async(identifier,register=false)=>{
+      const api=await request.newContext({baseURL:base,extraHTTPHeaders:{'X-PubChat-Device-ID':randomUUID(),'User-Agent':'Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0'}});peers.push(api);
+      const csrf=(await (await api.get('/api/csrf/get')).json()).csrf_token;
+      const response=await api.post('/api/identity/v2/'+(register?'register':'login'),{headers:{'X-CSRF-Token':csrf},data:register?{handle:identifier,display_name:'Синтетический B',password}:{identifier,password}});
+      expect(response.status()).toBe(register?201:200);const body=await response.json();return {api,headers:{'X-CSRF-Token':csrf,Authorization:`Bearer ${body.access_token}`}};
+    };
+    const sessions=async peer=>{const response=await peer.api.get('/api/identity/v2/sessions',{headers:peer.headers});expect(response.status()).toBe(200);const body=await response.json();return body.devices.flatMap(d=>d.sessions).map(s=>s.uid).sort();};
+    const live=peer=>peer.api.get('/api/identity/v2/me',{headers:peer.headers});
+    const logout=async()=>{await page.locator('.persona-trigger').click();await page.getByRole('menuitem',{name:'Выйти',exact:true}).click();await expect(page).toHaveURL(/\/login/);};
+    const rows=page.locator('.device-card');
+    try{
+      await page.goto('/registration');await page.getByLabel('Как вас называть?').fill('Синтетический A');await page.getByLabel('Уникальный адрес').fill(handle);await page.getByRole('button',{name:'Продолжить'}).click();await page.getByLabel('Пароль',{exact:true}).fill(password);await page.getByLabel('Повторите пароль').fill(password);await page.getByRole('button',{name:'Войти в PubChat'}).click();await expect(page).toHaveURL(/\/$/);
+      const originalPeer=await apiAccount(handle), different=mode==='different-account'||mode==='refresh-in-flight';
+      const destinationPeer=different?await apiAccount(handle+'b',true):originalPeer;
+      await open();await expect(rows).toHaveCount(2);
+      const revokePattern=`**${revokeOthersPath}`;
+      page.on('request',req=>{
+        if(req.method()==='POST'&&req.url().endsWith('/identity/v2/refresh'))refreshCount++;
+        if(req.method()==='POST'&&req.url().endsWith(revokeOthersPath))mutations.push(sessionIdentity(req.headers().authorization));
+      });
+      await page.route(revokePattern,async route=>{
+        if(rejected)return route.continue();
+        if(mode==='different-account'||mode==='same-account-new-session'){
+          // Send the synthetic rejected credential at the actual backend
+          // boundary, representing an expired access token. Do not revoke the
+          // whole browser session here: its automatic WS logout would race the
+          // explicit account switch that this test must control.
+          const response=await route.fetch({headers:{...route.request().headers(),authorization:'Bearer synthetic-invalid-test-token'}});expect(response.status()).toBe(401);rejected=true;
+          await new Promise(r=>release=r);await route.fulfill({response});oldResponseReleased=true;
+        }else{
+          // A real rejected transport attempt, without revoking the source
+          // refresh session. The real refresh can issue a token for the same sid.
+          const response=await route.fetch({headers:{...route.request().headers(),authorization:'Bearer synthetic-invalid-test-token'}});expect(response.status()).toBe(401);rejected=true;await route.fulfill({response});oldResponseReleased=true;
+        }
+      });
+      if(mode==='refresh-in-flight')await page.route('**/api/identity/v2/refresh',async route=>{
+        if(refreshHeld)return route.continue();
+        const response=await route.fetch();expect(response.status()).toBe(200);refreshHeld=true;
+        await new Promise(r=>releaseRefresh=r);
+        // Browser cancellation on auth change is expected. Some engines still
+        // accept fulfill after abort; the guard must prevent replay either way.
+        try{await route.fulfill({response});}catch{}finally{refreshReleased=true;}
+      });
+      page.once('dialog',dialog=>dialog.accept());await page.getByRole('button',{name:'Завершить остальные сеансы'}).click();
+      await expect.poll(()=>rejected).toBe(true);
+      if(mode==='same-session'){
+        await expect(page.getByText('Остальные сеансы завершены.')).toBeVisible();await expect(rows).toHaveCount(1);
+        expect(mutations.length).toBe(2);expect(mutations[1]).toEqual(mutations[0]);expect(refreshCount).toBe(1);
+        expect((await live(originalPeer)).status()).toBe(401);
+        console.log('DEVICE_RETRY_SAME_SESSION_OK');return;
+      }
+      if(mode==='refresh-in-flight')await expect.poll(()=>refreshHeld).toBe(true);
+      await logout();await login(different?handle+'b':handle);await open();await expect(rows).toHaveCount(2);
+      const expected=await sessions(destinationPeer);expect(expected.length).toBe(2);
+      const refreshBeforeRelease=refreshCount;
+      if(mode==='refresh-in-flight'){releaseRefresh();releaseRefresh=null;await expect.poll(()=>refreshReleased).toBe(true);}
+      else{release();release=null;await expect.poll(()=>oldResponseReleased).toBe(true);}
+      // Allow the response interceptor and any network retry to run. This
+      // bounded negative observation is backed by the real destination session list.
+      await page.waitForTimeout(1000);
+      const destinationStatus=(await live(destinationPeer)).status();
+      console.log('DEVICE_RETRY_CONTEXT',JSON.stringify({mode,attempts:mutations.length,refreshDelta:refreshCount-refreshBeforeRelease,destinationStatus}));
+      expect(mutations.length).toBe(1);expect(refreshCount).toBe(refreshBeforeRelease);expect(destinationStatus).toBe(200);
+      expect(await sessions(destinationPeer)).toEqual(expected);await expect(rows).toHaveCount(2);
+      // Exercise actual browser refresh with the destination cookie after the
+      // stale response. A late origin refresh must not expire or replace it.
+      await page.reload();await expect(rows).toHaveCount(2);expect(await sessions(destinationPeer)).toEqual(expected);
+    }finally{if(release)release();if(releaseRefresh)releaseRefresh();for(const peer of peers)await peer.dispose();await context.close();}
+  });
+}

@@ -1,4 +1,5 @@
 import $api from ".";
+import { captureSessionMutationContext } from "@/API/session";
 
 export default class AuthService {
 	static async registration(data) {
@@ -34,15 +35,15 @@ export default class AuthService {
 	}
 
 	static async revokeSession(sessionUid) {
-		return $api.delete(`/identity/v2/sessions/${sessionUid}`);
+		return $api.delete(`/identity/v2/sessions/${sessionUid}`, { sessionMutationContext: captureSessionMutationContext() });
 	}
 
 	static async revokeDevice(deviceUid) {
-		return $api.delete(`/identity/v2/devices/${deviceUid}`);
+		return $api.delete(`/identity/v2/devices/${deviceUid}`, { sessionMutationContext: captureSessionMutationContext() });
 	}
 
 	static async revokeOtherSessions() {
-		return $api.post('/identity/v2/sessions/revoke-others');
+		return $api.post('/identity/v2/sessions/revoke-others', undefined, { sessionMutationContext: captureSessionMutationContext() });
 	}
 
 	static async getProfile(accountUid) {

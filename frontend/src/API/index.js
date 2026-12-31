@@ -1,6 +1,6 @@
 import axios from "axios";
 import store from "@/stores";
-import { clearAccessToken, getAccessToken, setAccessToken } from "@/API/session";
+import { clearAccessToken, getAccessToken, setAccessToken, isSessionMutationContextCurrent, getSessionMutationAbortSignal } from "@/API/session";
 import { AUTH_DEVICE_HEADER, getAuthDeviceId } from '@/API/authDevice';
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
@@ -79,20 +79,33 @@ const expireSession = () => {
     window.dispatchEvent(new CustomEvent('pubchat:session-expired'));
 };
 
+// Only the explicitly bound session-management mutations are covered here;
+// other API routes retain their existing refresh/CSRF behavior.
+const ensureMutationContext = (request, accessToken = getAccessToken()) => {
+    const context = request?.sessionMutationContext;
+    if (context && !isSessionMutationContextCurrent(context, accessToken)) {
+        throw new axios.CanceledError('Session changed before session-management mutation');
+    }
+};
+
 const processQueue = (error = null, accessToken = null) => {
     failedQueue.forEach(({ resolve, reject, request }) => {
         if (error) {
             reject(error);
             return;
         }
-        request.headers.Authorization = `Bearer ${accessToken}`;
-        resolve($api(request));
+        try {
+            ensureMutationContext(request, accessToken);
+            request.headers.Authorization = `Bearer ${accessToken}`;
+            resolve($api(request));
+        } catch (staleError) { reject(staleError); }
     });
     failedQueue = [];
 };
 
 $api.interceptors.request.use(async (requestConfig) => {
     const config = requestConfig;
+    ensureMutationContext(config);
     const method = String(config.method || 'get').toLowerCase();
     config.headers = config.headers || {};
     config.headers[AUTH_DEVICE_HEADER] = getAuthDeviceId();
@@ -102,7 +115,9 @@ $api.interceptors.request.use(async (requestConfig) => {
         config.headers[CSRF_HEADER_NAME] = token;
     }
 
+    // The CSRF await is another boundary at which logout/login may have occurred.
     const accessToken = getAccessToken();
+    ensureMutationContext(config, accessToken);
     if (accessToken) {
         config.headers.Authorization = `Bearer ${accessToken}`;
     }
@@ -111,11 +126,14 @@ $api.interceptors.request.use(async (requestConfig) => {
 
 $api.interceptors.response.use(
     (response) => {
+        ensureMutationContext(response.config);
         response.data = normalizePublicAssetFields(response.data);
         return response;
     },
     async (error) => {
         const originalRequest = error.config;
+        // Reject a late result before applying restrictions, refreshing, or queuing retries.
+        ensureMutationContext(originalRequest);
         const status = error.response?.status;
         const detail = error.response?.data?.detail;
         const isIdentityRefresh = originalRequest?.url?.includes('/identity/v2/refresh');
@@ -138,6 +156,7 @@ $api.interceptors.response.use(
             originalRequest._csrfRetry = true;
             try {
                 const token = await ensureCsrfToken(true);
+                ensureMutationContext(originalRequest);
                 originalRequest.headers = originalRequest.headers || {};
                 originalRequest.headers[CSRF_HEADER_NAME] = token;
                 return $api(originalRequest);
@@ -158,12 +177,14 @@ $api.interceptors.response.use(
 
             try {
                 const csrf = await ensureCsrfToken(true);
+                ensureMutationContext(originalRequest);
                 const refreshResponse = await axios.post(
                     `${API_BASE_URL}/identity/v2/refresh`,
                     {},
                     {
                         withCredentials: true,
                         timeout: 10000,
+                        ...(originalRequest.sessionMutationContext ? { signal: getSessionMutationAbortSignal() } : {}),
                         headers: {
                             [CSRF_HEADER_NAME]: csrf,
                             [AUTH_DEVICE_HEADER]: getAuthDeviceId(),
@@ -171,6 +192,9 @@ $api.interceptors.response.use(
                     }
                 );
                 const accessToken = refreshResponse.data.access_token;
+                // A rotated access token is valid for this retry only if it still
+                // belongs to the original session, including same-Account re-login.
+                ensureMutationContext(originalRequest, accessToken || null);
                 setAccessToken(accessToken);
                 if (refreshResponse.data.access_restriction) {
                     store.commit('setAccessRestriction', refreshResponse.data.access_restriction);
@@ -181,6 +205,11 @@ $api.interceptors.response.use(
                 processQueue(null, accessToken);
                 return $api(originalRequest);
             } catch (refreshError) {
+                try { ensureMutationContext(originalRequest); }
+                catch (staleError) {
+                    processQueue(staleError);
+                    return Promise.reject(staleError);
+                }
                 processQueue(refreshError);
                 // A transport failure or server outage does not revoke a session.
                 if (refreshError.response?.status === 401) expireSession();
