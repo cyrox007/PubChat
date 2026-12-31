@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, feature/135-private-local-media-asset-lifecycle]
+    branches: [main, feature/135-private-local-media-asset-lifecycle, feature/135-local-media-http-test-only]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
