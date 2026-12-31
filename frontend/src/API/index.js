@@ -93,12 +93,17 @@ const processQueue = (error = null, accessToken = null) => {
 
 $api.interceptors.request.use(async (requestConfig) => {
     const config = requestConfig;
+    const assertScope = () => {
+        if (config.requestScope && !config.requestScope()) throw new axios.CanceledError('Request scope changed');
+    };
+    assertScope();
     const method = String(config.method || 'get').toLowerCase();
     config.headers = config.headers || {};
     config.headers[AUTH_DEVICE_HEADER] = getAuthDeviceId();
 
     if (UNSAFE_METHODS.has(method)) {
         const token = await ensureCsrfToken();
+        assertScope();
         config.headers[CSRF_HEADER_NAME] = token;
     }
 
@@ -116,6 +121,9 @@ $api.interceptors.response.use(
     },
     async (error) => {
         const originalRequest = error.config;
+        // Explicit sensitive review requests must not be replayed under a
+        // different session after an asynchronous auth/CSRF failure.
+        if (originalRequest?.requestScope && !originalRequest.requestScope()) return Promise.reject(new axios.CanceledError('Request scope changed'));
         const status = error.response?.status;
         const detail = error.response?.data?.detail;
         const isIdentityRefresh = originalRequest?.url?.includes('/identity/v2/refresh');
@@ -133,6 +141,8 @@ $api.interceptors.response.use(
             window.dispatchEvent(new CustomEvent('pubchat:account-access-restricted'));
             return Promise.reject(error);
         }
+
+        if (originalRequest?.noAuthReplay) return Promise.reject(error);
 
         if (isCsrfFailure && !originalRequest?._csrfRetry) {
             originalRequest._csrfRetry = true;

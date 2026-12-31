@@ -227,10 +227,11 @@
 				<span>{{ restrictionAppeals.length }} ожидают решения</span>
 			</header>
 			<div class="appeal-workspace">
-				<div class="appeal-list">
+				<div class="appeal-list" :aria-busy="appealsLoading">
 					<div v-if="appealsLoading" class="state state--compact">Загружаем апелляции…</div>
+					<div v-else-if="appealsError" class="state state--compact" role="alert"><strong>{{ appealsError }}</strong><button v-if="canModerate" class="ui-button ui-button--ghost" type="button" @click="loadRestrictionAppeals">Повторить</button></div>
 					<div v-else-if="!restrictionAppeals.length" class="state state--compact"><strong>Нет ожидающих апелляций</strong><span>Новые обращения появятся здесь.</span></div>
-					<button v-for="appeal in restrictionAppeals" :key="appeal.uid" type="button" class="appeal-card" :class="{ active: selectedAppeal?.uid === appeal.uid }" @click="selectAppeal(appeal)">
+					<button v-for="appeal in restrictionAppeals" :key="appeal.uid" type="button" :disabled="appealsLoading || !canModerate" class="appeal-card" :class="{ active: selectedAppeal?.uid === appeal.uid }" @click="selectAppeal(appeal)">
 						<strong>{{ capabilityLabel(appeal.restriction?.capability) }}</strong>
 						<span>{{ appeal.reviewer_account_uid ? 'В работе' : 'Свободна' }} · {{ formatDate(appeal.created_at) }}</span>
 					</button>
@@ -242,13 +243,13 @@
 						<p class="appeal-body">{{ selectedAppeal.body }}</p>
 						<small>Ограничение: {{ selectedAppeal.restriction?.scope_type === 'space' ? 'пространство' : 'вся платформа' }} · {{ selectedAppeal.restriction?.expires_at ? `до ${formatDate(selectedAppeal.restriction.expires_at)}` : 'без срока' }}</small>
 						<div class="review-actions">
-							<button v-if="!selectedAppeal.reviewer_account_uid" class="ui-button" type="button" :disabled="busy" @click="claimRestrictionAppeal">Взять апелляцию</button>
-							<button v-else-if="ownsSelectedAppeal" class="ui-button ui-button--ghost" type="button" :disabled="busy" @click="releaseRestrictionAppeal">Освободить</button>
+							<button v-if="canModerate && !selectedAppeal.reviewer_account_uid" class="ui-button" type="button" :disabled="appealBusy || appealsLoading" @click="claimRestrictionAppeal">Взять апелляцию</button>
+							<button v-else-if="ownsSelectedAppeal" class="ui-button ui-button--ghost" type="button" :disabled="appealBusy || appealsLoading" @click="releaseRestrictionAppeal">Освободить</button>
 						</div>
 						<form v-if="ownsSelectedAppeal" class="appeal-decision" @submit.prevent="resolveRestrictionAppeal">
-							<label>Решение<select v-model="appealDecision.decision"><option value="uphold">Оставить ограничение</option><option value="overturn">Отменить ограничение</option></select></label>
-							<label>Обоснование<textarea v-model.trim="appealDecision.resolution" maxlength="4000" rows="3" required placeholder="Объясните результат независимого пересмотра. Это увидит пользователь."></textarea></label>
-							<button class="ui-button" type="submit" :disabled="busy || appealDecision.resolution.length < 3">Завершить пересмотр</button>
+							<label>Решение<select v-model="appealDecision.decision" :disabled="appealBusy || appealsLoading"><option value="uphold">Оставить ограничение</option><option value="overturn">Отменить ограничение</option></select></label>
+							<label>Обоснование<textarea v-model.trim="appealDecision.resolution" :disabled="appealBusy || appealsLoading" maxlength="4000" rows="3" required placeholder="Объясните результат независимого пересмотра. Это увидит пользователь."></textarea></label>
+							<button class="ui-button" type="submit" :disabled="appealBusy || appealsLoading || appealDecision.resolution.length < 3">Завершить пересмотр</button>
 						</form>
 					</template>
 				</div>
@@ -277,6 +278,8 @@ const restrictionCapabilities = ref([]);
 const restrictionAppeals = ref([]);
 const selectedAppeal = ref(null);
 const appealsLoading = ref(true);
+const appealsError = ref('');
+const appealBusy = ref(false);
 const abuseSignals = ref([]);
 const signalsLoading = ref(true);
 const operationsMetrics = ref(null);
@@ -311,7 +314,7 @@ const canModerate = computed(() => ['moderator','admin','superadmin'].includes(c
 const currentAccountUid = computed(() => store.getters.getAccount?.uid || store.getters.getUser?.uid || null);
 const selectedOpen = computed(() => !archive.value && ['triage', 'in_review', 'escalated'].includes(selected.value?.status));
 const ownsSelected = computed(() => Boolean(selectedOpen.value && selected.value?.assigned_to_account_uid && selected.value.assigned_to_account_uid === currentAccountUid.value && ['in_review', 'escalated'].includes(selected.value.status) && selected.value.uid !== releasingUid.value && canModerate.value));
-const ownsSelectedAppeal = computed(() => Boolean(selectedAppeal.value?.reviewer_account_uid && selectedAppeal.value.reviewer_account_uid === currentAccountUid.value));
+const ownsSelectedAppeal = computed(() => Boolean(canModerate.value && selectedAppeal.value?.status === 'pending' && selectedAppeal.value?.reviewer_account_uid && selectedAppeal.value.reviewer_account_uid === currentAccountUid.value));
 const evidenceMediaFiles = computed(() => Array.isArray(evidence.value?.message?.media_metadata?.files) ? evidence.value.message.media_metadata.files : []);
 const mediaRecordFor = (index) => mediaRecords.value.find((item) => item.attachment_index === index) || null;
 
@@ -427,16 +430,59 @@ const changePage = direction => {
   offset.value = next;
   return loadQueue();
 };
+// Appeal reads and selected appeal mutations have separate generations. The
+// server remains authoritative even if a stale browser still shows a role.
+const appealScope = createModerationCaseScope();
+const appealKey = computed(() => selectedAppeal.value?.uid ? JSON.stringify([
+  selectedAppeal.value.uid, currentAccountUid.value, currentRole.value,
+  selectedAppeal.value.reviewer_account_uid, selectedAppeal.value.status,
+]) : null);
+let appealIdentityGeneration = 0;
+let appealListGeneration = 0;
+let appealController = null;
+const clearAppealDraft = () => { appealDecision.decision = 'uphold'; appealDecision.resolution = ''; };
+const invalidateAppeals = () => {
+  appealIdentityGeneration++;
+  appealListGeneration++;
+  appealController?.abort();
+  appealController = null;
+  restrictionAppeals.value = [];
+  selectedAppeal.value = null;
+  appealScope.invalidate();
+  clearAppealDraft();
+  appealsError.value = '';
+  appealsLoading.value = false;
+};
+const appealIdentity = () => {
+  const generation = appealIdentityGeneration;
+  return () => scopeMounted && generation === appealIdentityGeneration && canModerate.value && Boolean(currentAccountUid.value);
+};
 const loadRestrictionAppeals = async () => {
-	appealsLoading.value = true;
-	try {
-		const response = await ModerationService.restrictionAppeals({ status: 'pending', assigned: 'any', limit: 100 });
-		restrictionAppeals.value = response.data.appeals || [];
-		if (selectedAppeal.value) selectedAppeal.value = restrictionAppeals.value.find((item) => item.uid === selectedAppeal.value.uid) || null;
-	} catch (error) {
-		if (error.response?.status !== 403) flash('Не удалось загрузить очередь апелляций.', 'error');
-		restrictionAppeals.value = [];
-	} finally { appealsLoading.value = false; }
+  const sameIdentity = appealIdentity();
+  if (!sameIdentity()) return;
+  const generation = ++appealListGeneration;
+  appealController?.abort();
+  const controller = new AbortController();
+  appealController = controller;
+  const current = () => sameIdentity() && generation === appealListGeneration;
+  appealsLoading.value = true;
+  appealsError.value = '';
+  try {
+    const response = await ModerationService.restrictionAppeals({ status: 'pending', assigned: 'any', limit: 100 }, {
+      signal: controller.signal, requestScope: current, noAuthReplay: true,
+    });
+    if (!current()) return;
+    if (!Array.isArray(response.data.appeals)) throw new Error('Invalid appeal response');
+    restrictionAppeals.value = response.data.appeals;
+    if (selectedAppeal.value) selectedAppeal.value = restrictionAppeals.value.find(item => item.uid === selectedAppeal.value.uid) || null;
+  } catch (error) {
+    if (!current()) return;
+    restrictionAppeals.value = [];
+    selectedAppeal.value = null;
+    appealsError.value = [401,403].includes(error.response?.status) ? 'Нет доступа к очереди апелляций.' : 'Не удалось загрузить очередь апелляций.';
+  } finally {
+    if (current()) { appealsLoading.value = false; appealController = null; }
+  }
 };
 const loadAbuseSignals = async () => {
 	signalsLoading.value = true;
@@ -640,58 +686,63 @@ const replaceSelected = (report, token) => {
   return true;
 };
 
-const selectAppeal = (appeal) => {
-	selectedAppeal.value = appeal;
-	appealDecision.decision = 'uphold';
-	appealDecision.resolution = '';
+const selectAppeal = appeal => {
+  if (!canModerate.value || appealsLoading.value || !restrictionAppeals.value.includes(appeal)) return;
+  selectedAppeal.value = appeal;
 };
-const replaceSelectedAppeal = (appeal) => {
-	selectedAppeal.value = appeal;
-	const index = restrictionAppeals.value.findIndex((item) => item.uid === appeal.uid);
-	if (index >= 0) restrictionAppeals.value[index] = appeal;
+const captureAppeal = (requireClaim) => {
+  if (!canModerate.value || appealsLoading.value || appealBusy.value || selectedAppeal.value?.status !== 'pending') return null;
+  const token = appealScope.capture(requireClaim);
+  return token ? { ...token, uid: selectedAppeal.value.uid } : null;
 };
-const claimRestrictionAppeal = async () => {
-	if (!selectedAppeal.value) return;
-	busy.value = true;
-	try {
-		const response = await ModerationService.claimRestrictionAppeal(selectedAppeal.value.uid);
-		replaceSelectedAppeal(response.data.appeal);
-		flash('Апелляция закреплена за вами для независимого пересмотра.');
-	} catch (error) {
-		const type = error.response?.data?.detail?.error_type;
-		const messages = {
-			independent_appeal_reviewer_required: 'Эту апелляцию должен проверить другой доступный модератор.',
-			appeal_reviewer_authority_insufficient: 'Ваш уровень полномочий ниже уровня, требуемого для пересмотра этой санкции.',
-			platform_restriction_appeal_already_claimed: 'Апелляцию уже взял другой модератор.',
-		};
-		flash(messages[type] || 'Не удалось взять апелляцию.', 'error');
-		await loadRestrictionAppeals();
-	} finally { busy.value = false; }
+const reviewAppeal = async (operation, requireClaim, success, failure, payload = null) => {
+  const token = captureAppeal(requireClaim);
+  if (!token || (!requireClaim && selectedAppeal.value.reviewer_account_uid)) return;
+  const sameIdentity = appealIdentity();
+  const current = () => sameIdentity() && appealScope.accepts(token);
+  appealBusy.value = true;
+  // Only cancel/guard admission before dispatch. Once sent, the mutation may
+  // have committed. Never replay it on auth/CSRF failure or infer rollback.
+  const options = { requestScope: current, noAuthReplay: true };
+  try {
+    if (payload) await operation(token.uid, payload, options);
+    else await operation(token.uid, options);
+    if (current()) {
+      if (payload) selectedAppeal.value = null;
+      flash(success);
+    }
+  } catch (error) {
+    if (current()) {
+      const type = error.response?.data?.detail?.error_type;
+      if ([401,403,404].includes(error.response?.status)) selectedAppeal.value = null;
+      flash(failure[type] || failure.default, 'error');
+    }
+  } finally {
+    // Reconcile against a fresh server read, not the delayed mutation payload.
+    // A changed identity already owns its own list generation.
+    if (sameIdentity()) await Promise.all([loadRestrictionAppeals(), ...(payload ? [loadTargetRestrictions()] : [])]);
+    appealBusy.value = false;
+  }
 };
-const releaseRestrictionAppeal = async () => {
-	if (!selectedAppeal.value) return;
-	busy.value = true;
-	try {
-		const response = await ModerationService.releaseRestrictionAppeal(selectedAppeal.value.uid);
-		replaceSelectedAppeal(response.data.appeal);
-		flash('Апелляция возвращена в общую очередь.');
-	} catch { flash('Не удалось освободить апелляцию.', 'error'); }
-	finally { busy.value = false; }
-};
-const resolveRestrictionAppeal = async () => {
-	if (!selectedAppeal.value) return;
-	busy.value = true;
-	try {
-		await ModerationService.resolveRestrictionAppeal(selectedAppeal.value.uid, { ...appealDecision });
-		const overturned = appealDecision.decision === 'overturn';
-		selectedAppeal.value = null;
-		appealDecision.resolution = '';
-		await Promise.all([loadRestrictionAppeals(), loadTargetRestrictions()]);
-		flash(overturned ? 'Апелляция удовлетворена, активное ограничение снято.' : 'Апелляция рассмотрена, ограничение оставлено.');
-	} catch (error) {
-		const type = error.response?.data?.detail?.error_type;
-		flash(type === 'platform_restriction_appeal_claim_required' ? 'Сначала возьмите апелляцию в работу.' : 'Не удалось завершить пересмотр.', 'error');
-	} finally { busy.value = false; }
+const claimRestrictionAppeal = () => reviewAppeal(
+  ModerationService.claimRestrictionAppeal, false, 'Апелляция закреплена за вами для независимого пересмотра.', {
+    independent_appeal_reviewer_required: 'Эту апелляцию должен проверить другой доступный модератор.',
+    appeal_reviewer_authority_insufficient: 'Ваш уровень полномочий ниже уровня, требуемого для пересмотра этой санкции.',
+    platform_restriction_appeal_already_claimed: 'Апелляцию уже взял другой модератор.',
+    default: 'Результат назначения не подтверждён. Проверьте очередь перед повтором.',
+  });
+const releaseRestrictionAppeal = () => reviewAppeal(
+  ModerationService.releaseRestrictionAppeal, true, 'Апелляция возвращена в общую очередь.', {
+    default: 'Результат освобождения не подтверждён. Проверьте очередь перед повтором.',
+  });
+const resolveRestrictionAppeal = () => {
+  const payload = { ...appealDecision };
+  if (payload.resolution.trim().length < 3) return;
+  return reviewAppeal(ModerationService.resolveRestrictionAppeal, true,
+    payload.decision === 'overturn' ? 'Апелляция удовлетворена, активное ограничение снято.' : 'Апелляция рассмотрена, ограничение оставлено.', {
+      platform_restriction_appeal_claim_required: 'Сначала возьмите апелляцию в работу.',
+      default: 'Результат пересмотра не подтверждён. Проверьте очередь перед повтором.',
+    }, payload);
 };
 
 const claim = async () => {
@@ -820,13 +871,19 @@ const decide = async () => {
 watch([caseKey, ownsSelected], ([key, claimed]) => {
   if (caseScope.select(key, claimed)) clearCaseData();
 }, { flush: 'sync' });
+watch([appealKey, ownsSelectedAppeal], ([key, claimed]) => {
+  if (appealScope.select(key, claimed)) clearAppealDraft();
+}, { flush: 'sync' });
 watch([currentAccountUid, currentRole], () => {
+  invalidateAppeals();
+  if (scopeMounted && canModerate.value && currentAccountUid.value) loadRestrictionAppeals();
+  else appealsError.value = 'Нет доступа к очереди апелляций.';
   invalidateQueue();
   offset.value = 0;
   if (scopeMounted && canModerate.value && currentAccountUid.value) loadQueue();
   else { loading.value = false; queueError.value = 'Нет доступа к очереди платформы.'; }
 }, { flush: 'sync' });
-onBeforeUnmount(() => { scopeMounted = false; invalidateQueue(); caseScope.select(null, false); });
+onBeforeUnmount(() => { scopeMounted = false; invalidateAppeals(); invalidateQueue(); caseScope.select(null, false); });
 
 watch(() => decision.status, (value) => { if (value === 'escalated') decision.resolution_code = 'needs_platform_action'; else if (decision.resolution_code === 'needs_platform_action') decision.resolution_code = value === 'dismissed' ? 'no_violation' : 'handled'; });
 watch(() => selected.value?.source_space_uid, (value) => { if (!value && restriction.scope_type === 'space') restriction.scope_type = 'platform'; });

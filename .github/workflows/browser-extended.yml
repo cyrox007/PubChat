@@ -2,7 +2,7 @@ name: Extended browser validation
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, feature/151-report-action-center]
     paths:
       - 'frontend/**'
       - 'backend/**'

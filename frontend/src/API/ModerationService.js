@@ -179,19 +179,19 @@ export default class ModerationService {
 		return $api.get('/trust-safety/v1/me/restriction-appeals', { params });
 	}
 
-	static restrictionAppeals(params = {}) {
-		return $api.get('/trust-safety/v1/restriction-appeals', { params });
+	static restrictionAppeals(params = {}, options = {}) {
+		return $api.get('/trust-safety/v1/restriction-appeals', { params, ...options });
 	}
 
-	static claimRestrictionAppeal(appealUid) {
-		return $api.post(`/trust-safety/v1/restriction-appeals/${appealUid}/claim`);
+	static claimRestrictionAppeal(appealUid, options = {}) {
+		return $api.post(`/trust-safety/v1/restriction-appeals/${appealUid}/claim`, undefined, options);
 	}
 
-	static releaseRestrictionAppeal(appealUid) {
-		return $api.post(`/trust-safety/v1/restriction-appeals/${appealUid}/release`);
+	static releaseRestrictionAppeal(appealUid, options = {}) {
+		return $api.post(`/trust-safety/v1/restriction-appeals/${appealUid}/release`, undefined, options);
 	}
 
-	static resolveRestrictionAppeal(appealUid, payload) {
-		return $api.patch(`/trust-safety/v1/restriction-appeals/${appealUid}`, payload);
+	static resolveRestrictionAppeal(appealUid, payload, options = {}) {
+		return $api.patch(`/trust-safety/v1/restriction-appeals/${appealUid}`, payload, options);
 	}
 }
