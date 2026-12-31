@@ -1,293 +1,181 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import HTTPException, Request, Response, status
 from components.device.model import UserDevice
-from utils.file_handler import IMAGE_MIME_TYPES, save_file
+from components.identity.model import Account
 from components.room.model import Room
 from utils.logger import setup_logger
 from components.user.model import Penalty, User
 from components.message.model import Message
 from components.decorators.db import get_session
 
-from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import String, func, select, and_, extract
-from datetime import datetime, timedelta
+from sqlalchemy import func, select, extract
 
-from socket_manager import private_manager, room_manager
+from socket_manager import call_manager, private_manager, room_manager
 
 logger = setup_logger(__name__)
 
 
 
 async def get_dashboard_stats(db_session):
-    """Сбор статистики из БД и веб-сокетов"""
-    
-    # 1. Основные счетчики (асинхронные запросы)
-    total_users = await db_session.scalar(
-        select(func.count(User.id)).where(User.deleted_at == None)
-    )
-    
-    today = datetime.utcnow().date()
-    new_today = await db_session.scalar(
-        select(func.count(User.id)).where(
-            and_(
-                User.created_at >= today,
-                User.deleted_at == None
-            )
-        )
-    )
-    
-    total_rooms = await db_session.scalar(
-        select(func.count(Room.id)).where(Room.is_active == True)
-    )
-    
-    # 2. Статистика по полу (из профилей)
+    """Platform aggregates and explicitly process-local WebSocket statistics."""
+    now = datetime.utcnow()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Keep the historical fields compatible; accounts, not legacy profiles, are
+    # the authoritative population for the modern registration counters.
+    legacy_total, legacy_new = (await db_session.execute(
+        select(func.count(User.id), func.count(User.id).filter(User.created_at >= today))
+        .where(User.deleted_at.is_(None))
+    )).one()
+    account_total, account_new = (await db_session.execute(
+        select(func.count(Account.uid), func.count(Account.uid).filter(Account.created_at >= today))
+        .where(Account.deleted_at.is_(None))
+    )).one()
+    total_rooms = await db_session.scalar(select(func.count(Room.id)).where(Room.is_active.is_(True)))
+
     gender_stats = await db_session.execute(
-        select(
-            User.gender,
-            func.count(User.id)
-        )
-        .where(User.gender != None)
+        select(User.gender, func.count(User.id))
+        .where(User.gender.is_not(None), User.deleted_at.is_(None))
         .group_by(User.gender)
     )
     gender_data = [{"gender": g, "count": c} for g, c in gender_stats]
-    
-    # 3. География (города/страны)
     geo_stats = await db_session.execute(
-        select(
-            User.country,
-            User.city,
-            func.count(User.id)
-        )
-        .where(and_(
-            User.country != None,
-            User.deleted_at == None
-        ))
+        select(User.country, User.city, func.count(User.id))
+        .where(User.country.is_not(None), User.deleted_at.is_(None))
         .group_by(User.country, User.city)
         .order_by(func.count(User.id).desc())
         .limit(20)
     )
-    geo_data = [{
-        "country": country, 
-        "city": city, 
-        "count": count
-    } for country, city, count in geo_stats]
-    
-    # 4. Статистика по устройствам
-    # Сначала получаем все активные устройства
-    active_devices = await db_session.execute(
-        select(UserDevice)
-        .where(UserDevice.is_active == True)
-    )
-    
-    # Собираем статистику вручную
-    device_stats = {
-        "by_browser": {},
-        "by_os": {},
-        "by_device_type": {},
-        "by_brand": {}
-    }
-    
-    for device in active_devices.scalars():
-        try:
-            # Парсим device_info в зависимости от формата
-            if device.device_info is None:
-                continue
-                
-            if isinstance(device.device_info, str):
-                # Пробуем распарсить строку как JSON
-                try:
-                    if device.device_info.startswith('"') and device.device_info.endswith('"'):
-                        # Убираем экранированные кавычки
-                        device_data = json.loads(device.device_info[1:-1])
-                    else:
-                        device_data = json.loads(device.device_info)
-                except json.JSONDecodeError:
-                    # Если не JSON, создаем минимальную структуру
-                    device_data = {"value": device.device_info}
-            else:
-                # Уже словарь
-                device_data = device.device_info
-            
-            # Анализируем данные устройства
-            browser = device_data.get('browser', 'Unknown')
-            os_name = device_data.get('os', 'Unknown')
-            device_type = device_data.get('device_type', 'Other')
-            brand = device_data.get('brand', 'Unknown')
-            
-            # Обновляем статистику
-            device_stats["by_browser"][browser] = device_stats["by_browser"].get(browser, 0) + 1
-            device_stats["by_os"][os_name] = device_stats["by_os"].get(os_name, 0) + 1
-            device_stats["by_device_type"][device_type] = device_stats["by_device_type"].get(device_type, 0) + 1
-            device_stats["by_brand"][brand] = device_stats["by_brand"].get(brand, 0) + 1
-            
-        except Exception as e:
-            logger.error(f"Error parsing device info: {e}")
-            continue
-    
-    # Преобразуем статистику в удобный для отображения формат
-    devices_data = {
-        "browsers": [{"name": k, "count": v} for k, v in device_stats["by_browser"].items()],
-        "os": [{"name": k, "count": v} for k, v in device_stats["by_os"].items()],
-        "device_types": [{"name": k, "count": v} for k, v in device_stats["by_device_type"].items()],
-        "brands": [{"name": k, "count": v} for k, v in device_stats["by_brand"].items()],
-    }
-    
-    # 4.1. Активные устройства (по последним подключениям)
-    active_devices_last_hour = await db_session.scalar(
-        select(func.count(UserDevice.id))
-        .where(and_(
-            UserDevice.is_active == True,
-            UserDevice.expires_at >= datetime.utcnow()
-        ))
-    )
-    
-    # 4.2. Активные устройства (по последним подключениям)
-    active_devices_last_hour = await db_session.scalar(
-        select(func.count(UserDevice.id))
-        .where(and_(
-            UserDevice.is_active == True,
-            UserDevice.expires_at >= datetime.utcnow()
-        ))
-    )
-    
-    # 5. Активность по часам (последние 24 часа)
-    hours_ago = datetime.utcnow() - timedelta(hours=24)
-    activity_by_hour = await db_session.execute(
-        select(
-            extract('hour', User.last_online),
-            func.count(User.id)
-        )
-        .where(User.last_online >= hours_ago)
-        .group_by(extract('hour', User.last_online))
-    )
-    activity_data = [{
-        "hour": int(hour), 
-        "count": count
-    } for hour, count in activity_by_hour]
+    geo_data = [{"country": country, "city": city, "count": count} for country, city, count in geo_stats]
 
-    # 6. Популярные комнаты (комбинированный рейтинг)
-    week_ago = datetime.utcnow() - timedelta(days=7)
-    
-    # Получаем базовую статистику по комнатам из БД
-    room_stats = await db_session.execute(
-        select(
-            Room.id,
-            Room.name,
-            func.count(Message.uid).label('messages_count'),
-            func.max(Message.created_at).label('last_message_time')
-        )
-        .join(Message, Message.room_uid == Room.uid)
-        .where(Message.created_at >= week_ago)
-        .group_by(Room.id)
+    # Only select the legacy device descriptor, never refresh tokens, IPs or
+    # user-agent strings. Stream to avoid materializing every ORM device row.
+    device_stats = {"by_browser": {}, "by_os": {}, "by_device_type": {}, "by_brand": {}}
+    active_device_count = 0
+    devices = await db_session.stream_scalars(
+        select(UserDevice.device_info)
+        .join(User, User.uid == UserDevice.user_uid)
+        .where(UserDevice.is_active.is_(True), UserDevice.expires_at >= now, User.deleted_at.is_(None))
+        .execution_options(yield_per=500)
     )
-    
-    # Преобразуем в словарь для удобства
-    room_stats_dict = {
-        room_id: {
-            "name": name,
-            "messages_count": messages_count,
-            "last_message_time": last_message_time
-        }
-        for room_id, name, messages_count, last_message_time in room_stats
+    async for device_info in devices:
+        active_device_count += 1
+        device_data = device_info
+        if isinstance(device_data, str):
+            try:
+                device_data = json.loads(device_data)
+                if isinstance(device_data, str):
+                    device_data = json.loads(device_data)
+            except ValueError:
+                continue
+        if not isinstance(device_data, dict):
+            continue
+        for field, key, fallback in (
+            ("browser", "by_browser", "Unknown"), ("os", "by_os", "Unknown"),
+            ("device_type", "by_device_type", "Other"), ("brand", "by_brand", "Unknown"),
+        ):
+            value = device_data.get(field)
+            value = value if isinstance(value, str) and value else fallback
+            device_stats[key][value] = device_stats[key].get(value, 0) + 1
+    devices_data = {
+        label: [{"name": k, "count": v} for k, v in device_stats[key].items()]
+        for label, key in (("browsers", "by_browser"), ("os", "by_os"), ("device_types", "by_device_type"), ("brands", "by_brand"))
     }
-    
-    # Получаем текущие подключения из менеджера WebSocket
-    active_rooms = {}
-    for room_uid, connections in room_manager.room_connections.items():
-        active_users = len({user_id for _, user_id in connections})
-        if room_uid in room_stats_dict:
-            active_rooms[room_uid] = {
-                **room_stats_dict[room_uid],
-                "active_users": active_users
-            }
-    
-    # Вычисляем рейтинг популярности для каждой комнаты
+
+    activity_by_hour = await db_session.execute(
+        select(extract("hour", User.last_online), func.count(User.id))
+        .where(User.last_online >= now - timedelta(hours=24), User.deleted_at.is_(None))
+        .group_by(extract("hour", User.last_online))
+        .order_by(extract("hour", User.last_online))
+    )
+    activity_data = [{"hour": int(hour), "count": count} for hour, count in activity_by_hour]
+
+    # The Redis presence indexes are per-account and per-room, with no global
+    # account/room index. Never scan Redis or query every account to approximate
+    # the global number. Snapshot the three local socket registries before any
+    # further awaits and label both numbers and the ranking as local.
+    local_room_users = {
+        uid: {account_uid for _, account_uid in connections}
+        for uid, connections in room_manager.room_connections.items() if connections
+    }
+    online_accounts = {
+        uid for manager in (private_manager, call_manager)
+        for uid, connections in manager.user_connections.items() if connections
+    }
+    for accounts in local_room_users.values():
+        online_accounts.update(accounts)
+
     popular_rooms = []
-    for room_uid, stats in active_rooms.items():
-        # Коэффициент активности (сообщения за неделю)
-        activity_score = min(stats["messages_count"] / 10, 10)  # Нормализуем
-        
-        # Коэффициент "свежести" (0-1, где 1 = сообщение было только что)
-        freshness_score = 0
-        if stats["last_message_time"]:
-            hours_since_last = (datetime.utcnow() - stats["last_message_time"]).total_seconds() / 3600
-            freshness_score = 1 / (1 + hours_since_last / 24)  # Полураспад за 24 часа
-        
-        # Коэффициент онлайн-участников
-        online_score = min(stats["active_users"] / 5, 5)  # Нормализуем
-        
-        # Общий рейтинг (можно регулировать веса)
-        popularity_score = 0.5 * activity_score + 0.3 * online_score + 0.2 * freshness_score
-        
-        popular_rooms.append({
-            "id": room_uid,
-            "name": stats["name"],
-            "popularity_score": round(popularity_score, 2),
-            "active_users": stats["active_users"],
-            "messages_last_week": stats["messages_count"],
-            "last_activity": stats["last_message_time"].isoformat() if stats["last_message_time"] else None
-        })
-    
-    # Сортируем по рейтингу
-    popular_rooms_sorted = sorted(popular_rooms, key=lambda x: x["popularity_score"], reverse=True)[:5]
-    
-    # 7. Последние зарегистрированные
+    if local_room_users:
+        room_stats = await db_session.execute(
+            select(Room.id, Room.uid, Room.name, func.count(Message.uid), func.max(Message.created_at))
+            .join(Message, Message.room_uid == Room.uid)
+            .where(Room.uid.in_(local_room_users), Room.is_active.is_(True), Message.created_at >= now - timedelta(days=7))
+            .group_by(Room.id)
+        )
+        for room_id, room_uid, name, messages_count, last_message_time in room_stats:
+            active_users = len(local_room_users[room_uid])
+            activity_score = min(messages_count / 10, 10)
+            hours_since_last = max(0, (now - last_message_time).total_seconds() / 3600)
+            freshness_score = 1 / (1 + hours_since_last / 24)
+            online_score = min(active_users / 5, 5)
+            popularity_score = 0.5 * activity_score + 0.3 * online_score + 0.2 * freshness_score
+            popular_rooms.append({
+                "id": room_id, "name": name, "popularity_score": round(popularity_score, 2),
+                "active_users": active_users, "messages_last_week": messages_count,
+                "last_activity": last_message_time.isoformat(),
+            })
+    popular_rooms.sort(key=lambda row: (-row["popularity_score"], row["id"]))
+
     recent_users = await db_session.execute(
-        select(User)
-        .where(User.deleted_at == None)
-        .order_by(User.created_at.desc())
+        select(User.id, User.username, User.created_at)
+        .where(User.deleted_at.is_(None))
+        .order_by(User.created_at.desc(), User.id.desc())
         .limit(5)
     )
-    recent_users_data = [{
-        "id": u.id,
-        "username": u.username,
-        "created_at": u.created_at.isoformat()
-    } for u in recent_users.scalars()]
-    
-    # 8. Онлайн пользователи (из веб-сокетов)
-    online_users = private_manager.online_users_count
-    
     return {
-        "total_users": total_users,
-        "online_users": online_users,
+        "total_users": legacy_total,
+        "new_today": legacy_new,
+        "total_accounts": account_total,
+        "new_accounts_today": account_new,
+        "online_users": len(online_accounts),
+        "online_scope": "current_process",
+        "popular_rooms_scope": "current_process",
         "active_rooms": total_rooms,
-        "new_today": new_today,
         "gender_stats": gender_data,
         "geo_stats": geo_data,
-        "devices_stats": {
-            **devices_data,
-            "active_now": active_devices_last_hour
-        },
+        "devices_stats": {**devices_data, "active_now": active_device_count},
         "activity_stats": activity_data,
-        "popular_rooms": popular_rooms_sorted,
-        "recent_users": recent_users_data
+        "popular_rooms": popular_rooms[:5],
+        "recent_users": [{"id": uid, "username": name, "created_at": created.isoformat()} for uid, name, created in recent_users],
     }
 
+
 @get_session
-async def dashboard_stats(db_session = None):
-    """
-    Получение статистики для админ-панели
-    """
+async def dashboard_stats(db_session=None):
     stats = await get_dashboard_stats(db_session)
     return {
-        'status': 'ok',
-        'stats': {
-            "total_users": stats.get("total_users", 0),
-            "online_users": stats.get("online_users", 0),
-            "active_rooms": stats.get("active_rooms", 0),
-            "new_today": stats.get("new_today", 0),
-            "gender_data": stats.get("gender_stats", []),
-            "geo_data": stats.get("geo_stats", []),
-            "devices_data": stats.get("devices_stats", {}),
-            "activity_data": stats.get("activity_stats", []),
-            "popular_rooms": stats.get("popular_rooms", []),
-            "recent_users": stats.get("recent_users", [])
-        }
+        "status": "ok",
+        "stats": {
+            "total_users": stats["total_users"],
+            "new_today": stats["new_today"],
+            "total_accounts": stats["total_accounts"],
+            "new_accounts_today": stats["new_accounts_today"],
+            "online_users": stats["online_users"],
+            "online_scope": stats["online_scope"],
+            "popular_rooms_scope": stats["popular_rooms_scope"],
+            "active_rooms": stats["active_rooms"],
+            "gender_data": stats["gender_stats"],
+            "geo_data": stats["geo_stats"],
+            "devices_data": stats["devices_stats"],
+            "activity_data": stats["activity_stats"],
+            "popular_rooms": stats["popular_rooms"],
+            "recent_users": stats["recent_users"],
+        },
     }
 
 @get_session
@@ -497,66 +385,3 @@ async def get_user_penalties(target_uid: UUID, db_session = None):
     )
 
     return {'status': 'ok', "penalties": penalties}
-
-@get_session
-async def update_user(target_uid: UUID, request: Request, response: Response, db_session=None):
-    try:
-        try:
-            data = await request.json()
-            user_data = data.get('data', {})
-            if not user_data:
-                response.status_code = status.HTTP_400_BAD_REQUEST
-                return {
-                    'status': 'error',
-                    'message': 'Отсутствуют данные для обновления'
-                }
-        except json.JSONDecodeError:
-            response.status_code = status.HTTP_400_BAD_REQUEST
-            return {
-                'status':'error',
-                'message': "Invalid JSON data",
-            }
-
-        # Проверка существования пользователя
-        user = await User.get_user_by_uid(db_session, target_uid)
-        if not user:
-            response.status_code = status.HTTP_404_NOT_FOUND
-            return {
-                'status': 'error', 
-                'message': "Пользователь не найден",
-            }
-        
-        # Обработка аватара, если он передан
-        if 'avatar' in user_data and user_data['avatar']:
-            try:
-                # Сохраняем файл через утилиту save_file
-                avatar_url = save_file(user_data['avatar'], allowed_mime_types=IMAGE_MIME_TYPES)
-                user_data['avatar'] = avatar_url  # Заменяем Base64 на URL аватара
-            except HTTPException as e:
-                response.status_code = e.status_code
-                return {
-                    'status': 'error',
-                    'message': e.detail,
-                }
-
-        # Обновление профиля
-        updated_user = await User.update_profile(
-            db_session=db_session,
-            user_uid=target_uid,
-            new_data=user_data
-        )
-
-        return {
-            'status': 'ok',
-            "user_uid": str(target_uid),
-            "user": updated_user
-        }
-
-    except Exception as e:
-        response.status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-        logger.error(
-            f"Ошибка при обновлении пользователя: {str(e)}", exc_info=True)
-        return {
-            'status': 'error',
-            'message': "Ошибка при обновлении данных пользователя",   
-        }

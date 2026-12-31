@@ -109,21 +109,22 @@
 					<span v-if="member.role === 'owner'" class="role-chip role-chip--owner">Создатель</span>
 					<span v-else-if="member.role === 'moderator'" class="role-chip">Модератор</span>
 
-					<div v-if="canManageMember(member)" class="person-actions">
+					<div v-if="canManageMember(member) || canOpenAdmin(member)" class="person-actions">
 						<button type="button" class="more-button" :aria-expanded="activeUserMenu === member.account_uid" aria-label="Действия с участником" @click.stop="toggleUserMenu(member.account_uid)">
 							<i class="fas fa-ellipsis" aria-hidden="true"></i>
 						</button>
 						<div v-if="activeUserMenu === member.account_uid" class="person-menu">
-							<button v-if="isOwner" type="button" :disabled="busyUid === member.account_uid" @click="toggleModerator(member)">
+							<button v-if="isOwner && canManageMember(member)" type="button" :disabled="busyUid === member.account_uid" @click="toggleModerator(member)">
 								<i class="fas fa-user-shield" aria-hidden="true"></i>
 								{{ member.role === 'moderator' ? 'Снять роль модератора' : 'Сделать модератором' }}
 							</button>
-							<button type="button" :disabled="busyUid === member.account_uid" @click="removeMember(member)">
+							<button v-if="canManageMember(member)" type="button" :disabled="busyUid === member.account_uid" @click="removeMember(member)">
 								<i class="fas fa-door-open" aria-hidden="true"></i>Удалить из пространства
 							</button>
-							<button type="button" class="person-menu__danger" @click="restrictUser(member.account_uid)">
-								<i class="fas fa-user-slash" aria-hidden="true"></i>Ограничить доступ
+							<button v-if="canManageMember(member)" type="button" class="person-menu__danger" @click="restrictUser(member.account_uid)">
+								<i class="fas fa-user-slash" aria-hidden="true"></i>Ограничить доступ в пространство
 							</button>
+							<button v-if="canOpenAdmin(member)" type="button" @click="router.push({ name: 'AdminProfileView', params: { uid: member.account_uid } })"><i class="fas fa-user-shield" aria-hidden="true"></i>Управление аккаунтом</button>
 						</div>
 					</div>
 				</article>
@@ -270,6 +271,7 @@ const joinPolicyLabel = computed(() => ({
 const onlineIds = computed(() => new Set(props.users.map((user) => String(user.uid || user.account_uid || '')).filter(Boolean)));
 
 const isOnline = (uid) => onlineIds.value.has(String(uid));
+const canOpenAdmin = member => member.account_uid !== currentUserUid.value && ['admin', 'superadmin'].includes(store.getters.getUser?.global_role);
 const canManageMember = (member) => {
 	if (!canManage.value || member.account_uid === currentUserUid.value || member.role === 'owner') return false;
 	if (isCurrentUserModerator.value && member.role === 'moderator') return false;

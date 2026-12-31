@@ -87,17 +87,11 @@ jobs:
       - name: Install browser engines
         working-directory: frontend
         run: /tmp/pubchat-playwright/node_modules/.bin/playwright install --with-deps chrome msedge webkit
-      - name: Prepare browser database
-        working-directory: backend
-        run: alembic upgrade head
       - name: Build production-like SPA
         working-directory: frontend
         run: npm run build
-      - name: Start same-origin browser stack
-        run: bash frontend/scripts/start-browser-smoke-stack.sh
       - name: Run branded Chrome, Edge and iPhone WebKit
-        working-directory: frontend
-        run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.extended.config.mjs
+        run: bash frontend/scripts/run-isolated-browser-profiles.sh extended
       - name: Save synthetic browser failure evidence
         if: failure()
         uses: actions/upload-artifact@v4

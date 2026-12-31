@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -19,6 +20,88 @@ from websockets.exceptions import ConnectionClosed
 from tests.test_production_reload_integration import _stop_server
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+# Only fixed Uvicorn lifecycle messages and numeric PIDs may leave the test.
+# Full-match the messages: never emit arbitrary console lines or suffixes.
+_WORKER_PHASES = (
+    ("parent_start", r"Started parent process \[([0-9]{1,10})\]"),
+    ("parent_stop", r"Stopping parent process \[([0-9]{1,10})\]"),
+    ("reloader_start", r"Started reloader process \[([0-9]{1,10})\] using WatchFiles"),
+    ("reloader_stop", r"Stopping reloader process \[([0-9]{1,10})\]"),
+    ("worker_start", r"Started server process \[([0-9]{1,10})\]"),
+    ("worker_finish", r"Finished server process \[([0-9]{1,10})\]"),
+    ("worker_terminate", r"Terminated child process \[([0-9]{1,10})\]"),
+    ("worker_join", r"Waiting for child process \[([0-9]{1,10})\]"),
+    ("startup_wait", r"Waiting for application startup\."),
+    ("startup_complete", r"Application startup complete\."),
+    ("shutdown_start", r"Shutting down"),
+    ("shutdown_wait", r"Waiting for application shutdown\."),
+    ("shutdown_complete", r"Application shutdown complete\."),
+    ("hup", r"Received SIGHUP, restarting processes\."),
+)
+
+
+def _safe_failure_diagnostics(debug, failed, console):
+    """Return only test frame locations and allowlisted lifecycle labels/PIDs."""
+    test_functions = {"_run_mode", "_exercise", "collect_pids"}
+    stack = []
+    tb = failed.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if os.path.abspath(code.co_filename) == os.path.abspath(__file__) and code.co_name in test_functions:
+            stack.append({"function": code.co_name, "line": tb.tb_lineno})
+        tb = tb.tb_next
+    phases = []
+    for line in console.splitlines():
+        for label, pattern in _WORKER_PHASES:
+            match = re.fullmatch(r"INFO:[ \t]+" + pattern, line)
+            if match is not None:
+                phase = {"phase": label}
+                if match.lastindex:
+                    phase["pid"] = int(match.group(1))
+                phases.append(phase)
+                break
+    return {"debug": debug, "test_stack": stack, "worker_phases": phases}
+
+
+class R23SafeFailureDiagnosticsTests(unittest.TestCase):
+    def test_only_allowlisted_stack_and_worker_phases_are_reported(self):
+        secret = "R23_SYNTHETIC_DIAGNOSTIC_SECRET"
+
+        def collect_pids():
+            sensitive_local = secret
+            raise httpx.RemoteProtocolError(sensitive_local)
+
+        try:
+            collect_pids()
+        except httpx.RemoteProtocolError as failed:
+            diagnostic = _safe_failure_diagnostics(False, failed, "\n".join((
+                "INFO:     Started parent process [123]",
+                "INFO:     Started server process [124]",
+                "INFO:     Application startup complete.",
+                "INFO:     Received SIGHUP, restarting processes.",
+                "INFO:     Terminated child process [124]",
+                "INFO:     Finished server process [124]",
+                "INFO:     Started server process [125]",
+                "INFO:     Application startup complete.",
+                "INFO:     Started server process [999] " + secret,
+                "ERROR:   " + secret,
+            )))
+        self.assertEqual(diagnostic, {
+            "debug": False,
+            "test_stack": [{"function": "collect_pids", "line": collect_pids.__code__.co_firstlineno + 2}],
+            "worker_phases": [
+                {"phase": "parent_start", "pid": 123},
+                {"phase": "worker_start", "pid": 124},
+                {"phase": "startup_complete"},
+                {"phase": "hup"},
+                {"phase": "worker_terminate", "pid": 124},
+                {"phase": "worker_finish", "pid": 124},
+                {"phase": "worker_start", "pid": 125},
+                {"phase": "startup_complete"},
+            ],
+        })
+        self.assertNotIn(secret, json.dumps(diagnostic))
 
 
 @unittest.skipUnless(os.getenv("PUBCHAT_R23_TRANSPORT_INTEGRATION") == "1", "R23 real transport integration is opt-in")
@@ -87,6 +170,11 @@ class R23TransportLoggingTests(unittest.TestCase):
             leaked = [name for name, body in captures if any(secret in body for secret in secrets)]
             self.assertEqual(leaked, [], "synthetic secret found in captured transport/application log channel(s)")
             if failed is not None:
+                # Emit structured locations/phases only, after scanning every
+                # captured log for synthetic secrets. Never print raw logs,
+                # exception arguments, source lines or frame locals here.
+                print("R23_TRANSPORT_FAILURE " + json.dumps(
+                    _safe_failure_diagnostics(debug, failed, captures[0][1])), flush=True)
                 # Avoid exception reprs from websocket/HTTP clients which may
                 # contain URL, headers or authentication bodies.
                 if isinstance(failed, AssertionError):

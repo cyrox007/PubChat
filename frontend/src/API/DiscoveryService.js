@@ -14,8 +14,8 @@ const normalizeUtcTimestamps = (value, key = '') => {
 };
 
 export default class DiscoveryService {
-	static spaces(params = {}) {
-		return $api.get('/discovery/v1/spaces', { params }).then((response) => {
+	static spaces(params = {}, signal) {
+		return $api.get('/discovery/v1/spaces', { params, signal }).then((response) => {
 			response.data = normalizeUtcTimestamps(response.data);
 			return response;
 		});

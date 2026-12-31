@@ -342,8 +342,28 @@ class User(Database.Base):
         :param include_relations: Включать ли связанные данные
         :return: Словарь с данными и метаданными пагинации
         """
-        # Базовый запрос
-        query = select(User).where(User.deleted_at == None)  # Исключаем удаленных
+        # Admin listing: the canonical Account determines current access and
+        # role, not the legacy projection alone. Correlated subqueries preserve
+        # pagination without per-user requests or duplicate joined rows.
+        from components.identity.model import Account, AccountRole, Persona, PlatformRole
+        from components.moderation.model import PlatformRestriction
+        account_uid = select(Account.uid).where(Account.legacy_user_uid == User.uid).correlate(User).scalar_subquery()
+        account_active = select(Account.uid).where(
+            Account.legacy_user_uid == User.uid, Account.status == "active", Account.deleted_at.is_(None),
+        ).correlate(User).exists()
+        now = datetime.utcnow()
+        blocked = select(PlatformRestriction.uid).where(
+            PlatformRestriction.target_account_uid == account_uid,
+            PlatformRestriction.capability == "account.access", PlatformRestriction.scope_type == "platform",
+            PlatformRestriction.status == "active", PlatformRestriction.starts_at <= now,
+            or_(PlatformRestriction.expires_at.is_(None), PlatformRestriction.expires_at > now),
+        ).correlate(User).exists()
+        current_active = and_(User.is_active.is_(True), account_active, ~blocked)
+        role = func.coalesce(select(PlatformRole.name).join(AccountRole, AccountRole.role_id == PlatformRole.id).where(
+            AccountRole.account_uid == account_uid,
+        ).order_by(PlatformRole.id.desc()).limit(1).correlate(User).scalar_subquery(), "user")
+        display_name = select(Persona.display_name).where(Persona.account_uid == account_uid, Persona.is_primary.is_(True)).correlate(User).scalar_subquery()
+        query = select(User, current_active.label("current_active"), blocked.label("blocked"), role.label("role"), display_name.label("display_name")).where(User.deleted_at.is_(None))
         
         # Добавляем загрузку отношений при необходимости
         if include_relations:
@@ -364,16 +384,17 @@ class User(Database.Base):
                     func.lower(User.first_name).ilike(search),
                     func.lower(User.last_name).ilike(search),
                     func.lower(User.phone).ilike(search),
-                    func.cast(User.uid, String).ilike(search)
+                    func.cast(User.uid, String).ilike(search),
+                    display_name.ilike(search),
                 )
             )
         
         # Применяем фильтры
         filters = []
         if role_filter:
-            filters.append(User.global_role == role_filter)
+            filters.append(role == role_filter)
         if is_active is not None:
-            filters.append(User.is_active == is_active)
+            filters.append(current_active == is_active)
         if is_verified is not None:
             filters.append(User.is_verified == is_verified)
         
@@ -381,7 +402,7 @@ class User(Database.Base):
             query = query.where(and_(*filters))
         
         # Применяем сортировку
-        sort_field = getattr(User, sort_by, User.created_at)  # По умолчанию сортировка по дате создания
+        sort_field = {"username": User.username, "email": User.email, "global_role": role, "last_online": User.last_online, "created_at": User.created_at}.get(sort_by, User.created_at)
         if sort_dir.lower() == "desc":
             query = query.order_by(sort_field.desc())
         else:
@@ -396,11 +417,11 @@ class User(Database.Base):
         
         # Выполняем запрос
         result = await db_session.execute(query)
-        users = result.scalars().unique().all()
+        users = result.unique().all()
         
         # Сериализация результатов
         users_data = []
-        for user in users:
+        for user, active, blocked_access, canonical_role, canonical_name in users:
             user_data = {
                 "uid": str(user.uid),
                 "username": user.username,
@@ -409,10 +430,12 @@ class User(Database.Base):
                 "first_name": user.first_name,
                 "last_name": user.last_name,
                 "avatar": user.avatar,
-                "global_role": user.global_role,
+                "global_role": canonical_role,
+                "display_name": canonical_name,
+                "account_access_blocked": bool(blocked_access),
                 "rating": user.rating,
                 "created_at": user.created_at.isoformat() if user.created_at else None,
-                "is_active": user.is_active,
+                "is_active": bool(active),
                 "is_verified": user.is_verified,
                 "city": user.city,
                 "country": user.country,

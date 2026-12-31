@@ -48,7 +48,7 @@
 						{{ profile.contact_policy === 'nobody' ? 'Личные сообщения закрыты' : 'Написать' }}
 					</button>
 					<button v-if="!profile.is_self && isAdmin" class="ui-button ui-button--secondary" @click="openAdminPanel">
-						Управление
+						Управление аккаунтом
 					</button>
 				</div>
 			</section>
