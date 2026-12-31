@@ -15,8 +15,12 @@
 		</section>
 
 		<section v-if="loading" class="state-card" role="status">Загружаем стиль…</section>
+		<section v-else-if="!primaryEditable" class="state-card studio-read-error">
+			<p role="status">Оформление доступно только основному образу.</p>
+			<p>Вернитесь в профиль и выберите основной образ, чтобы изменить его стиль.</p>
+		</section>
 		<section v-else-if="!ready" class="state-card studio-read-error">
-			<p role="alert">Не удалось загрузить настройки образа.</p>
+			<p role="alert">{{ readError }}</p>
 			<button ref="retryButton" type="button" class="ui-button" @click="load">Повторить</button>
 		</section>
 		<form v-else class="studio-card" @submit.prevent="save">
@@ -70,17 +74,24 @@ import SupportSettings from '@/components/Profile/SupportSettings.vue';
 const loading = ref(true);
 const saving = ref(false);
 const notice = ref(null);
+const readError = ref('Не удалось загрузить настройки образа.');
 const draft = reactive({ accent_preset: null, background_preset: null, avatar_frame_preset: null, status_line: '' });
 const store = useStore();
+const activePersona = computed(() => store.getters.getPersona);
 const identityKey = computed(() => {
 	const account = store.getters.getAccount?.uid;
-	const persona = store.getters.getPersona?.uid;
-	return store.getters.isAuth && store.getters.isIdentityValidated && account && persona ? `${account}:${persona}` : null;
+	const persona = activePersona.value;
+	return store.getters.isAuth && store.getters.isIdentityValidated && account && persona?.uid ? `${account}:${persona.uid}:${persona.is_primary === true}` : null;
 });
+// The current API is intentionally primary-only; another selected Persona
+// must not display or edit the primary appearance as if it were its own.
+const primaryEditable = computed(() => Boolean(identityKey.value && activePersona.value?.is_primary === true));
 const loadedKey = ref(null);
-const ready = computed(() => Boolean(identityKey.value && loadedKey.value === identityKey.value));
+const ready = computed(() => Boolean(primaryEditable.value && loadedKey.value === identityKey.value));
 const retryButton = ref(null);
 let generation = 0;
+let draftRevision = 0;
+watch(draft, () => { draftRevision++; }, { flush: 'sync' });
 
 const accents = [
 	{ value: 'plum', label: 'Слива' }, { value: 'berry', label: 'Ягода' }, { value: 'forest', label: 'Лес' }, { value: 'ocean', label: 'Океан' }, { value: 'sand', label: 'Песок' },
@@ -97,19 +108,19 @@ const frames = [
 
 // The API is authoritative even when it returns its own default presets. A
 // missing or incomplete projection is not permission to invent editable values.
-const apply = (appearance) => {
-	if (!appearance?.persona_uid || !accents.some(item => item.value === appearance.accent_preset)
+const projectDraft = (appearance, personaUid) => {
+	if (!personaUid || appearance?.persona_uid !== personaUid || !accents.some(item => item.value === appearance.accent_preset)
 		|| !backgrounds.some(item => item.value === appearance.background_preset)
 		|| !frames.some(item => item.value === appearance.avatar_frame_preset)
 		|| !(appearance.status_line === null || typeof appearance.status_line === 'string')) {
 		throw new Error('Invalid Persona appearance projection');
 	}
-	Object.assign(draft, {
+	return {
 		accent_preset: appearance.accent_preset,
 		background_preset: appearance.background_preset,
 		avatar_frame_preset: appearance.avatar_frame_preset,
 		status_line: appearance.status_line || '',
-	});
+	};
 };
 
 const isCurrent = (request, key) => request === generation && key === identityKey.value;
@@ -120,12 +131,15 @@ const load = async () => {
 	loading.value = true;
 	saving.value = false;
 	notice.value = null;
+	readError.value = 'Не удалось загрузить настройки образа.';
 	Object.assign(draft, { accent_preset: null, background_preset: null, avatar_frame_preset: null, status_line: '' });
 	if (!key) return;
+	if (!primaryEditable.value) { loading.value = false; return; }
+	const personaUid = activePersona.value.uid;
 	try {
 		const response = await EngagementService.myPersonaAppearance();
 		if (!isCurrent(request, key)) return;
-		apply(response.data.appearance);
+		Object.assign(draft, projectDraft(response.data.appearance, personaUid));
 		loadedKey.value = key;
 	} catch (error) {
 		if (!isCurrent(request, key)) return;
@@ -141,11 +155,30 @@ const save = async () => {
 	if (!ready.value || saving.value) return;
 	const key = identityKey.value;
 	const request = generation;
+	const personaUid = activePersona.value.uid;
+	const revision = draftRevision;
+	const payload = { ...draft, status_line: draft.status_line || null };
 	saving.value = true; notice.value = null;
 	try {
-		const response = await EngagementService.updateMyPersonaAppearance({ ...draft, status_line: draft.status_line || null });
+		const response = await EngagementService.updateMyPersonaAppearance(payload);
 		if (!isCurrent(request, key)) return;
-		apply(response.data.appearance); notice.value = { type: 'success', message: 'Стиль Persona сохранён.' };
+		if (response.data.appearance?.persona_uid !== personaUid) {
+			// A mismatched acknowledgement cannot authorize further writes.
+			loadedKey.value = null;
+			readError.value = 'Не удалось подтвердить сохранение стиля текущего образа.';
+			await nextTick();
+			if (isCurrent(request, key)) retryButton.value?.focus();
+			return;
+		}
+		const acknowledged = projectDraft(response.data.appearance, personaUid);
+		if (draftRevision === revision) {
+			Object.assign(draft, acknowledged);
+			notice.value = { type: 'success', message: 'Стиль Persona сохранён.' };
+		} else {
+			// The acknowledged payload was persisted, but the newer local
+			// revision remains editable and is never automatically replayed.
+			notice.value = { type: 'success', message: 'Предыдущий стиль сохранён. Новые изменения не сохранены.' };
+		}
 	} catch (error) {
 		if (isCurrent(request, key)) notice.value = { type: 'error', message: 'Не удалось сохранить стиль.' };
 	} finally { if (isCurrent(request, key)) saving.value = false; }

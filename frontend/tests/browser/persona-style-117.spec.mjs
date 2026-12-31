@@ -177,3 +177,165 @@ test('Persona style never edits invented defaults after an unavailable read', as
     expect(patchAttempts).toBe(3);
   } finally { releaseHeld(); }
 });
+
+// The appearance endpoint is intentionally primary-only on this API version.
+// Exercise actual selected Persona and real acknowledgement ordering separately.
+const appearancePath='/api/appearance/v1/me/persona';
+const styleReply=(page,method,status=200)=>page.waitForResponse(r=>new URL(r.url()).pathname===appearancePath&&r.request().method()===method&&r.status()===status);
+const freshStyleAccount=async(page,testInfo)=>{
+  expect(['127.0.0.1','localhost']).toContain(new URL(testInfo.project.use.baseURL).hostname);
+  const handle='pwr01'+Date.now().toString(36)+Math.random().toString(36).slice(2,5);
+  await page.goto('/registration',{waitUntil:'domcontentloaded'});
+  await page.getByLabel('Как вас называть?').fill('Стиль R01 — основной');
+  await page.getByLabel('Уникальный адрес').fill(handle);
+  await page.getByRole('button',{name:'Продолжить'}).click();
+  await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+  await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+  await page.getByRole('button',{name:'Войти в PubChat'}).click();
+  await expect(page).toHaveURL(/\/$/);
+  return handle;
+};
+const openStyleMenu=async(page,name)=>{
+  await page.locator('.persona-trigger').click();
+  const item=page.getByRole('menu').getByRole('menuitem',{name:new RegExp(`${name}$`)});
+  await expect(item).toHaveCount(1);
+  await item.click();
+  await expect(page).toHaveURL(name==='Мой образ'?/\/profile\/[0-9a-f-]+$/:/\/persona-style$/);
+  await expect(page.locator('.app-content > .route-view-frame')).toHaveCount(1);
+  await expect(page.locator('.ui-route-enter-active,.ui-route-leave-active')).toHaveCount(0);
+};
+
+test('R01 secondary Persona cannot edit the primary appearance or a mismatched projection',async({page},testInfo)=>{
+  test.setTimeout(120000);page.setDefaultTimeout(15000);
+  const handle=await freshStyleAccount(page,testInfo);
+  const studio=page.locator('.studio-shell'), form=studio.locator('form.studio-card');
+  const status=form.getByPlaceholder('Например: Сегодня хочется лёгких разговоров');
+  let patchAttempts=0;
+  page.on('request',r=>{if(new URL(r.url()).pathname===appearancePath&&r.method()==='PATCH')patchAttempts++;});
+  const initial=styleReply(page,'GET');await openStyleMenu(page,'Стиль образа');
+  const primary=(await(await initial).json()).appearance;
+  await status.fill('Основной синтетический стиль');
+  const seeded=styleReply(page,'PATCH');await form.getByRole('button',{name:'Сохранить стиль'}).click();
+  const stored=(await(await seeded).json()).appearance;
+  expect(stored.persona_uid).toBe(primary.persona_uid);
+  await expect(studio.getByText('Стиль Persona сохранён.')).toBeVisible();
+  await openStyleMenu(page,'Мой образ');
+  const switcher=page.locator('.persona-switcher');
+  const create=switcher.locator('form.persona-switcher__create');
+  await create.getByLabel('Handle').fill(handle+'secondary');
+  await create.getByLabel('Отображаемое имя').fill('Стиль R01 — дополнительный');
+  const created=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/identity/v2/personas'&&r.request().method()==='POST'&&r.status()===201);
+  await create.getByRole('button',{name:'Создать образ'}).click();
+  const secondary=(await(await created).json()).persona;
+  expect(secondary.is_primary).toBe(false);expect(secondary.uid).not.toBe(primary.persona_uid);
+  const secondaryRow=switcher.getByRole('listitem').filter({hasText:'Стиль R01 — дополнительный'});
+  const activated=page.waitForResponse(r=>new URL(r.url()).pathname===`/api/identity/v2/personas/${secondary.uid}/activate`&&r.status()===200);
+  await secondaryRow.getByRole('button',{name:'Выбрать'}).click();
+  const activationReply=await activated;
+  expect((await activationReply.json()).persona).toMatchObject({uid:secondary.uid,is_primary:false});
+  await expect(secondaryRow.getByText('Активен',{exact:true})).toBeVisible();
+  const requestHeaders=await activationReply.request().allHeaders();
+  const headers={authorization:requestHeaders.authorization,...(requestHeaders['x-pubchat-device-id']?{'x-pubchat-device-id':requestHeaders['x-pubchat-device-id']}:{})};
+  // Use only authenticated synthetic Account's read requests; no write to a
+  // mismatched target. The real session still selects secondary, while the
+  // primary-only appearance read intentionally returns the primary projection.
+  const session=await page.context().request.get('/api/identity/v2/me',{headers});
+  expect(session.status()).toBe(200);
+  expect((await session.json()).persona).toMatchObject({uid:secondary.uid,is_primary:false});
+  const realPrimaryRead=await page.context().request.get(appearancePath,{headers});
+  expect(realPrimaryRead.status()).toBe(200);
+  expect((await realPrimaryRead.json()).appearance).toMatchObject(stored);
+  await openStyleMenu(page,'Стиль образа');
+  await expect(studio.getByText('Загружаем стиль…')).toHaveCount(0);
+  // Exact old #232 renders the primary editor while active secondary.
+  await expect(form).toHaveCount(0);
+  await expect(studio.locator('.preview')).toHaveCount(0);
+  await expect(studio.getByText('Оформление доступно только основному образу.')).toBeVisible();
+  expect(patchAttempts).toBe(1);
+  await studio.getByRole('link',{name:'Вернуться к профилю'}).click();
+  await expect(page).toHaveURL(/\/profile\/[0-9a-f-]+$/);
+  const primaryRow=switcher.getByRole('listitem').filter({hasText:'Стиль R01 — основной'});
+  const primaryActivation=page.waitForResponse(r=>new URL(r.url()).pathname===`/api/identity/v2/personas/${primary.persona_uid}/activate`&&r.status()===200);
+  await primaryRow.getByRole('button',{name:'Выбрать'}).click();
+  expect((await(await primaryActivation).json()).persona).toMatchObject({uid:primary.persona_uid,is_primary:true});
+  await expect(primaryRow.getByText('Активен',{exact:true})).toBeVisible();
+  // Even a successful but mismatched projection must never enable editing.
+  await page.route(`**${appearancePath}`,async route=>{
+    const result=await route.fetch();const body=await result.json();
+    expect(body.appearance.persona_uid).toBe(primary.persona_uid);
+    await route.fulfill({response:result,json:{...body,appearance:{...body.appearance,persona_uid:secondary.uid}}});
+  },{times:1});
+  const mismatch=styleReply(page,'GET');await openStyleMenu(page,'Стиль образа');
+  expect((await(await mismatch).json()).appearance.persona_uid).toBe(secondary.uid);
+  await expect(studio.getByText('Не удалось загрузить настройки образа.')).toBeVisible();
+  await expect(form).toHaveCount(0);await expect(studio.locator('.preview')).toHaveCount(0);
+  const retry=studio.getByRole('button',{name:'Повторить',exact:true});await expect(retry).toBeFocused();
+  const recovered=styleReply(page,'GET');await retry.click();
+  expect((await(await recovered).json()).appearance).toMatchObject(stored);
+  await expect(status).toHaveValue(stored.status_line);expect(patchAttempts).toBe(1);
+  // The write is genuinely sent only while the primary is verified; corrupt
+  // just its synthetic acknowledgement's UID. No subsequent write may be
+  // offered until an authoritative primary read confirms what was persisted.
+  const acknowledgementText='Синтетическое сохранение с неверным ACK';
+  await status.fill(acknowledgementText);
+  await page.route(`**${appearancePath}`,async route=>{
+    expect(route.request().method()).toBe('PATCH');
+    const result=await route.fetch();const body=await result.json();
+    expect(result.status()).toBe(200);
+    expect(body.appearance).toMatchObject({persona_uid:primary.persona_uid,status_line:acknowledgementText});
+    await route.fulfill({response:result,json:{...body,appearance:{...body.appearance,persona_uid:secondary.uid}}});
+  },{times:1});
+  const wrongAck=styleReply(page,'PATCH');
+  await form.getByRole('button',{name:'Сохранить стиль'}).click();
+  expect((await(await wrongAck).json()).appearance.persona_uid).toBe(secondary.uid);
+  await expect(studio.getByText('Не удалось подтвердить сохранение стиля текущего образа.')).toBeVisible();
+  await expect(form).toHaveCount(0);await expect(studio.locator('.preview')).toHaveCount(0);
+  await expect(retry).toBeFocused();expect(patchAttempts).toBe(2);
+  const authoritative=styleReply(page,'GET');await retry.click();
+  expect((await(await authoritative).json()).appearance).toMatchObject({persona_uid:primary.persona_uid,status_line:acknowledgementText});
+  await expect(status).toHaveValue(acknowledgementText);expect(patchAttempts).toBe(2);
+});
+
+test('R01 late successful save never overwrites newer Persona draft revision',async({page},testInfo)=>{
+  test.setTimeout(120000);page.setDefaultTimeout(15000);
+  await freshStyleAccount(page,testInfo);
+  const studio=page.locator('.studio-shell'),form=studio.locator('form.studio-card');
+  const status=form.getByPlaceholder('Например: Сегодня хочется лёгких разговоров');
+  const save=form.getByRole('button',{name:'Сохранить стиль'});
+  let holdNext=true,markHeld,releaseHeld,patchAttempts=0;
+  const held=new Promise(resolve=>{markHeld=resolve;});const release=new Promise(resolve=>{releaseHeld=resolve;});
+  await page.route(`**${appearancePath}`,async route=>{
+    if(route.request().method()!=='PATCH')return route.continue();
+    patchAttempts++;
+    if(!holdNext)return route.continue();
+    holdNext=false;
+    const result=await route.fetch();expect(result.status()).toBe(200);markHeld((await result.json()).appearance);
+    await release;return route.fulfill({response:result});
+  });
+  const initial=styleReply(page,'GET');await openStyleMenu(page,'Стиль образа');
+  const primary=(await(await initial).json()).appearance;
+  await status.fill('Первая синтетическая редакция');
+  await form.getByRole('button',{name:'Лес',exact:true}).click();
+  const first=styleReply(page,'PATCH');await save.click();
+  try{
+    expect(await held).toMatchObject({persona_uid:primary.persona_uid,accent_preset:'forest',status_line:'Первая синтетическая редакция'});
+    await expect(form.getByRole('button',{name:'Сохраняем…'})).toBeDisabled();
+    await status.fill('Новая синтетическая редакция');
+    await form.getByRole('button',{name:'Океан',exact:true}).click();
+    releaseHeld();
+    expect((await(await first).json()).appearance).toMatchObject({accent_preset:'forest',status_line:'Первая синтетическая редакция'});
+    await expect(save).toBeEnabled();
+    // Exact old #232 applies the previous reply over both newer edits.
+    await expect(status).toHaveValue('Новая синтетическая редакция');
+    await expect(form.getByRole('button',{name:'Океан',exact:true})).toHaveClass(/active/);
+    await expect(studio.getByText('Предыдущий стиль сохранён. Новые изменения не сохранены.')).toBeVisible();
+    expect(patchAttempts).toBe(1);
+    const next=styleReply(page,'PATCH');await save.click();
+    expect((await(await next).json()).appearance).toMatchObject({persona_uid:primary.persona_uid,accent_preset:'ocean',status_line:'Новая синтетическая редакция'});
+    await expect(studio.getByText('Стиль Persona сохранён.')).toBeVisible();
+    await openStyleMenu(page,'Мой образ');
+    const proof=styleReply(page,'GET');await openStyleMenu(page,'Стиль образа');
+    expect((await(await proof).json()).appearance).toMatchObject({persona_uid:primary.persona_uid,accent_preset:'ocean',status_line:'Новая синтетическая редакция'});
+    await expect(status).toHaveValue('Новая синтетическая редакция');expect(patchAttempts).toBe(2);
+  }finally{releaseHeld();}
+});
