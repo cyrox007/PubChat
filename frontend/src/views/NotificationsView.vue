@@ -7,11 +7,11 @@
             </div>
             <div class="activity-actions">
                 <button class="ui-button ui-button--secondary activity-refresh" type="button"
-                    :disabled="loading || terminalError || markingAll" aria-label="Обновить уведомления" @click="load()">
+                    :disabled="loading || terminalError || markingAll || pendingRead" aria-label="Обновить уведомления" @click="load()">
                     <ActivityIcon name="refresh" /> <span>{{ loading && hasLoaded ? 'Обновляем…' : 'Обновить' }}</span>
                 </button>
                 <button class="ui-button ui-button--secondary" type="button"
-                    :disabled="!unread || markingAll || loading || terminalError || !hasLoaded" @click="markAll">
+                    :disabled="!unread || markingAll || pendingRead || loading || terminalError || !hasLoaded" @click="markAll">
                     {{ markingAll ? 'Отмечаем…' : 'Прочитать все' }}
                 </button>
             </div>
@@ -122,11 +122,11 @@
                     <strong>{{ terminalError ? 'Уведомления недоступны' : 'Не удалось обновить уведомления' }}</strong>
                     <span>{{ errorMessage }}</span>
                     <span v-if="hasLoaded && !terminalError && items.length">Показаны ранее загруженные уведомления.</span>
-                    <button v-if="!terminalError" class="ui-button ui-button--secondary" type="button" :disabled="loading" @click="load()">Повторить</button>
+                    <button v-if="!terminalError" class="ui-button ui-button--secondary" type="button" :disabled="loading || pendingRead || markingAll" @click="load()">Повторить</button>
                 </div>
                 <ul v-if="items.length && !terminalError" class="notification-list">
                     <li v-for="item in orderedItems" :key="item.uid">
-                        <button type="button" class="notification-card" :class="{ unread: !item.is_read }" @click="openNotification(item)">
+                        <button type="button" class="notification-card" :class="{ unread: !item.is_read }" :disabled="pendingRead || markingAll" @click="openNotification(item)">
                             <span class="notification-icon" :class="`notification-icon--${iconFor(item)}`"><ActivityIcon :name="iconFor(item)" /></span>
                             <span class="notification-copy">
                                 <span class="notification-title-row"><strong>{{ item.title }}</strong><span v-if="!item.is_read" class="unread-dot">Новое</span></span>
@@ -149,7 +149,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 
@@ -165,10 +165,16 @@ const router = useRouter();
 const store = useStore();
 const loading = ref(true);
 const markingAll = ref(false);
+const pendingRead = ref(false);
 const errorMessage = ref('');
 const hasLoaded = ref(false);
 const terminalError = ref(false);
 let loadGeneration = 0;
+let mounted = true;
+let accountGeneration = 0;
+const accountUid = computed(() => store.getters.isAuth ? store.getters.getAccount?.uid : null);
+const isCurrentAccount = (account, generation) =>
+    mounted && Boolean(account) && accountUid.value === account && generation === accountGeneration;
 const items = ref([]);
 const unread = computed(() => store.getters['notifications/unread']);
 const orderedItems = computed(() => [...items.value].sort((a, b) =>
@@ -328,13 +334,15 @@ const handleAccessDenial = (error) => {
     loading.value = false;
     terminalError.value = true;
     items.value = [];
+    store.dispatch('notifications/clearUnread');
     errorMessage.value = 'Доступ к уведомлениям ограничен. Проверьте состояние учётной записи.';
     return true;
 };
 
 const load = async ({ silent = false } = {}) => {
     // A background refresh must not supersede the explicit loading state.
-    if (terminalError.value || (silent && (loading.value || markingAll.value))) return;
+    const account = accountUid.value, accountEpoch = accountGeneration;
+    if (!isCurrentAccount(account, accountEpoch) || terminalError.value || pendingRead.value || markingAll.value || (silent && loading.value)) return;
     const generation = ++loadGeneration;
     if (!silent) {
         loading.value = true;
@@ -342,62 +350,76 @@ const load = async ({ silent = false } = {}) => {
     }
     try {
         if (!silent) await store.dispatch('notifications/sync');
+        if (!isCurrentAccount(account, accountEpoch) || generation !== loadGeneration) return;
         const response = await NotificationService.list({ limit: 100 });
-        if (generation !== loadGeneration) return;
+        if (!isCurrentAccount(account, accountEpoch) || generation !== loadGeneration) return;
         items.value = response.data.notifications || [];
         hasLoaded.value = true;
         terminalError.value = false;
         errorMessage.value = '';
         store.dispatch('notifications/setUnread', response.data.unread || 0);
     } catch (error) {
-        if (generation !== loadGeneration) return;
+        if (!isCurrentAccount(account, accountEpoch) || generation !== loadGeneration) return;
         if (!handleAccessDenial(error) && !silent) {
             errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
         }
     } finally {
-        if (!silent && generation === loadGeneration) loading.value = false;
+        if (!silent && isCurrentAccount(account, accountEpoch) && generation === loadGeneration) loading.value = false;
     }
 };
 
 const markAll = async () => {
-	if (markingAll.value || loading.value || terminalError.value) return;
-	markingAll.value = true;
-	errorMessage.value = '';
-	// Ignore any list response started before this mutation.
-	loadGeneration += 1;
-	try {
-		await NotificationService.markAllRead();
-		if (terminalError.value) return;
-		items.value = items.value.map((item) => ({ ...item, is_read: true }));
-		store.dispatch('notifications/setUnread', 0);
-	} catch (error) {
-		if (!handleAccessDenial(error) && !terminalError.value) {
-			errorMessage.value = 'Не удалось обновить состояние уведомлений.';
-		}
-	} finally {
-		markingAll.value = false;
-	}
+    const account = accountUid.value, accountEpoch = accountGeneration;
+    if (!isCurrentAccount(account, accountEpoch) || markingAll.value || pendingRead.value || loading.value || terminalError.value) return;
+    markingAll.value = true;
+    errorMessage.value = '';
+    // Ignore any list response started before this mutation.
+    loadGeneration += 1;
+    try {
+        await NotificationService.markAllRead();
+        if (!isCurrentAccount(account, accountEpoch) || terminalError.value) return;
+        items.value = items.value.map((item) => ({ ...item, is_read: true }));
+        store.dispatch('notifications/invalidateUnread');
+        store.dispatch('notifications/setUnread', 0);
+    } catch (error) {
+        if (isCurrentAccount(account, accountEpoch) && !handleAccessDenial(error) && !terminalError.value) {
+            errorMessage.value = 'Не удалось обновить состояние уведомлений.';
+        }
+    } finally {
+        if (isCurrentAccount(account, accountEpoch)) markingAll.value = false;
+    }
 };
 
 const openNotification = async (item) => {
-	if (terminalError.value) return;
-	if (!item.is_read) {
-		try {
-			const response = await NotificationService.markRead(item.uid);
-			if (terminalError.value) return;
-			const index = items.value.findIndex((candidate) => candidate.uid === item.uid);
-			if (index >= 0) items.value[index] = response.data.notification;
-			store.dispatch('notifications/decrementUnread');
-		} catch (error) {
-			if (handleAccessDenial(error) || terminalError.value) return;
-			// Navigation stays useful even if read-state update temporarily fails.
-		}
-	}
-    if (item.context_space_uid) {
-        await router.push({
-            name: item.kind === 'space_reply' ? 'space' : 'space-life',
-            params: { uid: item.context_space_uid },
-        });
+    const account = accountUid.value, accountEpoch = accountGeneration;
+    if (!isCurrentAccount(account, accountEpoch) || terminalError.value || pendingRead.value || markingAll.value) return;
+    // Only one user-initiated read mutation at a time; repeated clicks cannot
+    // send a second PATCH while its outcome is still unknown.
+    pendingRead.value = true;
+    try {
+        if (!item.is_read) {
+            try {
+                const response = await NotificationService.markRead(item.uid);
+                if (!isCurrentAccount(account, accountEpoch) || terminalError.value) return;
+                // A list that began before the confirmed read is now stale.
+                loadGeneration += 1;
+                loading.value = false;
+                const index = items.value.findIndex((candidate) => candidate.uid === item.uid);
+                if (index >= 0) items.value[index] = response.data.notification;
+                await store.dispatch('notifications/reconcileUnread');
+            } catch (error) {
+                if (!isCurrentAccount(account, accountEpoch) || handleAccessDenial(error) || terminalError.value) return;
+                // Navigation stays useful even if read-state update temporarily fails.
+            }
+        }
+        if (isCurrentAccount(account, accountEpoch) && !terminalError.value && item.context_space_uid) {
+            await router.push({
+                name: item.kind === 'space_reply' ? 'space' : 'space-life',
+                params: { uid: item.context_space_uid },
+            });
+        }
+    } finally {
+        if (isCurrentAccount(account, accountEpoch)) pendingRead.value = false;
     }
 };
 
@@ -419,7 +441,20 @@ onMounted(() => {
     document.addEventListener('visibilitychange', refreshWhileVisible);
     window.addEventListener('pubchat:notifications-changed', refreshWhileVisible);
 });
+watch(accountUid, (next) => {
+    accountGeneration += 1;
+    loadGeneration += 1;
+    items.value = [];
+    hasLoaded.value = false;
+    terminalError.value = false;
+    loading.value = Boolean(next);
+    pendingRead.value = false;
+    markingAll.value = false;
+    errorMessage.value = '';
+    if (next && mounted) load();
+}, { flush: 'sync' });
 onUnmounted(() => {
+    mounted = false;
     loadGeneration += 1;
     if (refreshTimer) window.clearInterval(refreshTimer);
     document.removeEventListener('visibilitychange', refreshWhileVisible);

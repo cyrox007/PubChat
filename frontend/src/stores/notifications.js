@@ -9,6 +9,10 @@ let inboxRequest = null;
 let inboxGeneration = 0;
 
 const normalizeUnread = (value) => Math.max(0, Number(value) || 0);
+const accountUid = (getters) => getters.isAuth ? getters.getAccount?.uid : null;
+const currentRequest = (getters, account, generation) =>
+    Boolean(account) && accountUid(getters) === account && generation === inboxGeneration;
+const isAccessDenial = (error) => [401, 403].includes(error.response?.status);
 
 export default {
 	namespaced: true,
@@ -39,19 +43,27 @@ export default {
         },
 	},
 	actions: {
-		async refreshUnread({ commit }) {
-			const response = await NotificationService.unreadCount();
-			commit('setUnread', response.data.unread);
-			commit('setInitialized', true);
-			return response.data.unread;
+		async refreshUnread({ commit, dispatch, rootGetters }) {
+            const account = accountUid(rootGetters), generation = inboxGeneration;
+            if (!account) return;
+            try {
+			    const response = await NotificationService.unreadCount();
+                if (!currentRequest(rootGetters, account, generation)) return;
+			    commit('setUnread', response.data.unread);
+			    commit('setInitialized', true);
+			    return response.data.unread;
+            } catch (error) {
+                if (currentRequest(rootGetters, account, generation) && isAccessDenial(error)) dispatch('clearUnread');
+                throw error;
+            }
 		},
-        async pollInbox({ commit, rootGetters }) {
-            if (!rootGetters.isAuth) return;
+        async pollInbox({ commit, dispatch, rootGetters }) {
+            const account = accountUid(rootGetters), generation = inboxGeneration;
+            if (!account) return;
             if (inboxRequest) return inboxRequest;
-            const generation = inboxGeneration;
-            inboxRequest = (async () => {
+            const request = (async () => {
                 const response = await NotificationService.list({ limit: 50 });
-                if (generation !== inboxGeneration) return;
+                if (!currentRequest(rootGetters, account, generation)) return;
                 const inbox = response.data?.notifications || [];
                 const replies = inbox.filter((item) => item.kind === 'space_reply' && item.uid);
                 if (observedReplyIds !== null && document.visibilityState === 'visible') {
@@ -78,8 +90,12 @@ export default {
                 commit('setUnread', response.data?.unread || 0);
                 commit('setInitialized', true);
                 window.dispatchEvent(new CustomEvent('pubchat:notifications-changed'));
-            })().finally(() => { inboxRequest = null; });
-            return inboxRequest;
+            })().catch(error => {
+                if (currentRequest(rootGetters, account, generation) && isAccessDenial(error)) dispatch('clearUnread');
+                throw error;
+            }).finally(() => { if (inboxRequest === request) inboxRequest = null; });
+            inboxRequest = request;
+            return request;
         },
         recordReplyNotice(_, uid) {
             // The first inbox snapshot is always a silent baseline even if a
@@ -93,31 +109,46 @@ export default {
         setSpaceSound({ commit }, value) {
             commit('setSpaceSound', value);
         },
-		async sync({ commit, state }) {
-			if (state.syncing) return state.unread;
+		async sync({ commit, dispatch, state, rootGetters }) {
+            const account = accountUid(rootGetters), generation = inboxGeneration;
+			if (!account || state.syncing) return state.unread;
 			commit('setSyncing', true);
 			try {
 				const response = await NotificationService.sync();
+                if (!currentRequest(rootGetters, account, generation)) return;
 				commit('setUnread', response.data.unread);
 				commit('setInitialized', true);
 				return response.data.unread;
+            } catch (error) {
+                if (currentRequest(rootGetters, account, generation) && isAccessDenial(error)) dispatch('clearUnread');
+                throw error;
 			} finally {
-				commit('setSyncing', false);
+				if (currentRequest(rootGetters, account, generation)) commit('setSyncing', false);
 			}
 		},
 		setUnread({ commit }, value) {
 			commit('setUnread', value);
 		},
-		decrementUnread({ commit, state }, amount = 1) {
-			commit('setUnread', Math.max(0, state.unread - Math.max(0, Number(amount) || 0)));
-		},
-		clear({ commit }) {
+        invalidateUnread({ commit }) {
+            // Old sync/poll/count responses must not overwrite a newer mutation or denial.
             inboxGeneration += 1;
-            observedReplyIds = null;
             inboxRequest = null;
-			commit('setUnread', 0);
-			commit('setInitialized', false);
-			commit('setSyncing', false);
+            commit('setSyncing', false);
+        },
+        clearUnread({ commit, dispatch }) {
+            dispatch('invalidateUnread');
+            observedReplyIds = null;
+            commit('setUnread', 0);
+            commit('setInitialized', false);
+        },
+        reconcileUnread({ dispatch }) {
+            dispatch('invalidateUnread');
+            // PATCH /read is idempotent and does not return the total; a guess
+            // based on the old total is wrong if another client has read it.
+            return dispatch('refreshUnread');
+        },
+		clear({ commit, dispatch }) {
+            dispatch('clearUnread');
             commit('setSpaceSound', true);
 		},
         startPolling({ dispatch }) {

@@ -167,6 +167,7 @@ test.describe('Activity mutation failures', () => {
       fixture[0].context_space_uid = '00000000-0000-4000-8000-000000000321';
       let denied = 0, transient = action === 'all';
       let holdList = false, releaseList, listHeld = false;
+      let holdGlobal = false, releaseGlobal, globalHeld = false;
       await page.route(/\/api\/notifications\/v1(?:\/|\?|$)/, async route => {
         const {pathname: path} = new URL(route.request().url());
         if (path.endsWith('/read') || path.endsWith('/read-all')) {
@@ -178,16 +179,25 @@ test.describe('Activity mutation failures', () => {
           denied++;
           return route.fulfill({status:403,json:{detail:'synthetic access denied'}});
         }
-        if (path.endsWith('/sync') || path.endsWith('/unread-count')) return route.fulfill({json:{unread:2}});
+        if (path.endsWith('/sync') || path.endsWith('/unread-count')) return denied
+          ? route.fulfill({status:403,json:{detail:'synthetic access denied'}})
+          : route.fulfill({json:{unread:2}});
         if (path.endsWith('/message-preferences')) return route.fulfill({json:{preferences:{}}});
         if (path.endsWith('/web-push/config')) return route.fulfill({json:{enabled:false}});
         if (path.endsWith('/subscriptions/status')) return route.fulfill({json:{registered_devices:0}});
         if (path === '/api/notifications/v1') {
+          if (holdGlobal && new URL(route.request().url()).searchParams.get('limit') === '50') {
+            holdGlobal = false; globalHeld = true;
+            await new Promise(resolve => { releaseGlobal = resolve; });
+            return route.fulfill({json:{notifications:fixture,unread:2}});
+          }
           if (holdList && new URL(route.request().url()).searchParams.get('limit') === '100') {
             holdList = false;
             listHeld = true;
             await new Promise(resolve => { releaseList = resolve; });
+            return route.fulfill({json:{notifications:fixture,unread:2}});
           }
+          if (denied) return route.fulfill({status:403,json:{detail:'synthetic access denied'}});
           return route.fulfill({json:{notifications:fixture,unread:2}});
         }
         return route.continue();
@@ -202,6 +212,7 @@ test.describe('Activity mutation failures', () => {
       await expect(page).toHaveURL(/\/$/);
       await page.locator('.mobile-nav a[href="/notifications"]:visible,.topbar-actions a[href="/notifications"]:visible').last().click();
       await expect(page.locator('.notification-card')).toHaveCount(3);
+      await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания: 2 непрочитанных');
       if (action === 'all') {
         // A temporary mutation failure remains retryable; it must not clear the inbox.
         await page.getByRole('button',{name:'Прочитать все'}).click();
@@ -215,18 +226,31 @@ test.describe('Activity mutation failures', () => {
         holdList = true;
         await page.evaluate(() => window.dispatchEvent(new Event('pubchat:notifications-changed')));
         await expect.poll(() => listHeld).toBe(true);
+        holdGlobal = true;
+        await expect.poll(async () => {
+          if (!globalHeld) await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+          return globalHeld;
+        }).toBe(true);
         if (action === 'single') await page.locator('.notification-card').filter({hasText:fixture[0].title}).click();
         else await page.getByRole('button',{name:'Прочитать все'}).click();
         await expect.poll(()=>denied).toBe(1);
         await expect(page.getByText('Уведомления недоступны')).toBeVisible();
+        await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания');
         const lateResponse = page.waitForResponse(response => {
           const url = new URL(response.url());
           return url.pathname === '/api/notifications/v1' && url.searchParams.get('limit') === '100' && response.status() === 200;
         });
         releaseList(); releaseList = undefined;
         await (await lateResponse).finished();
+        const lateGlobal = page.waitForResponse(response => {
+          const url = new URL(response.url());
+          return url.pathname === '/api/notifications/v1' && url.searchParams.get('limit') === '50' && response.status() === 200;
+        });
+        releaseGlobal(); releaseGlobal = undefined;
+        await (await lateGlobal).finished();
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         await expect(page.getByText('Уведомления недоступны')).toBeVisible();
+        await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания');
         await expect(page).toHaveURL(/\/notifications$/);
         await expect(page.locator('.notification-card')).toHaveCount(0);
         await expect(page.locator('.delivery-card')).toHaveCount(0);
@@ -235,7 +259,152 @@ test.describe('Activity mutation failures', () => {
         await expect(page.getByRole('button',{name:'Прочитать все'})).toBeDisabled();
         await expect(page.getByRole('button',{name:'Повторить',exact:true})).toHaveCount(0);
         await expect(page.getByText('Уведомлений пока нет')).toHaveCount(0);
-      } finally { releaseList?.(); }
+      } finally { releaseList?.(); releaseGlobal?.(); }
     });
   }
+});
+
+
+test.describe('Activity successful read ordering', () => {
+  test.use({serviceWorkers:'block'});
+  for (const scenario of ['duplicate', 'late list']) {
+    test(`Activity ${scenario} single read resolves once with authoritative unread count`, async ({page}) => {
+      let data = structuredClone(items), reads = 0;
+      let holdRead = true, releaseRead, readHeld = false;
+      let holdList = false, releaseList, listHeld = false;
+      const target = data[0]; // No navigation target: keep the actual inbox mounted.
+      const count = () => data.filter(x => !x.is_read).length;
+      await page.route(/\/api\/notifications\/v1(?:\/|\?|$)/, async route => {
+        const url = new URL(route.request().url()), path = url.pathname;
+        if (path.endsWith('/read')) {
+          reads++;
+          if (holdRead) { holdRead = false; readHeld = true; await new Promise(resolve => { releaseRead = resolve; }); }
+          data = data.map(x => x.uid === target.uid ? {...x,is_read:true} : x);
+          if (scenario === 'duplicate' && reads === 1) {
+            // Two new server notices arrive after the initial list, so an arithmetic decrement is not authoritative.
+            data.push({...items[0],uid:'00000000-0000-4000-8000-000000000323'}, {...items[1],uid:'00000000-0000-4000-8000-000000000324'});
+          }
+          return route.fulfill({json:{notification:data.find(x => x.uid === target.uid)}});
+        }
+        if (path.endsWith('/sync') || path.endsWith('/unread-count')) return route.fulfill({json:{unread:count()}});
+        if (path.endsWith('/message-preferences')) return route.fulfill({json:{preferences:{}}});
+        if (path.endsWith('/web-push/config')) return route.fulfill({json:{enabled:false}});
+        if (path.endsWith('/subscriptions/status')) return route.fulfill({json:{registered_devices:0}});
+        if (path === '/api/notifications/v1') {
+          const snapshot = {notifications:structuredClone(data),unread:count()};
+          if (holdList && url.searchParams.get('limit') === '100') {
+            holdList = false; listHeld = true; await new Promise(resolve => { releaseList = resolve; });
+          }
+          return route.fulfill({json:snapshot});
+        }
+        return route.continue();
+      });
+      await page.goto('/registration');
+      await page.getByLabel('Как вас называть?').fill('Activity ordering fixture');
+      await page.getByLabel('Уникальный адрес').fill('pwread'+Date.now().toString(36)+Math.random().toString(36).slice(2,5));
+      await page.getByRole('button',{name:'Продолжить'}).click();
+      await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+      await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+      await page.getByRole('button',{name:'Войти в PubChat'}).click();
+      await expect(page).toHaveURL(/\/$/);
+      await page.locator('.mobile-nav a[href="/notifications"]:visible,.topbar-actions a[href="/notifications"]:visible').last().click();
+      await expect(page.locator('.notification-card.unread')).toHaveCount(2);
+      const card = page.locator('.notification-card').filter({hasText:target.title});
+      try {
+        if (scenario === 'late list') {
+          holdList = true;
+          await page.evaluate(() => window.dispatchEvent(new Event('pubchat:notifications-changed')));
+          await expect.poll(() => listHeld).toBe(true);
+        }
+        await card.click();
+        await expect.poll(() => readHeld).toBe(true);
+        if (scenario === 'duplicate') {
+          await card.evaluate(el => el.click());
+          // Wait for a browser round trip so an incorrectly repeated PATCH reaches our fixture.
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        }
+        releaseRead(); releaseRead = undefined;
+        await expect(card).not.toHaveClass(/unread/);
+        if (scenario === 'late list') {
+          const late = page.waitForResponse(response => new URL(response.url()).searchParams.get('limit') === '100');
+          releaseList(); releaseList = undefined;
+          await (await late).finished();
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        }
+        await expect.poll(() => reads).toBe(1);
+        await expect(card).not.toHaveClass(/unread/);
+        await expect(page.locator('.notification-card.unread')).toHaveCount(1);
+        await expect(page.locator('.notification-link')).toHaveAttribute('aria-label',`Напоминания: ${scenario === 'duplicate' ? 3 : 1} непрочитанных`);
+      } finally { releaseRead?.(); releaseList?.(); }
+    });
+  }
+});
+
+
+test.describe('Activity notification account isolation', () => {
+  test.use({serviceWorkers:'block'});
+  test('Activity old Account sync and poll cannot overwrite new Account count', async ({page}) => {
+    let nextAccount = false, holdSync = false, holdPoll = false, releaseSync, releasePoll, syncHeld = false, pollHeld = false;
+    await page.route(/\/api\/notifications\/v1(?:\/|\?|$)/, async route => {
+      const url = new URL(route.request().url()), path = url.pathname;
+      const snapshot = nextAccount ? {notifications:[],unread:0} : {notifications:items,unread:2};
+      if (path.endsWith('/sync')) {
+        if (holdSync) { holdSync = false; syncHeld = true; await new Promise(resolve => { releaseSync = resolve; }); }
+        return route.fulfill({json:{unread:snapshot.unread}});
+      }
+      if (path.endsWith('/unread-count')) return route.fulfill({json:{unread:snapshot.unread}});
+      if (path.endsWith('/message-preferences')) return route.fulfill({json:{preferences:{}}});
+      if (path.endsWith('/web-push/config')) return route.fulfill({json:{enabled:false}});
+      if (path.endsWith('/subscriptions/status')) return route.fulfill({json:{registered_devices:0}});
+      if (path === '/api/notifications/v1') {
+        if (holdPoll && url.searchParams.get('limit') === '50') {
+          holdPoll = false; pollHeld = true; await new Promise(resolve => { releasePoll = resolve; });
+        }
+        return route.fulfill({json:snapshot});
+      }
+      return route.continue();
+    });
+    const register = async () => {
+      await page.getByLabel('Как вас называть?').fill(nextAccount ? 'New Activity fixture' : 'Old Activity fixture');
+      await page.getByLabel('Уникальный адрес').fill('pwact'+Date.now().toString(36)+Math.random().toString(36).slice(2,5));
+      await page.getByRole('button',{name:'Продолжить'}).click();
+      await page.getByLabel('Пароль',{exact:true}).fill('BrowserGate-2026!');
+      await page.getByLabel('Повторите пароль').fill('BrowserGate-2026!');
+      await page.getByRole('button',{name:'Войти в PubChat'}).click();
+      await expect(page).toHaveURL(/\/$/);
+    };
+    const open = async () => {
+      await page.locator('.mobile-nav a[href="/notifications"]:visible,.topbar-actions a[href="/notifications"]:visible').last().click();
+      await expect(page).toHaveURL(/\/notifications$/);
+    };
+    try {
+      await page.goto('/registration'); await register(); await open();
+      await expect(page.locator('.notification-card')).toHaveCount(3);
+      await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания: 2 непрочитанных');
+      holdSync = true;
+      await page.getByRole('button',{name:'Обновить уведомления'}).click();
+      await expect.poll(() => syncHeld).toBe(true);
+      holdPoll = true;
+      await expect.poll(async () => {
+        if (!pollHeld) await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        return pollHeld;
+      }).toBe(true);
+      await page.locator('.persona-trigger').click();
+      await page.getByRole('menuitem',{name:'Выйти'}).click();
+      await expect(page).toHaveURL(/\/login$/);
+      nextAccount = true;
+      await page.getByRole('link',{name:'Создать образ'}).last().click();
+      await register(); await open();
+      await expect(page.getByText('Уведомлений пока нет')).toBeVisible();
+      await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания');
+      const lateSync = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notifications/v1/sync');
+      const latePoll = page.waitForResponse(response => new URL(response.url()).searchParams.get('limit') === '50');
+      releaseSync(); releaseSync = undefined; releasePoll(); releasePoll = undefined;
+      await (await lateSync).finished(); await (await latePoll).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(page.getByText('Уведомлений пока нет')).toBeVisible();
+      await expect(page.locator('.notification-link')).toHaveAttribute('aria-label','Напоминания');
+      await expect(page.locator('.notification-card')).toHaveCount(0);
+    } finally { releaseSync?.(); releasePoll?.(); }
+  });
 });
