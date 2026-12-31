@@ -1,8 +1,10 @@
+import asyncio
 import os
 from copy import deepcopy
 
 import uvicorn
 from uvicorn.config import LOGGING_CONFIG
+from uvicorn.supervisors import Multiprocess
 
 from settings import config
 
@@ -61,5 +63,38 @@ def build_server_options() -> dict:
     return options
 
 
+# On the local proxy-to-worker transport, an already accepted socket can have
+# request bytes queued while Uvicorn starts shutdown. Stop accepting immediately,
+# but let that bounded group of connections parse the pending bytes before the
+# normal upstream connection/task/lifespan shutdown. This is not a request retry.
+_ACCEPTED_CONNECTION_DRAIN_SECONDS = 0.05
+
+
+class DrainAwareServer(uvicorn.Server):
+    async def shutdown(self, sockets=None):
+        if not self.force_exit:
+            for server in self.servers:
+                server.close()
+            await asyncio.sleep(_ACCEPTED_CONNECTION_DRAIN_SECONDS)
+        await super().shutdown(sockets=sockets)
+
+
+def run_app(app: str) -> None:
+    options = build_server_options()
+    if options.get("reload"):
+        uvicorn.run(app, **options)
+        return
+    # Preserve Uvicorn's ordinary multiprocess supervisor and shared listening
+    # socket; only its worker shutdown is specialized. Production always has
+    # at least two workers by build_server_options().
+    server_config = uvicorn.Config(app, **options)
+    server = DrainAwareServer(config=server_config)
+    with server_config.bind_socket() as listener:
+        try:
+            Multiprocess(server_config, target=server.run, sockets=[listener]).run()
+        except KeyboardInterrupt:
+            pass
+
+
 if __name__ == "__main__":
-    uvicorn.run("app:app", **build_server_options())
+    run_app("app:app")
