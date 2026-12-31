@@ -68,9 +68,18 @@ test('restricted account never reports restored access after failed scoped read'
     await expect(page).toHaveURL(/\/$/);
   };
   const login=async(name)=>{
-    await page.getByLabel('Логин или email').fill(name);
-    await page.getByPlaceholder('Ваш пароль').fill(password);
-    await page.getByRole('button',{name:'Войти',exact:true}).click();
+    // Route transitions can still show the previous discovery cards with
+    // buttons also named «Войти». Wait for the settled login route and
+    // submit only the actual authentication form, not a room join action.
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.locator('.app-content > .route-view-frame')).toHaveCount(1);
+    await expect(page.locator('.ui-route-enter-active,.ui-route-leave-active')).toHaveCount(0);
+    await expect(page.locator('.app-content')).toHaveAttribute('aria-busy','false');
+    const form=page.locator('.route-view-frame main[aria-labelledby="login-title"] form.auth-form');
+    await expect(form).toBeVisible();
+    await form.getByLabel('Логин или email').fill(name);
+    await form.getByPlaceholder('Ваш пароль').fill(password);
+    await form.getByRole('button',{name:'Войти',exact:true}).click();
   };
   const logout=async()=>{
     const trigger=page.locator('.persona-trigger');
