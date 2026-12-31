@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { boundedHeif, prepareChatImage, rasterMatches, MAX_CHAT_FILE_BYTES } from '../src/utils/chatAttachmentImages.js';
+import { boundedHeif, prepareChatImage, compressChatRasterWithinBudget, rasterMatches, MAX_CHAT_FILE_BYTES } from '../src/utils/chatAttachmentImages.js';
 import { checkedChatJson, dmWireMessage, assertPlaintextTextLength, assertEncryptedPayload, checkEncryptedRequest, attachmentSelectionError, MAX_CHAT_WIRE_BYTES } from '../src/utils/chatMessageBudget.js';
 import { uploadErrorNotice } from '../src/utils/uploadErrorNotice.js';
 const png = Uint8Array.from([137,80,78,71,13,10,26,10,1]);
@@ -14,6 +14,19 @@ assert.equal(converted.name,'photo.png');
 assert(await rasterMatches(converted));
 assert.equal((await prepareChatImage(original, async () => new Blob([png],{type:'image/webp'}))).type,'image/jpeg');
 assert.equal((await prepareChatImage(original, async () => {throw Error('decode');})).type,'image/jpeg');
+let compressorOptions;
+const localWorkerURL='https://example.test/assets/browser-image-compression-fixture.js';
+const timedOut=await prepareChatImage(original,file=>compressChatRasterWithinBudget(file,(_file,options)=>{
+  compressorOptions=options;
+  return new Promise(()=>{}); // stuck worker must not block a validated original
+},localWorkerURL,10));
+assert.equal(timedOut.type,'image/jpeg');
+assert(await rasterMatches(timedOut));
+assert.deepEqual(new Uint8Array(await timedOut.arrayBuffer()),jpg);
+assert.equal(compressorOptions.libURL,localWorkerURL);
+assert.equal(compressorOptions.signal.aborted,true);
+assert.equal(compressorOptions.useWebWorker,true);
+console.log('Bounded raster compression abort preserves validated original: PASS');
 await assert.rejects(prepareChatImage(new File([png],'bad.jpg',{type:'image/jpeg'}),async x=>x));
 await assert.rejects(prepareChatImage(new File([new Uint8Array(MAX_CHAT_FILE_BYTES+1)],'large.jpg',{type:'image/jpeg'}),async x=>x));
 const box=(type,...items)=>{const body=Buffer.concat(items);const h=Buffer.alloc(8);h.writeUInt32BE(body.length+8);h.write(type,4);return Buffer.concat([h,body]);};
