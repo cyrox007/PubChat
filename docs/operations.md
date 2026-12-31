@@ -83,6 +83,25 @@ venv/bin/python3 -m workers.realtime_pool_profile \
 
 Подробности: [`realtime-redis-pool-profile-v1.md`](realtime-redis-pool-profile-v1.md).
 
+## Семантика административного Dashboard
+
+`GET /admin/dashboard/stats` доступен только администратору. `total_accounts` и
+`new_accounts_today` считают неудалённые Account (день по UTC), включая аккаунты
+без старого User. Совместимые поля `total_users` и `new_today`, демография,
+география, последнее посещение и список последних регистраций остаются
+исторической статистикой неудалённых User, не количеством Persona. Устройства
+— действующие непросроченные legacy-записи UserDevice неудалённых User, не
+физические устройства, не количество сеансов за час.
+
+`online_scope=current_process` обозначает число уникальных аккаунтов с
+подключениями Messenger, Space или Calls, известными данному worker. Другой
+worker может видеть иной набор. `popular_rooms_scope=current_process` — рейтинг
+действующих комнат с местным подключением и сообщениями за последние семь дней;
+`active_users` также локален, а число сообщений берётся из общей БД. Redis
+хранит индексы конкретного аккаунта и конкретной комнаты, но не глобальный
+индекс присутствующих аккаунтов. Dashboard намеренно не сканирует ключи Redis
+и не обходит аккаунты для ложного cluster-wide показателя.
+
 ## PostgreSQL pool observability
 
 Checkpoint `0.6.30-alpha.1` добавляет admin-only runtime health текущего SQLAlchemy pool:
