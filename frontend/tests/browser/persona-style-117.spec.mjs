@@ -1,0 +1,179 @@
+import { expect, test } from '@playwright/test';
+
+// Route interception must reach the network. A service worker may own the
+// request before Playwright can fulfill the controlled 503 (not a PWA test).
+test.use({ serviceWorkers: 'block' });
+
+// Fresh synthetic Accounts; all successful reads and writes go through the
+// real local API. Two deliberate failures and one held real response exercise the view.
+test('Persona style never edits invented defaults after an unavailable read', async ({ page }, testInfo) => {
+  test.setTimeout(120000);
+  page.setDefaultTimeout(15000);
+  expect(['127.0.0.1', 'localhost']).toContain(new URL(testInfo.project.use.baseURL).hostname);
+  const handle = 'pwstyle' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  const password = 'BrowserGate-2026!';
+  const register = async (login, name) => {
+    await page.getByLabel('Как вас называть?').fill(name);
+    await page.getByLabel('Уникальный адрес').fill(login);
+    await page.getByRole('button', { name: 'Продолжить' }).click();
+    await page.getByLabel('Пароль', { exact: true }).fill(password);
+    await page.getByLabel('Повторите пароль').fill(password);
+    await page.getByRole('button', { name: 'Войти в PubChat' }).click();
+    await expect(page).toHaveURL(/\/$/);
+  };
+  await page.goto('/registration', { waitUntil: 'domcontentloaded' });
+  await register(handle, 'Стиль — синтетический тест');
+  const menu = async (name) => {
+    await page.locator('.persona-trigger').click();
+    // WebKit exposes the Font Awesome glyph in the accessible name once
+    // the icon font resolves. Match the exact visible label's suffix in
+    // the actual open Persona menu, not a document-wide text selector.
+    const item = page.getByRole('menu').getByRole('menuitem', { name: new RegExp(`${name}$`) });
+    await expect(item).toHaveCount(1);
+    await item.click();
+    await expect(page).toHaveURL(name === 'Мой образ' ? /\/profile\/[0-9a-f-]+$/ : /\/persona-style$/);
+    await expect(page.locator('.app-content > .route-view-frame')).toHaveCount(1);
+    await expect(page.locator('.ui-route-enter-active,.ui-route-leave-active')).toHaveCount(0);
+  };
+  const endpoint = '**/api/appearance/v1/me/persona';
+  const response = (method, status = 200) => page.waitForResponse(r => r.url().endsWith('/api/appearance/v1/me/persona') && r.request().method() === method && r.status() === status);
+  const studio = page.locator('.studio-shell');
+  const form = studio.locator('form.studio-card');
+  const save = form.getByRole('button', { name: 'Сохранить стиль' });
+  const status = form.getByPlaceholder('Например: Сегодня хочется лёгких разговоров');
+  const assertCustom = async (value) => {
+    await expect(form.getByRole('button', { name: 'Лес', exact: true })).toHaveClass(/active/);
+    await expect(form.getByRole('button', { name: /Ночь/ })).toHaveClass(/active/);
+    await expect(form.getByRole('button', { name: 'Двойная', exact: true })).toHaveClass(/active/);
+    await expect(status).toHaveValue(value);
+  };
+  const original = 'Синтетический сохранённый стиль';
+  const edited = 'Синтетический изменённый стиль';
+  let rejectGet = false, rejectPatch = false, patchAttempts = 0;
+  let holdNextGet = false, heldRequest, releaseHeld, markHeld;
+  const held = new Promise(resolve => { markHeld = resolve; });
+  const release = new Promise(resolve => { releaseHeld = resolve; });
+  await page.route(endpoint, async route => {
+    if (route.request().method() === 'GET' && holdNextGet) {
+      holdNextGet = false;
+      heldRequest = route.request();
+      const result = await route.fetch();
+      expect(result.status()).toBe(200);
+      markHeld((await result.json()).appearance);
+      await release;
+      return route.fulfill({ response: result });
+    }
+    if (route.request().method() === 'GET' && rejectGet) {
+      rejectGet = false;
+      return route.fulfill({ status: 503, json: { detail: { error_type: 'fixture_unavailable' } } });
+    }
+    if (route.request().method() === 'PATCH') {
+      patchAttempts++;
+      if (rejectPatch) {
+        rejectPatch = false;
+        return route.fulfill({ status: 503, json: { detail: { error_type: 'fixture_unavailable' } } });
+      }
+    }
+    await route.continue();
+  });
+  const initial = response('GET');
+  await menu('Стиль образа');
+  await initial;
+  await form.getByRole('button', { name: 'Лес', exact: true }).click();
+  await form.getByRole('button', { name: /Ночь/ }).click();
+  await form.getByRole('button', { name: 'Двойная', exact: true }).click();
+  await status.fill(original);
+  const seeded = response('PATCH');
+  await save.click();
+  const stored = (await (await seeded).json()).appearance;
+  expect(stored).toMatchObject({accent_preset:'forest',background_preset:'night',avatar_frame_preset:'double',status_line:original});
+  await expect(studio.getByText('Стиль Persona сохранён.')).toBeVisible();
+  await menu('Мой образ');
+  const ownProfileUrl = page.url();
+  expect(new URL(ownProfileUrl).pathname).toMatch(/^\/profile\/[0-9a-f-]+$/);
+  rejectGet = true;
+  const failed = response('GET',503);
+  await menu('Стиль образа');
+  await failed;
+  await expect(studio.getByText('Не удалось загрузить настройки образа.')).toBeVisible();
+  // Old code displays hardcoded defaults and an enabled Save here. This
+  // assertion is deliberately red on main, without overwriting even fixture data.
+  await expect(form).toHaveCount(0);
+  await expect(studio.locator('.preview')).toHaveCount(0);
+  expect(patchAttempts).toBe(1);
+  const retry=studio.getByRole('button',{name:'Повторить',exact:true});
+  await expect(retry).toBeFocused();
+  const back=studio.getByRole('link',{name:'Вернуться к профилю'});
+  await expect(back).toBeVisible();
+  const originalViewport=page.viewportSize();
+  for(const width of ['iphone-webkit','mobile-chromium'].includes(testInfo.project.name)?[320,390,430]:[320,390,1440]){
+    await page.setViewportSize({width,height:844});
+    await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width+1);
+    for(const control of [retry,back]){const box=await control.boundingBox();expect(box.width).toBeGreaterThanOrEqual(44);expect(box.height).toBeGreaterThanOrEqual(44);}
+    if(width===390)await page.screenshot({path:testInfo.outputPath('persona-style-read-error.png')});
+  }
+  await page.setViewportSize(originalViewport);
+  const recovered=response('GET');
+  await retry.press('Enter');
+  expect((await (await recovered).json()).appearance).toMatchObject(stored);
+  await assertCustom(original);
+  await status.fill(edited);
+  rejectPatch=true;
+  const rejected=response('PATCH',503);
+  await save.click();
+  await rejected;
+  await expect(studio.getByText('Не удалось сохранить стиль.')).toBeVisible();
+  await assertCustom(edited);
+  await expect(save).toBeEnabled();
+  expect(patchAttempts).toBe(2);
+  const saved=response('PATCH');
+  await save.click();
+  expect((await (await saved).json()).appearance).toMatchObject({...stored,status_line:edited,updated_at:expect.any(String)});
+  await expect(studio.getByText('Стиль Persona сохранён.')).toBeVisible();
+  expect(patchAttempts).toBe(3);
+  await back.click();
+  await expect(page).toHaveURL(ownProfileUrl);
+  const finalRead=response('GET');
+  await menu('Стиль образа');
+  expect((await (await finalRead).json()).appearance).toMatchObject({persona_uid:stored.persona_uid,accent_preset:'forest',background_preset:'night',avatar_frame_preset:'double',status_line:edited});
+  await assertCustom(edited);
+
+  // Hold a real response for Account A, navigate away via real logout, and
+  // register a different Account in the same SPA document. Do not invent
+  // either projection; the held reply contains A's persisted custom style.
+  await menu('Мой образ');
+  holdNextGet = true;
+  await menu('Стиль образа');
+  expect(await held).toMatchObject({persona_uid:stored.persona_uid,status_line:edited});
+  await expect(studio.getByText('Загружаем стиль…')).toBeVisible();
+  await expect(form).toHaveCount(0);
+  await expect(studio.locator('.preview')).toHaveCount(0);
+  try {
+    await page.locator('.persona-trigger').click();
+    await page.getByRole('menu').getByRole('menuitem', {name:'Выйти',exact:true}).click();
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.locator('.app-content > .route-view-frame')).toHaveCount(1);
+    await expect(page.locator('.ui-route-enter-active,.ui-route-leave-active')).toHaveCount(0);
+    const signup = page.locator('.route-view-frame main[aria-labelledby="login-title"]').getByRole('link',{name:'Создать образ',exact:true});
+    await expect(signup).toHaveCount(1);
+    await signup.click();
+    await expect(page).toHaveURL(/\/registration$/);
+    await register(handle+'b','Стиль — второй синтетический тест');
+    const newRead = response('GET');
+    await menu('Стиль образа');
+    const second = (await (await newRead).json()).appearance;
+    expect(second.persona_uid).not.toBe(stored.persona_uid);
+    expect(second).toMatchObject({accent_preset:'plum',background_preset:'soft',avatar_frame_preset:'none',status_line:null});
+    await expect(status).toHaveValue('');
+    const oldArrival = page.waitForResponse(r=>r.request() === heldRequest && r.status() === 200);
+    releaseHeld();
+    expect((await (await oldArrival).json()).appearance).toMatchObject({persona_uid:stored.persona_uid,status_line:edited});
+    await expect(status).toHaveValue('');
+    await expect(studio.locator('.preview')).not.toContainText(edited);
+    await expect(form.getByRole('button',{name:'Слива',exact:true})).toHaveClass(/active/);
+    await expect(form.getByRole('button',{name:/Мягкий/})).toHaveClass(/active/);
+    await expect(form.getByRole('button',{name:'Без рамки',exact:true})).toHaveClass(/active/);
+    expect(patchAttempts).toBe(3);
+  } finally { releaseHeld(); }
+});
