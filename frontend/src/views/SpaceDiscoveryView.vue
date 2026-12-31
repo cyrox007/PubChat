@@ -205,7 +205,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 
 import DiscoveryService from '@/API/DiscoveryService';
@@ -295,47 +295,77 @@ const discoveryParams = () => ({
 	limit: 50,
 });
 
-const hydrateAppearances = async (items, previousItems = []) => {
+const hydrateAppearances = async (items, previousItems, signal) => {
 	if (!items.length) return items;
 	const appearances = new Map(previousItems.filter((item) => item.appearance).map((item) => [String(item.uid), item.appearance]));
 	const missing = items.filter((item) => !appearances.has(String(item.uid)));
 	if (missing.length) {
 		try {
-			const response = await EngagementService.spaceAppearances(missing.map((item) => item.uid));
+			const response = await EngagementService.spaceAppearances(missing.map((item) => item.uid), signal);
 			for (const appearance of response.data.appearances || []) appearances.set(String(appearance.space_uid), appearance);
 		} catch (error) {
+			if (signal.aborted) throw error;
 			console.error('Не удалось загрузить оформление пространств:', error);
 		}
 	}
 	return items.map((space) => ({ ...space, appearance: appearances.get(String(space.uid)) || defaultAppearance(space.uid) }));
 };
 
-const applyDiscoveryResponse = async (response) => {
-	livePresenceAvailable.value = response.data.live_presence_available !== false;
-	spaces.value = await hydrateAppearances(response.data.spaces || [], spaces.value);
+// A discovery response and its optional appearance batch belong to one view
+// load. Discard work when a newer load, route exit or document exit invalidates
+// that scope, including a GET that finishes before its follow-up POST starts.
+let discoveryRequest = null;
+let discoveryDisposed = false;
+const cancelDiscovery = () => {
+	discoveryRequest?.abort();
+	discoveryRequest = null;
+	window.removeEventListener('beforeunload', cancelDiscovery);
 };
-
-const loadSpaces = async () => {
-	loading.value = true;
-	errorMessage.value = '';
+const requestDiscovery = async (foreground) => {
+	if (discoveryDisposed) return;
+	if (!foreground && discoveryRequest) return;
+	cancelDiscovery();
+	const controller = new AbortController();
+	discoveryRequest = controller;
+	// WebKit can cancel an XHR before pagehide. Cancel the live request at
+	// the earlier document-exit signal as well, without blocking navigation.
+	window.addEventListener('beforeunload', cancelDiscovery);
+	const { signal } = controller;
+	if (foreground) {
+		loading.value = true;
+		errorMessage.value = '';
+	}
 	try {
-		await applyDiscoveryResponse(await DiscoveryService.spaces(discoveryParams()));
+		const response = await DiscoveryService.spaces(discoveryParams(), signal);
+		if (signal.aborted) return;
+		const items = await hydrateAppearances(response.data.spaces || [], spaces.value, signal);
+		if (signal.aborted) return;
+		livePresenceAvailable.value = response.data.live_presence_available !== false;
+		spaces.value = items;
 	} catch (error) {
-		console.error('Не удалось загрузить Living Spaces:', error);
-		errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
+		if (signal.aborted) return;
+		if (foreground) {
+			console.error('Не удалось загрузить Living Spaces:', error);
+			errorMessage.value = 'Проверьте соединение и попробуйте ещё раз.';
+		} else {
+			console.warn('Не удалось обновить режим «Живые сейчас»:', error);
+		}
 	} finally {
-		loading.value = false;
+		if (discoveryRequest === controller) {
+			discoveryRequest = null;
+			window.removeEventListener('beforeunload', cancelDiscovery);
+			if (foreground) loading.value = false;
+		}
 	}
 };
-
+const loadSpaces = () => requestDiscovery(true);
 async function refreshLiveListing() {
-	if (!liveMode.value) return;
-	try {
-		await applyDiscoveryResponse(await DiscoveryService.spaces(discoveryParams()));
-	} catch (error) {
-		console.warn('Не удалось обновить режим «Живые сейчас»:', error);
-	}
+	if (liveMode.value) await requestDiscovery(false);
 }
+const onPageHide = () => cancelDiscovery();
+const onPageShow = (event) => {
+	if (event.persisted) void loadSpaces();
+};
 
 useSpaceDiscoveryLivePolling(spaces, { liveMode, refreshLiveListing });
 
@@ -425,7 +455,18 @@ const resolveAvatar = publicAssetUrl;
 const avatarFallback = (value = '?') => String(value || '?').slice(0, 1).toUpperCase();
 const formatUpcoming = (value) => new Intl.DateTimeFormat('ru', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(value));
 
-onMounted(() => { loadCategories(); loadSpaces(); });
+onMounted(() => {
+	window.addEventListener('pagehide', onPageHide);
+	window.addEventListener('pageshow', onPageShow);
+	loadCategories();
+	loadSpaces();
+});
+onBeforeUnmount(() => {
+	discoveryDisposed = true;
+	cancelDiscovery();
+	window.removeEventListener('pagehide', onPageHide);
+	window.removeEventListener('pageshow', onPageShow);
+});
 </script>
 
 <style scoped>

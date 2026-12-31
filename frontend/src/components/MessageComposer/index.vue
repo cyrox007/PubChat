@@ -72,7 +72,8 @@ import {
 import { isCanonicalDelivery } from '@/utils/messageConfirmation';
 import { attachmentSelectionError, mediaFamily } from '@/utils/chatMessageBudget';
 import imageCompression from 'browser-image-compression';
-import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage } from '@/utils/chatAttachmentImages';
+import compressionWorkerUrl from 'browser-image-compression/dist/browser-image-compression.js?url';
+import { MAX_CHAT_FILE_BYTES, MAX_CHAT_FILES, MAX_CHAT_TOTAL_BYTES, HEIF_TYPES, prepareChatImage, compressChatRasterWithinBudget } from '@/utils/chatAttachmentImages';
 import EmojiPicker from './EmojiPicker.vue';
 import VoiceMessage from '@/components/Message/VoiceMessage.vue';
 import VideoMessage from '@/components/Message/VideoMessage.vue';
@@ -135,7 +136,11 @@ const getFileIcon = (type = '') => type.startsWith('video/') ? 'fas fa-file-vide
 const truncate = (text,length) => String(text || '').length > length ? `${String(text).slice(0,length)}…` : String(text || '');
 const formatTime = (seconds) => { const value = Math.max(0,Math.floor(Number(seconds)||0)); return `${Math.floor(value/60)}:${String(value%60).padStart(2,'0')}`; };
 
-const compressImage = file => imageCompression(file,{ maxSizeMB:1,maxWidthOrHeight:1600,useWebWorker:true,fileType:'image/webp' });
+// The library's default worker imports a jsDelivr script. Load the exact
+// installed UMD asset instead, from the same origin as the running app.
+const compressImage = file => compressChatRasterWithinBudget(
+  file, imageCompression, new URL(compressionWorkerUrl, window.location.href).href,
+);
 const handleFileUpload = async (event) => {
   const target = event.target;
   const incoming = Array.from(target.files || []);

@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useStore } from 'vuex';
+import { hasAdminRole, hasPlatformModeratorRole } from '@/utils/accessControl';
 
 const router = createRouter({
 	history: createWebHistory(import.meta.env.BASE_URL),
@@ -63,10 +64,10 @@ router.beforeEach((to, from, next) => {
 			return next({ name: 'safety' });
 		}
 		if (to.matched.some((record) => record.meta.requiresAdmin)) {
-			if (userRole !== 'admin' && userRole !== 'superadmin') return next({ name: 'chats' });
+			if (!hasAdminRole(userRole)) return next({ name: 'chats' });
 		}
 		if (to.matched.some((record) => record.meta.requiresPlatformModerator)) {
-			if (!['moderator', 'admin', 'superadmin'].includes(userRole)) return next({ name: 'chats' });
+			if (!hasPlatformModeratorRole(userRole)) return next({ name: 'chats' });
 		}
 	}
 	next();
