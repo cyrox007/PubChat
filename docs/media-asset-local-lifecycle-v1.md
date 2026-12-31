@@ -156,3 +156,53 @@ erasure, durable expiry/reconciliation/orphan recovery, scan/type sniff/
 processing policy, production authorization/download isolation, signed URL/
 S3/multipart, abuse/traffic/daily limits, operator approval и реальная
 production candidate acceptance. Этот срез не закрывает #135.
+
+## #135.7 — ограниченное внутреннее восстановление синтетических intent
+
+`LocalAssetUploads.reconcile_local_test_account(account_uid, limit=32,
+ cursor=None)` — один **ручной внутренний** проход для известного синтетического
+Account. Не маршрут, CLI, scheduler или массовое удаление. По умолчанию
+недоступен. Использует тот же явный opt-in и local test settings/root, что и
+#135.6; проверяет, что ранее созданный Database engine привязан к этой же
+конфигурации. Не принимает путь, ключ объекта или произвольный SQL от
+вызывающего кода. Обычная конфигурация не запускает этот механизм.
+
+- Выборка не более `limit + 1` строк (1–32 фактически обрабатываемых); keyset
+  по `request_uid` в рамках одного Account, существующий уникальный индекс
+  `(account_uid, request_uid)`. Только pending с истекшим lease по DB clock
+  или discarded с истекшим lease, либо с уже закрытым noncommitted резервом.
+  Quarantined/committed, действующий pending lease, чужие Account, unbound
+  ledger reservations и анонимные файлы в root не являются кандидатами.
+- Discovery без блокировок и без чтения содержимого. Каждая запись отдельно
+  повторно проверяется штатным `abort(expired_only=True)` под прежним порядком
+  SQL-блокировок. Если конкурентная транзакция успела commit до истечения
+  lease, последующий cleanup увидит quarantined/committed и не удалит bytes.
+  Даже противоречивый discarded с живым pending lease не удаляется.
+  При обнаружении несовместимого committed состояния удаление запрещено;
+  произвольная починка accounting не выполняется.
+- Возвращаются только `examined`, `discarded` (включая повторный cleanup ранее
+  discarded), `protected` (перепроверка сохранила объект) и `next_cursor`.
+  Cursor типизирован и привязан к тому же Account; `None` означает конец
+  прохода. Следующий полный проход начинается с `None`: поздняя запись после
+  DB disconnect или новый expired intent позади предыдущего cursor будет
+  найден позже. Старые discarded записи остаются durable; не удалять их,
+  пока не согласована retention/reconciliation политика.
+- Discovery и каждая операция имеют ограничение 10 секунд на асинхронном
+  уровне. Это не абсолютный deadline для зависшего filesystem syscall:
+  как и раньше `_io_locked` при отмене удерживает SQL lock до выхода
+  worker. При любой ошибке/cancellation вызывающему возвращается исключение,
+  а не ложный успешный cursor. Повтор с исходным cursor безопасен, включая
+  partial pass, удаление файла до DB rollback и повторное освобождение
+  резерва. Не обещает автоматической доставки выполнения или repair DB.
+
+Профильный real PostgreSQL/FS тест проверяет два независимых Account,
+ограниченный keyset, чужой cursor, отсутствие opt-in/DEBUG, несоответствие
+настроек connected engine, active/existing committed and arbitrary key,
+закрытый резерв, недавний stage, late orphan, ошибку FS, rollback после
+удаления, две конкурентные sweep, реальный stale read при незавершённом
+commit и cancellation с сохранением lock до завершения I/O. Только синтетика.
+
+Это не production reconciler, не политика committed media retention и не
+автоматическое удаление пользовательских данных. Остаются обязательными
+retention/refcount/Account erasure, reconciliation provider/S3, scan/processing,
+ACL и отдельная реальная приёмка. #135 остается открытой.

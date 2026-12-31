@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 from ipaddress import ip_address
-from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -24,9 +23,8 @@ from components.media.asset_service import (
 from components.media.quota_service import (
     MediaAccountUnavailable, MediaQuotaError, QuotaExceeded, QuotaNotConfigured, ReservationConflict,
 )
-from components.message.e2ee_attachment import E2EE_ATTACHMENT_STORAGE_ROOT
 from components.realtime import realtime_service
-from services.media_storage import LocalMediaStorage, ObjectMetadata, StorageIntegrityError
+from services.media_storage import ObjectMetadata, StorageIntegrityError
 from settings import config
 
 _METADATA_CAP = 4096
@@ -187,12 +185,7 @@ def _result(asset, *, discarded_error=False) -> JSONResponse:
 def install(app: FastAPI) -> None:
     if not config.LOCAL_MEDIA_UPLOAD_API_ENABLED:
         return
-    config.ensure_local_media_upload_settings()
-    storage = LocalMediaStorage(Path(config.LOCAL_MEDIA_UPLOAD_ROOT))
-    storage.ensure_disjoint(Path.cwd(), E2EE_ATTACHMENT_STORAGE_ROOT)
-    # Existing coordinator additionally validates all static/public/moderation
-    # roots; private E2EE storage is explicitly excluded above.
-    uploads = LocalAssetUploads(storage, enabled=True)
+    uploads = LocalAssetUploads.from_local_test_settings()
     router = APIRouter(prefix="/media/v1/local-uploads", tags=["local-media-test-only"])
     bodies = asyncio.Semaphore(2)  # two bounded 8 MiB buffers + conversion; no unbounded queue
 
