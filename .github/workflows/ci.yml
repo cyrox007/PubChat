@@ -397,17 +397,13 @@ jobs:
         continue-on-error: true
         working-directory: frontend
         run: node scripts/probe-production-webkit.mjs
-      - name: Prepare browser database
-        working-directory: backend
-        run: alembic upgrade head
       - name: Build production-like SPA
         working-directory: frontend
         run: npm run build
-      - name: Start same-origin browser stack
-        run: bash frontend/scripts/start-browser-smoke-stack.sh
       - name: Run Chromium Firefox WebKit and mobile auth/session smoke
-        working-directory: frontend
-        run: /tmp/pubchat-playwright/node_modules/.bin/playwright test --config=playwright.config.mjs
+        env:
+          PUBCHAT_KEEP_BROWSER_STACK: ${{ github.event_name == 'pull_request' && github.head_ref == 'feature/ux-01-chat-layout' }}
+        run: bash frontend/scripts/run-isolated-browser-profiles.sh baseline
       - name: Capture the exact prior UI for UX-01 review (temporary branch only)
         if: github.event_name == 'pull_request' && github.head_ref == 'feature/ux-01-chat-layout'
         run: |
