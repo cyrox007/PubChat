@@ -14,11 +14,13 @@ from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
+from sqlalchemy.engine import make_url
 
 from components.identity.service import active_identity_session
 from components.moderation.policy import assert_allowed
 from components.media.asset_model import MediaAsset
+from components.media.quota_model import MediaUploadReservation
 from components.media.quota_service import (
     ReservationConflict, _account_quota, _now, _policy, _reservation,
     commit_media_bytes, release_media_reservation, reserve_media_bytes,
@@ -29,6 +31,7 @@ from settings import config
 
 # Bounded in-memory testable local slice; streaming/multipart admission later.
 MAX_LOCAL_BYTES = 8 * 1024 * 1024
+MAX_RECONCILE_BATCH = 32
 DECLARED_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "video/mp4", "audio/mpeg"})
 
 
@@ -57,6 +60,20 @@ class AssetStatus:
     status: str
     reservation_status: str
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class ReconcileCursor:
+    account_uid: UUID
+    after_request_uid: UUID
+
+
+@dataclass(frozen=True)
+class ReconcileBatch:
+    examined: int
+    discarded: int
+    protected: int
+    next_cursor: ReconcileCursor | None
 
 
 def _result(asset, reservation):
@@ -102,6 +119,69 @@ class LocalAssetUploads:
             raise TypeError("only the provisioned local provider is supported")
         storage.ensure_disjoint(Path("static"), Path("uploads"), Path(config.MODERATION_MEDIA_ROOT))
         self.storage = storage
+
+    @classmethod
+    def from_local_test_settings(cls) -> LocalAssetUploads:
+        """Use exactly the provisioned synthetic root, not a caller path."""
+        if config.LOCAL_MEDIA_UPLOAD_API_ENABLED is not True:
+            raise AssetUnavailable("local synthetic media lifecycle disabled")
+        config.ensure_local_media_upload_settings()
+        from components.message.e2ee_attachment import E2EE_ATTACHMENT_STORAGE_ROOT
+        storage = LocalMediaStorage(Path(config.LOCAL_MEDIA_UPLOAD_ROOT))
+        storage.ensure_disjoint(Path.cwd(), E2EE_ATTACHMENT_STORAGE_ROOT)
+        return cls(storage, enabled=True)
+
+    @classmethod
+    async def reconcile_local_test_account(
+        cls, account_uid: UUID, *, limit: int = MAX_RECONCILE_BATCH,
+        cursor: ReconcileCursor | None = None,
+    ) -> ReconcileBatch:
+        """One explicit, bounded synthetic-only pass; no scheduler or public route.
+
+        Cursor is scoped to the Account, and candidate reads take no locks. Each
+        cleanup rechecks the durable state/lease using the established lock order.
+        On failure, raise and let the caller replay the input cursor. Earlier
+        committed cleanups are idempotent. Start each subsequent sweep at None to
+        catch candidates newly expired or late writes behind a prior cursor.
+        """
+        if not isinstance(account_uid, UUID) or type(limit) is not int or not 1 <= limit <= MAX_RECONCILE_BATCH:
+            raise ValueError("invalid reconciliation scope or batch")
+        if cursor is not None and (not isinstance(cursor, ReconcileCursor) or
+                                   cursor.account_uid != account_uid or
+                                   not isinstance(cursor.after_request_uid, UUID)):
+            raise ValueError("reconciliation cursor does not match Account")
+        uploads = cls.from_local_test_settings()
+        # Do not use a previously bound engine from another configuration even
+        # if the current settings describe a synthetic database.
+        if Database.get_engine().url != make_url(config.database_url(async_mode=True)):
+            raise AssetUnavailable("local synthetic media database mismatch")
+        async with asyncio.timeout(10):
+            async with Database.sessionmaker()() as db:
+                now = await _now(db)
+                reservation = MediaUploadReservation
+                candidates = select(MediaAsset.request_uid).join(
+                    reservation, and_(reservation.account_uid == MediaAsset.account_uid,
+                                      reservation.request_uid == MediaAsset.request_uid),
+                ).where(
+                    MediaAsset.account_uid == account_uid,
+                    MediaAsset.status.in_(("pending", "discarded")),
+                    or_(reservation.status.in_(("released", "expired")),
+                        and_(reservation.status == "pending", reservation.expires_at <= now)),
+                )
+                if cursor is not None:
+                    candidates = candidates.where(MediaAsset.request_uid > cursor.after_request_uid)
+                rows = (await db.execute(candidates.order_by(MediaAsset.request_uid).limit(limit + 1))).scalars().all()
+        # Separate transactions; never lock the entire discovery batch. An
+        # already-running writer may finish before our abort obtains its lock.
+        discarded = 0
+        for uid in rows[:limit]:
+            async with asyncio.timeout(10):
+                state = await uploads.abort(account_uid, uid, expired_only=True)
+            if state.status == "discarded" and state.reservation_status in {"released", "expired"}:
+                discarded += 1
+        examined = min(len(rows), limit)
+        continuation = ReconcileCursor(account_uid, rows[limit - 1]) if len(rows) > limit else None
+        return ReconcileBatch(examined, discarded, examined - discarded, continuation)
 
     async def begin(self, account_uid: UUID, request_uid: UUID, expected: ObjectMetadata, *,
                     purpose: str, declared_mime: str, ttl_seconds: int,
@@ -226,8 +306,8 @@ class LocalAssetUploads:
                 raise AssetUnavailable("upload unavailable")
             if asset.status == "quarantined":
                 return _result(asset, reservation)
-            if asset.status == "discarded":
-                return await self._discard(db, asset, reservation)
             if expired_only and reservation.status == "pending" and reservation.expires_at > await _now(db):
+                # Even a contradictory discarded asset with a live pending
+                # reservation must not be touched by an expiry-only sweep.
                 return _result(asset, reservation)
             return await self._discard(db, asset, reservation)

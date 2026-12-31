@@ -290,6 +290,229 @@ class MediaAssetPostgresIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(run(Path(folder)))
 
+    def test_synthetic_reconciliation_bounded_retries_and_races(self):
+        from uuid import UUID
+        from components.media import asset_service
+        from components.media.asset_service import ReconcileCursor
+        from components.media.quota_service import expire_media_reservations
+
+        self.assertIn(config.DB_NAME, {"chat_ci", "pubchat_media_quota_test"})
+        self.assertIn(config.DB_HOST, {"127.0.0.1", "localhost"})
+        a, b = uuid4(), uuid4()
+        data = b"synthetic reconciliation bytes"
+        expected = ObjectMetadata(len(data), sha256(data).hexdigest())
+        uids = [UUID(int=i) for i in range(1, 10)]
+        expired, late, committed, active, released, failure, race, cancelled, unbound = uids
+
+        async def run(root):
+            ensure_models_registered()
+            storage = LocalMediaStorage(root)
+            uploads = LocalAssetUploads(storage, enabled=True)
+            sweep = LocalAssetUploads.reconcile_local_test_account
+            async def txn(fn,*args,**kwargs):
+                async with Database.sessionmaker()() as db,db.begin():
+                    return await fn(db,*args,**kwargs)
+            async def create(owner, uid, ttl=300):
+                return await uploads.begin(owner,uid,expected,purpose="post",declared_mime="image/png",ttl_seconds=ttl)
+            async def asset(owner, uid):
+                async with Database.sessionmaker()() as db:
+                    return (await db.execute(select(MediaAsset).where(MediaAsset.account_uid==owner,
+                                                                     MediaAsset.request_uid==uid))).scalar_one()
+            async def quota(owner, used, reserved):
+                q = await txn(get_quota_status, owner)
+                self.assertEqual((q.used_bytes,q.reserved_bytes),(used*len(data),reserved*len(data)))
+            async def expire(owner,uid):
+                async with Database.sessionmaker()() as db, db.begin():
+                    await db.execute(text("UPDATE media_upload_reservations SET created_at=clock_timestamp()-interval '2 seconds', expires_at=clock_timestamp()-interval '1 second' WHERE account_uid=:a AND request_uid=:r"),{"a":owner,"r":uid})
+            async def orphan(owner,uid):
+                obj = await asset(owner,uid)
+                storage.put(obj.storage_key,BytesIO(data),expected)
+                return obj.storage_key
+
+            async with Database.sessionmaker()() as db,db.begin():
+                db.add_all([Account(uid=a),Account(uid=b)])
+            try:
+                for owner in [a,b]:
+                    await txn(set_account_quota_override,owner,100*len(data))
+                for uid in [expired,late,committed,active,released,failure]:
+                    await create(a,uid)
+                await create(b,expired)
+                await expire(a,expired)
+                await expire(a,released)
+                await expire(b,expired)
+                await txn(expire_media_reservations,a,limit=1)  # independently terminal ledger state
+                await uploads.abort(a,late)
+                await uploads.complete(a,committed,data)
+                keys = {uid:await orphan(a,uid) for uid in [expired,late,active,released,failure]}
+                committed_key=(await asset(a,committed)).storage_key
+                foreign_key=await orphan(b,expired)
+                arbitrary_key=uuid4()
+                storage.put(arbitrary_key,BytesIO(data),expected)
+                stage=root/f".pending-{keys[expired].hex}-crash"
+                stage.write_bytes(data)
+                await quota(a,1,3)
+                await quota(b,0,1)
+
+                with patch.object(config,"LOCAL_MEDIA_UPLOAD_API_ENABLED",False):
+                    with self.assertRaises(AssetUnavailable):
+                        await sweep(a)
+                with patch.object(config,"LOCAL_MEDIA_UPLOAD_API_ENABLED",True), \
+                     patch.object(config,"LOCAL_MEDIA_UPLOAD_ROOT",str(root)), \
+                     patch.object(config,"DEBUG",True), \
+                     patch.object(config,"SERVER_ADDR","127.0.0.1"), \
+                     patch.object(config,"FRONTEND_URL",["http://127.0.0.1:4173"]), \
+                     patch.dict(os.environ,{"SERVER_HOST":"127.0.0.1"}):
+                    for bad in [0,33,True]:
+                        with self.assertRaises(ValueError):
+                            await sweep(a,limit=bad)
+                    with patch.object(config,"DEBUG",False):
+                        with self.assertRaises(RuntimeError):
+                            await sweep(a)
+                    with self.assertRaises(ValueError):
+                        await sweep(a,cursor=ReconcileCursor(b,expired))
+                    with patch.object(config,"DB_PORT",int(config.DB_PORT)+1):
+                        with self.assertRaises(AssetUnavailable):
+                            await sweep(a)
+                    first=await sweep(a,limit=1)
+                    self.assertEqual((first.examined,first.discarded,first.protected),(1,1,0))
+                    self.assertEqual(first.next_cursor,ReconcileCursor(a,expired))
+                    self.assertIsNone(storage.head(keys[expired]))
+                    self.assertFalse(stage.exists())
+                    second=await sweep(a,limit=1,cursor=first.next_cursor)
+                    self.assertEqual(second.next_cursor,ReconcileCursor(a,late))
+                    self.assertIsNone(storage.head(keys[late]))
+                    # Late DB-disconnect writer after previous sweep. Restarting
+                    # at None later reclaims its exact never-reused key.
+                    storage.put(keys[late],BytesIO(data),expected)
+                    third=await sweep(a,limit=1,cursor=second.next_cursor)
+                    self.assertIsNone(third.next_cursor)
+                    self.assertEqual(third.discarded,1)
+                    self.assertIsNone(storage.head(keys[released]))
+                    self.assertEqual(storage.head(keys[active]),expected)
+                    self.assertEqual(storage.head(committed_key),expected)
+                    self.assertEqual(storage.head(foreign_key),expected)
+                    self.assertEqual(storage.head(arbitrary_key),expected)
+                    await quota(a,1,2)
+                    # Contradictory status with a still-live reservation is not
+                    # a deletion authorization. Only synthetic fixture changes.
+                    async with Database.sessionmaker()() as db,db.begin():
+                        row=(await db.execute(select(MediaAsset).where(MediaAsset.account_uid==a,MediaAsset.request_uid==active))).scalar_one()
+                        row.status="discarded"
+                    self.assertEqual((await sweep(a,cursor=ReconcileCursor(a,committed))).examined,1)
+                    self.assertEqual((await uploads.abort(a,active,expired_only=True)).reservation_status,"pending")
+                    self.assertEqual(storage.head(keys[active]),expected)
+                    async with Database.sessionmaker()() as db,db.begin():
+                        row=(await db.execute(select(MediaAsset).where(MediaAsset.account_uid==a,MediaAsset.request_uid==active))).scalar_one()
+                        row.status="pending"
+                    # Actual cleanup failure leaves accounting pending; DB rollback
+                    # after successful filesystem deletion also remains retryable.
+                    await expire(a,failure)
+                    with patch.object(LocalMediaStorage,"discard_uncommitted",side_effect=OSError("synthetic failure")):
+                        with self.assertRaises(OSError):
+                            await sweep(a,cursor=ReconcileCursor(a,released))
+                    self.assertEqual(storage.head(keys[failure]),expected)
+                    await quota(a,1,2)
+                    with patch.object(asset_service,"release_media_reservation",side_effect=RuntimeError("synthetic rollback")):
+                        with self.assertRaises(RuntimeError):
+                            await sweep(a,cursor=ReconcileCursor(a,released))
+                    self.assertIsNone(storage.head(keys[failure]))
+                    self.assertEqual((await asset(a,failure)).status,"pending")
+                    await quota(a,1,2)
+                    # Two independent sweeps choose the same candidates and run
+                    # through normal locks. Neither refunds twice.
+                    await asyncio.gather(sweep(a),sweep(a))
+                    self.assertIsNone(storage.head(keys[late]))
+                    await quota(a,1,1)
+                    await quota(b,0,1)
+                    self.assertEqual(storage.head(foreign_key),expected)
+
+                    # Writer commits ledger before lease expiry but DB transaction
+                    # is not yet visible. Discovery reads stale pending after the
+                    # deadline; normal abort lock must observe quarantined/committed.
+                    await create(a,race,ttl=2)
+                    original_commit=asset_service.commit_media_bytes
+                    original_abort=LocalAssetUploads.abort
+                    writer_ready, release_writer, abort_entered=asyncio.Event(),asyncio.Event(),asyncio.Event()
+                    async def held_commit(*args,**kwargs):
+                        state=await original_commit(*args,**kwargs)
+                        self.assertEqual(state.status,"committed")
+                        writer_ready.set()
+                        await release_writer.wait()
+                        return state
+                    async def observed_abort(self_,owner,uid,**kw):
+                        if uid==race:
+                            abort_entered.set()
+                        return await original_abort(self_,owner,uid,**kw)
+                    with patch.object(asset_service,"commit_media_bytes",held_commit), patch.object(LocalAssetUploads,"abort",observed_abort):
+                        writing=asyncio.create_task(uploads.complete(a,race,data))
+                        try:
+                            await asyncio.wait_for(writer_ready.wait(),5)
+                            await asyncio.sleep(2.1)
+                            scanning=asyncio.create_task(sweep(a,cursor=ReconcileCursor(a,failure)))
+                            try:
+                                await asyncio.wait_for(abort_entered.wait(),5)
+                                self.assertFalse(scanning.done())
+                            finally:
+                                release_writer.set()
+                            self.assertEqual((await asyncio.wait_for(writing,5)).status,"quarantined")
+                            report=await asyncio.wait_for(scanning,5)
+                            self.assertEqual((report.examined,report.discarded,report.protected),(1,0,1))
+                        finally:
+                            release_writer.set()
+                            await asyncio.gather(writing,return_exceptions=True)
+                    race_key=(await asset(a,race)).storage_key
+                    self.assertEqual(storage.head(race_key),expected)
+                    await quota(a,2,1)
+
+                    # Cancellation waits for the real filesystem worker and
+                    # retains durable pending state until idempotent retry.
+                    await create(a,cancelled)
+                    await expire(a,cancelled)
+                    cancelled_key=await orphan(a,cancelled)
+                    worker_entered, release_worker=threading.Event(),threading.Event()
+                    original_discard=LocalMediaStorage.discard_uncommitted
+                    def held_discard(self_,key):
+                        if key==cancelled_key:
+                            worker_entered.set()
+                            if not release_worker.wait(5):
+                                raise RuntimeError("synthetic worker timeout")
+                        return original_discard(self_,key)
+                    with patch.object(LocalMediaStorage,"discard_uncommitted",held_discard):
+                        cleanup=asyncio.create_task(sweep(a,cursor=ReconcileCursor(a,race)))
+                        try:
+                            self.assertTrue(await asyncio.to_thread(worker_entered.wait,5))
+                            cleanup.cancel()
+                            await asyncio.sleep(0.05)
+                            self.assertFalse(cleanup.done())
+                        finally:
+                            release_worker.set()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await cleanup
+                    self.assertEqual((await asset(a,cancelled)).status,"pending")
+                    await quota(a,2,2)
+                    await sweep(a,cursor=ReconcileCursor(a,race))
+                    self.assertIsNone(storage.head(cancelled_key))
+                    await quota(a,2,1)
+                    await txn(reserve_media_bytes,a,unbound,len(data),ttl_seconds=300)
+                    await expire(a,unbound)
+                    self.assertEqual((await sweep(a,cursor=ReconcileCursor(a,cancelled))).examined,0)
+                    await quota(a,2,2)  # independently unbound ledger untouched
+                    await sweep(b)
+                    self.assertIsNone(storage.head(foreign_key))
+                    await quota(b,0,0)
+                    self.assertEqual(storage.head(committed_key),expected)
+                    self.assertEqual(storage.head(race_key),expected)
+                    self.assertEqual(storage.head(keys[active]),expected)
+                    self.assertEqual(storage.head(arbitrary_key),expected)
+                    print("LOCAL_MEDIA_RECONCILE_PASS scoped keyset, late orphan, rollback/retry, concurrent commit, cancellation, no committed deletion")
+            finally:
+                async with Database.sessionmaker()() as db,db.begin():
+                    await db.execute(delete(MediaAsset).where(MediaAsset.account_uid.in_([a,b])))
+                    await db.execute(delete(Account).where(Account.uid.in_([a,b])))
+                await Database.dispose()
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))
+
     def test_synthetic_local_http_binding_real_uvicorn_redis_and_fs(self):
         import json
         import socket
