@@ -3,7 +3,7 @@
 		<header class="life-hero" :class="[`theme--${appearance.theme_preset}`, `cover--${appearance.cover_preset}`]">
 			<div class="ambient">{{ appearance.ambient_icon || '☕' }}</div>
 			<div><span class="eyebrow">Жизнь пространства</span><h1>{{ space.name }}</h1><p>{{ appearance.welcome_line || space.description || 'Место для регулярных встреч, разговоров и совместных активностей.' }}</p></div>
-			<RouterLink class="ui-button ui-button--ghost" :to="{ name: 'space', params: { uid: space.uid } }">В разговор</RouterLink>
+			<RouterLink class="ui-button ui-button--ghost life-back" :to="{ name: 'space', params: { uid: space.uid } }">В разговор</RouterLink>
 		</header>
 
 		<nav class="life-tabs">
@@ -27,8 +27,16 @@
 				<div class="wide form-actions"><button type="button" @click="showActivityForm = false">Отмена</button><button class="ui-button" type="submit" :disabled="creatingActivity">{{ creatingActivity ? 'Создаём…' : 'Создать активность' }}</button></div>
 			</form>
 
-			<div v-if="activitiesLoading" class="state-card">Загружаем активности…</div>
-			<div v-else-if="activities.length" class="activity-list">
+			<div v-if="activitiesLoading" class="state-card" role="status">Загружаем активности…</div>
+			<div v-if="activityLoadError || reminderLoadError" class="state-card life-read-error">
+				<div role="alert">
+					<p v-if="activityLoadError">{{ activityLoadError.message }}</p>
+					<p v-if="reminderLoadError">{{ reminderLoadError.message }}</p>
+					<small v-if="activityLoadError && activities.length">Показаны последние загруженные активности.</small>
+				</div>
+				<button v-if="canRetryReads && !activitiesLoading" ref="retryReadsButton" type="button" class="ui-button" @click="loadActivities">Повторить загрузку</button>
+			</div>
+			<div v-if="activities.length" class="activity-list">
 				<article
 					v-for="activity in activities"
 					:id="`activity-${activity.uid}`"
@@ -45,20 +53,22 @@
 						</div>
 					</div>
 
-					<div v-if="activity.status !== 'cancelled'" class="activity-actions">
+					<div v-if="activity.status !== 'cancelled'" v-show="!activityReadPending && !activityLoadError" class="activity-actions">
 						<div class="rsvp-actions">
 							<button type="button" :class="{ active: activity.rsvp.viewer === 'interested' }" @click="setRsvp(activity, 'interested')">Интересно</button>
 							<button type="button" :class="{ active: activity.rsvp.viewer === 'going' }" @click="setRsvp(activity, 'going')">Иду</button>
 							<button v-if="activity.rsvp.viewer" type="button" class="clear" @click="clearRsvp(activity)">Снять</button>
 							<button v-if="canManageActivity(activity)" type="button" class="danger-link" @click="cancelActivity(activity)">Отменить</button>
 						</div>
-						<ActivityReminderControl :activity-uid="activity.uid" :reminder="reminders[activity.uid] || null" @changed="updateReminder(activity.uid, $event)" />
+						<div v-if="remindersLoaded" v-show="!reminderReadPending && !reminderLoadError" class="reminder-read-ready">
+							<ActivityReminderControl :activity-uid="activity.uid" :reminder="reminders[activity.uid] || null" @changed="updateReminder(activity.uid, $event)" />
+						</div>
 					</div>
 
-					<ConversationRoundsPanel v-if="activity.status !== 'cancelled'" :activity="activity" :can-manage-space="Boolean(space.can_manage)" :current-account-uid="currentUserUid || ''" />
+					<ConversationRoundsPanel v-if="activity.status !== 'cancelled'" v-show="!activityReadPending && !activityLoadError" :activity="activity" :can-manage-space="Boolean(space.can_manage)" :current-account-uid="currentUserUid || ''" />
 				</article>
 			</div>
-			<div v-else class="state-card"><strong>Активностей пока нет</strong><span>Создайте первый повод встретиться — достаточно темы и времени.</span></div>
+			<div v-else-if="activitiesLoaded && !activityReadPending && !activityLoadError" class="state-card"><strong>Активностей пока нет</strong><span>Создайте первый повод встретиться — достаточно темы и времени.</span></div>
 		</section>
 
 		<section v-else class="content-card">
@@ -77,7 +87,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useStore } from 'vuex';
 
@@ -96,7 +106,17 @@ const appearanceDraft = reactive({ theme_preset: 'lounge', cover_preset: 'soft-g
 const reminders = ref({});
 const tab = ref(route.query.tab === 'appearance' ? 'appearance' : 'activities');
 const activities = ref([]);
-const activitiesLoading = ref(false);
+const activitiesLoaded = ref(false);
+const remindersLoaded = ref(false);
+const activityReadPending = ref(false);
+const reminderReadPending = ref(false);
+const activitiesLoading = computed(() => activityReadPending.value || reminderReadPending.value);
+const activityLoadError = ref(null);
+const reminderLoadError = ref(null);
+const canRetryReads = computed(() => Boolean(activityLoadError.value?.retryable || reminderLoadError.value?.retryable));
+const retryReadsButton = ref(null);
+let readGeneration = 0;
+let disposed = false;
 const showActivityForm = ref(false);
 const creatingActivity = ref(false);
 const savingAppearance = ref(false);
@@ -131,17 +151,59 @@ const load = async () => {
 	finally { loading.value = false; }
 };
 
+// A failed read is not an empty collection. Activities and reminders are
+// independent projections; an unavailable reminder must not hide an activity.
+const readFailure = (error, resource) => {
+	const terminal = [401, 403, 404].includes(error.response?.status);
+	return {
+		retryable: !terminal,
+		message: terminal ? `${resource === 'активности' ? 'Активности' : 'Напоминания'} недоступны.` : `Не удалось загрузить ${resource}.`,
+	};
+};
 const loadActivities = async () => {
-	activitiesLoading.value = true;
-	try {
-		const [activityResponse, reminderResponse] = await Promise.all([
-			EngagementService.activities(route.params.uid, { limit: 100 }),
-			NotificationService.remindersForSpace(route.params.uid),
-		]);
-		activities.value = activityResponse.data.activities || [];
-		reminders.value = Object.fromEntries((reminderResponse.data.reminders || []).map((item) => [item.activity_uid, item]));
-	} catch (error) { console.error(error); activityNotice.value = { type: 'error', message: 'Не удалось загрузить активности или напоминания.' }; }
-	finally { activitiesLoading.value = false; await focusRequestedActivity(); }
+	if (disposed) return;
+	const uid = String(route.params.uid);
+	const generation = ++readGeneration;
+	const current = () => !disposed && generation === readGeneration && uid === String(route.params.uid);
+	activityReadPending.value = true;
+	reminderReadPending.value = true;
+	activityLoadError.value = null;
+	reminderLoadError.value = null;
+	// Keep the last confirmed activity cards while refreshing. Their mutation
+	// controls remain hidden until the current activity read settles.
+	const loadActivityList = async () => {
+		try {
+			const response = await EngagementService.activities(uid, { limit: 100 });
+			if (!current()) return;
+			if (!Array.isArray(response.data.activities)) throw new Error('Invalid activity list');
+			activities.value = response.data.activities;
+			activitiesLoaded.value = true;
+		} catch (error) {
+			if (!current()) return;
+			activityLoadError.value = readFailure(error, 'активности');
+			if (!activityLoadError.value.retryable) { activities.value = []; activitiesLoaded.value = false; }
+		} finally { if (current()) activityReadPending.value = false; }
+	};
+	const loadReminders = async () => {
+		try {
+			const response = await NotificationService.remindersForSpace(uid);
+			if (!current()) return;
+			if (!Array.isArray(response.data.reminders)) throw new Error('Invalid reminder list');
+			reminders.value = Object.fromEntries(response.data.reminders.map((item) => [item.activity_uid, item]));
+			remindersLoaded.value = true;
+		} catch (error) {
+			if (!current()) return;
+			reminderLoadError.value = readFailure(error, 'напоминания');
+			if (!reminderLoadError.value.retryable) { reminders.value = {}; remindersLoaded.value = false; }
+		} finally { if (current()) reminderReadPending.value = false; }
+	};
+	await Promise.all([loadActivityList(), loadReminders()]);
+	if (!current()) return;
+	if (!activityLoadError.value) await focusRequestedActivity();
+	if (canRetryReads.value) {
+		await nextTick();
+		if (current()) retryReadsButton.value?.focus();
+	}
 };
 
 const createActivity = async () => {
@@ -174,8 +236,10 @@ const activityTimeLabel = (activity) => `${activity.recurrence === 'none' ? '' :
 watch(() => route.query.tab, (value) => { tab.value = value === 'appearance' ? 'appearance' : 'activities'; focusRequestedActivity(); });
 watch(() => route.query.focus, focusRequestedActivity);
 onMounted(load);
+onBeforeUnmount(() => { disposed = true; readGeneration++; });
 </script>
 
 <style scoped>
 .life-shell{display:grid;gap:var(--ui-space-5);padding-bottom:var(--ui-space-8)}.life-hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--ui-space-5);padding:clamp(1.4rem,4vw,2.4rem);border:1px solid var(--ui-border);border-radius:var(--ui-radius-xl);background:linear-gradient(135deg,var(--ui-surface),var(--ui-primary-soft))}.ambient{width:4rem;height:4rem;display:grid;place-items:center;border-radius:1.25rem;background:var(--ui-surface);font-size:1.8rem;box-shadow:var(--ui-shadow-sm)}.eyebrow{color:var(--ui-primary);font-size:var(--ui-text-xs);font-weight:800;text-transform:uppercase}.life-hero h1{margin:.25rem 0;font-size:clamp(1.7rem,4vw,2.6rem)}.life-hero p{margin:0;color:var(--ui-text-muted)}.life-tabs{display:flex;gap:var(--ui-space-2);border-bottom:1px solid var(--ui-border)}.life-tabs button{padding:.8rem 1rem;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--ui-text-muted);font:inherit;font-weight:700;cursor:pointer}.life-tabs button.active{border-bottom-color:var(--ui-primary);color:var(--ui-text)}.content-card{display:grid;gap:var(--ui-space-4);padding:var(--ui-space-5);border:1px solid var(--ui-border);border-radius:var(--ui-radius-xl);background:var(--ui-surface)}.section-head{display:flex;justify-content:space-between;gap:var(--ui-space-4);align-items:center}.section-head div{display:grid}.section-head span{color:var(--ui-text-subtle);font-size:var(--ui-text-xs);text-transform:uppercase}.section-head strong{font-size:var(--ui-text-xl)}.notice{padding:var(--ui-space-3);border-radius:var(--ui-radius-md);background:var(--ui-success-soft);color:var(--ui-success)}.notice--error{background:var(--ui-danger-soft);color:var(--ui-danger)}.activity-form,.appearance-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--ui-space-3);padding:var(--ui-space-4);border:1px solid var(--ui-border);border-radius:var(--ui-radius-lg);background:var(--ui-surface-muted)}.activity-form label,.appearance-form label{display:grid;gap:.35rem;font-size:var(--ui-text-sm);font-weight:700}.timezone-hint{color:var(--ui-text-subtle);font-size:var(--ui-text-xs);font-weight:500}.activity-form input,.activity-form select,.activity-form textarea,.appearance-form input,.appearance-form select{width:100%;padding:.75rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-md);background:var(--ui-surface);color:var(--ui-text);font:inherit}.wide{grid-column:1/-1}.form-actions{display:flex;align-items:center;justify-content:flex-end;gap:var(--ui-space-3)}.activity-list{display:grid;gap:var(--ui-space-3)}.activity-card{display:grid;gap:var(--ui-space-3);padding:var(--ui-space-4);border:1px solid var(--ui-border);border-radius:var(--ui-radius-lg);scroll-margin-top:6rem;transition:border-color .2s ease,box-shadow .2s ease,background .2s ease}.activity-card.pulse-focused{border-color:color-mix(in srgb,var(--ui-primary) 52%,var(--ui-border));background:color-mix(in srgb,var(--ui-primary-soft) 24%,var(--ui-surface));box-shadow:0 0 0 3px color-mix(in srgb,var(--ui-primary) 12%,transparent)}.activity-card.cancelled{opacity:.62}.activity-main{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--ui-space-3);align-items:center}.activity-icon{width:2.8rem;height:2.8rem;display:grid;place-items:center;border-radius:.9rem;background:var(--ui-primary-soft);color:var(--ui-primary)}.activity-copy p{margin:.35rem 0;color:var(--ui-text-muted)}.activity-copy small{color:var(--ui-text-subtle)}.activity-title{display:flex;gap:var(--ui-space-2);align-items:center;flex-wrap:wrap}.activity-title span{padding:.2rem .45rem;border-radius:var(--ui-radius-pill);background:var(--ui-surface-muted);font-size:.7rem}.activity-title .cancelled-label{background:var(--ui-danger-soft);color:var(--ui-danger)}.activity-actions{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--ui-space-3);flex-wrap:wrap}.rsvp-actions{display:flex;gap:.35rem;flex-wrap:wrap}.rsvp-actions button{min-height:2.25rem;padding:0 .7rem;border:1px solid var(--ui-border);border-radius:var(--ui-radius-pill);background:var(--ui-surface);color:var(--ui-text-muted);cursor:pointer}.rsvp-actions button.active{background:var(--ui-primary-soft);border-color:var(--ui-primary);color:var(--ui-primary)}.rsvp-actions .clear,.rsvp-actions .danger-link{border:0;background:transparent}.rsvp-actions .danger-link{color:var(--ui-danger)}.state-card{display:grid;gap:.25rem;padding:var(--ui-space-5);border:1px dashed var(--ui-border);border-radius:var(--ui-radius-lg);color:var(--ui-text-muted)}.state-card strong{color:var(--ui-text)}@media(max-width:760px){.life-hero{grid-template-columns:auto 1fr}.life-hero .ui-button{grid-column:1/-1}.activity-form,.appearance-form{grid-template-columns:1fr}.wide{grid-column:auto}.section-head{align-items:stretch;flex-direction:column}.activity-actions{display:grid;grid-template-columns:1fr}.form-actions{flex-direction:column;align-items:stretch}}@media(prefers-reduced-motion:reduce){.activity-card{transition:none}}
+.reminder-read-ready{display:contents}.life-back,.life-read-error .ui-button{min-height:44px;min-width:44px}.life-read-error{min-width:0;gap:var(--ui-space-3)}.life-read-error p{margin:0;overflow-wrap:anywhere}.life-read-error .ui-button{justify-self:start;white-space:normal;text-align:center;max-width:100%}
 </style>
