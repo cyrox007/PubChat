@@ -182,11 +182,19 @@ test('registration, refresh rotation, logout and login survive real browser cook
   await expect(roomNavigation).toBeVisible();
   await expect(page.locator('.app-shell > .space-context-nav')).toHaveCount(0);
   await roomNavigation.getByRole('link', { name: 'Центр', exact: true }).click();
+  // Reader-first community keeps the owner editor collapsed until requested.
+  const ruleEditor = roomPanel.locator('.editor-disclosure');
+  await expect(ruleEditor).toBeVisible();
+  await expect(ruleEditor).not.toHaveAttribute('open', '');
+  await expect(roomPanel.getByPlaceholder('Например: Без личных оскорблений')).toBeHidden();
+  await ruleEditor.locator('summary').click();
+  await expect(ruleEditor).toHaveAttribute('open', '');
   await expect(roomPanel.getByPlaceholder('Например: Без личных оскорблений')).toBeVisible();
   await roomPanel.getByPlaceholder('Например: Без личных оскорблений').fill('Browser room rule');
   await roomPanel.getByPlaceholder('Коротко объясните правило и зачем оно нужно').fill('Rule from the room panel');
   await roomPanel.getByRole('button', { name: 'Добавить правило' }).click();
   await expect(roomPanel.getByRole('heading', { name: 'Browser room rule' })).toBeVisible();
+  await expect(ruleEditor).not.toHaveAttribute('open', '');
   await roomNavigation.getByRole('link', { name: 'Модерация', exact: true }).click();
   await expect(roomPanel.getByRole('button', { name: /Жалобы/ })).toBeVisible();
   expect(await page.evaluate(() => window.__roomConversation === document.querySelector('.conversation-area'))).toBe(true);
