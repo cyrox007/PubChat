@@ -1,14 +1,13 @@
 """Isolated CI-only app extension for real transport diagnostics."""
 import os
 
-import uvicorn
 from fastapi import Header, WebSocket
 from sqlalchemy import text
 
 from app import app
 from components.realtime.redis_client import create_redis_client
 from database import Database
-from run_server import build_server_options
+from run_server import run_app
 
 if os.getenv("PUBCHAT_R23_TRANSPORT_INTEGRATION") != "1" or os.getenv("DB_NAME") != "chat_ci":
     raise RuntimeError("Only permitted on the isolated CI database")
@@ -53,4 +52,4 @@ async def ws_failure(ws: WebSocket):
 
 
 if __name__ == "__main__":
-    uvicorn.run("tests.r23_transport_probe_app:app", **build_server_options())
+    run_app("tests.r23_transport_probe_app:app")
