@@ -15,18 +15,20 @@
       <span>Режим: {{ policy.mode === 'shadow' ? 'shadow — без блокировок' : 'выключен' }}</span>
       <span>{{ draft.length }} правил в редакторе</span>
       <span v-if="draftDirty" class="lexicon__warning">Есть несохранённые изменения</span>
+      <span v-if="reviewRequired" class="lexicon__warning" role="status">Перед изменением режима проверьте актуальную политику.</span>
     </div>
     <div v-if="expanded" class="lexicon__body">
       <p v-if="notice" role="status" :class="['lexicon__notice', error ? 'lexicon__notice--error' : '']">{{ notice }}</p>
       <div class="lexicon__toolbar">
         <label>Загрузить ревизию
-          <select v-model.number="selectedRevision" :disabled="busy" @change="loadRevision">
+          <select v-model.number="selectedRevision" :disabled="busy" @change="chooseRevision">
             <option :value="0">Пустой словарь</option>
             <option v-for="rev in policy.revisions" :key="rev.revision" :value="rev.revision">#{{ rev.revision }} · {{ formatDate(rev.created_at) }}</option>
           </select>
         </label>
         <button type="button" class="ui-button ui-button--ghost" :disabled="busy || draft.length >= 200" @click="addRule">Добавить правило</button>
-        <button type="button" class="ui-button ui-button--ghost" :disabled="busy" @click="refresh">Обновить</button>
+        <button v-if="draftDirty" type="button" class="ui-button ui-button--ghost" :disabled="busy" @click="loadRevision">Заменить черновик выбранной ревизией</button>
+        <button type="button" class="ui-button ui-button--ghost" :disabled="busy" @click="refresh()">Обновить состояние</button>
       </div>
       <div class="lexicon__rules">
         <article v-for="(rule, index) in draft" :key="rule.uid" class="lexicon__rule">
@@ -92,8 +94,8 @@
         </label>
         <div class="lexicon__toolbar">
           <button type="button" class="ui-button" :disabled="busy || !draftDirty" @click="saveDraft">Сохранить новую ревизию</button>
-          <button type="button" class="ui-button ui-button--ghost" :disabled="busy || !savedRevision || draftDirty" @click="activateShadow">Опубликовать в shadow</button>
-          <button type="button" class="ui-button ui-button--ghost" :disabled="busy" @click="disable">Выключить политику</button>
+          <button type="button" class="ui-button ui-button--ghost" :disabled="busy || !savedRevision || draftDirty || !canChangeMode" @click="activateShadow">Опубликовать в shadow</button>
+          <button type="button" class="ui-button ui-button--ghost" :disabled="busy || !canChangeMode" @click="disable">Выключить политику</button>
         </div>
       </div>
       <details class="lexicon__import">
@@ -185,14 +187,26 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useStore } from 'vuex';
 import ModerationService from '@/API/ModerationService';
 
+const store = useStore();
 const allowed = ref(false);
 const expanded = ref(false);
 const busy = ref(false);
 const notice = ref('');
 const error = ref(false);
-const policy = ref({ active_revision: 0, mode: 'off', revisions: [] });
+const emptyPolicy = () => ({ active_revision: 0, activation_generation: null, mode: 'off', revisions: [] });
+const policy = ref(emptyPolicy());
+const acknowledgedGeneration = ref(null);
+const reviewRequired = ref(false);
+const validGeneration = value => Number.isSafeInteger(value) && value >= 0;
+const canChangeMode = computed(() => allowed.value && !reviewRequired.value && validGeneration(acknowledgedGeneration.value) && acknowledgedGeneration.value === policy.value.activation_generation);
+const identityScope = computed(() => JSON.stringify([store.getters.getAccount?.uid || store.getters.getUser?.uid || null, store.getters.getUser?.global_role || null]));
+let scopeGeneration = 0;
+let mounted = false;
+let draftVersion = 0;
+const currentScope = generation => mounted && generation === scopeGeneration;
 const draft = ref([]);
 const draftDirty = ref(false);
 const selectedRevision = ref(0);
@@ -222,8 +236,8 @@ const batchValid = computed(() => batchRows.value.length >= 1 && batchRows.value
 const addBatchRow = () => { if (batchRows.value.length < 10) batchRows.value.push({ id: nextBatchRow++, text: '', expected: 'unmarked' }); };
 let batchGeneration = 0;
 const invalidateBatch = () => { batchGeneration++; batchComparison.value = null; batchError.value = ''; };
-watch([batchSurface, batchRows, () => policy.value.active_revision, () => policy.value.mode], invalidateBatch, { deep: true, flush: 'sync' });
-onBeforeUnmount(invalidateBatch);
+watch([batchSurface, batchRows, () => policy.value.active_revision, () => policy.value.mode, () => policy.value.activation_generation], invalidateBatch, { deep: true, flush: 'sync' });
+
 const surfaceOptions = [
   { value: 'all', label: 'Везде (plaintext)' }, { value: 'space_chat', label: 'Сообщения Space' },
   { value: 'messenger_plaintext', label: 'Обычные личные сообщения' }, { value: 'profile', label: 'Профили' },
@@ -248,7 +262,7 @@ const toWire = (item) => ({
   exceptions: item.exceptionsText.split('\n').map(x => x.trim()).filter(Boolean),
 });
 const wireRules = () => draft.value.map(toWire);
-const markDirty = () => { draftDirty.value = true; simulation.value = null; compareSummary.value = ''; invalidateBatch(); };
+const markDirty = () => { draftVersion++; draftDirty.value = true; simulation.value = null; compareSummary.value = ''; invalidateBatch(); };
 const importRules = () => {
   try {
     const parsed = JSON.parse(importText.value);
@@ -259,20 +273,23 @@ const importRules = () => {
   } catch { flash('Некорректный JSON-массив правил (до 200 элементов).', true); }
 };
 const exportRules = async () => {
-  try { await navigator.clipboard.writeText(JSON.stringify(wireRules(), null, 2)); flash('JSON словаря скопирован.'); }
-  catch { flash('Буфер обмена недоступен. Нужен защищённый браузер.', true); }
+  const generation = scopeGeneration;
+  try { await navigator.clipboard.writeText(JSON.stringify(wireRules(), null, 2)); if (currentScope(generation)) flash('JSON словаря скопирован.'); }
+  catch { if (currentScope(generation)) flash('Буфер обмена недоступен. Нужен защищённый браузер.', true); }
 };
 const compareRevision = async () => {
+  const generation = scopeGeneration, version = draftVersion, activeRevision = policy.value.active_revision;
   try {
-    const base = (await ModerationService.lexiconRevision(policy.value.active_revision)).data.revision.rules || [];
+    const base = (await ModerationService.lexiconRevision(activeRevision)).data.revision.rules || [];
+    if (!currentScope(generation) || version !== draftVersion || activeRevision !== policy.value.active_revision) return;
     const stable = x => JSON.stringify(Object.keys(x).sort().map(key => [key, x[key]]));
     const before = new Map(base.map(x => [x.uid, stable(x)]));
     const after = new Map(wireRules().map(x => [x.uid, stable(x)]));
     const added = [...after.keys()].filter(id => !before.has(id)).length;
     const removed = [...before.keys()].filter(id => !after.has(id)).length;
     const changed = [...after.keys()].filter(id => before.has(id) && before.get(id) !== after.get(id)).length;
-    compareSummary.value = `Относительно #${policy.value.active_revision}: добавлено ${added}, удалено ${removed}, изменено ${changed}.`;
-  } catch { flash('Сравнение ревизий не удалось.', true); }
+    compareSummary.value = `Относительно #${activeRevision}: добавлено ${added}, удалено ${removed}, изменено ${changed}.`;
+  } catch (exc) { if (currentScope(generation) && !accessLost(exc)) flash('Сравнение ревизий не удалось.', true); }
 };
 const addRule = () => {
   draft.value.push(toEditor({ uid: crypto.randomUUID(), term: '', language: 'ru', category: 'profanity', match_mode: 'token', action: 'mask', severity: 'medium', surfaces: ['all'], enabled: true }));
@@ -280,69 +297,170 @@ const addRule = () => {
 };
 const removeRule = (index) => { draft.value.splice(index, 1); markDirty(); };
 
-const refresh = async () => {
+const clearScope = () => {
+  scopeGeneration++;
+  allowed.value = false;
+  busy.value = false;
+  expanded.value = false;
+  policy.value = emptyPolicy();
+  acknowledgedGeneration.value = null;
+  reviewRequired.value = false;
+  draft.value = [];
+  draftVersion++;
+  draftDirty.value = false;
+  selectedRevision.value = 0;
+  savedRevision.value = 0;
+  reason.value = '';
+  sample.value = '';
+  simulation.value = null;
+  audit.value = [];
+  importText.value = '';
+  compareSummary.value = '';
+  batchRows.value = [{ id: nextBatchRow++, text: '', expected: 'unmarked' }];
+  invalidateBatch();
+  flash('');
+};
+const accessLost = exc => {
+  if ([401, 403].includes(exc.response?.status)) { clearScope(); return true; }
+  return false;
+};
+const updatePolicy = (value, { acknowledge = false } = {}) => {
+  policy.value = value;
+  if (acknowledge) acknowledgedGeneration.value = validGeneration(value.activation_generation) ? value.activation_generation : null;
+  reviewRequired.value = !validGeneration(acknowledgedGeneration.value) || acknowledgedGeneration.value !== value.activation_generation;
+  invalidateBatch();
+  simulation.value = null;
+  compareSummary.value = '';
+};
+const refresh = async (initial = false) => {
+  if (busy.value) return;
+  const generation = scopeGeneration;
   busy.value = true;
   try {
     const response = await ModerationService.lexiconPolicy();
+    if (!currentScope(generation)) return;
+    const initialize = initial || !allowed.value;
     allowed.value = true;
-    policy.value = response.data.policy;
-    selectedRevision.value = policy.value.active_revision;
-    savedRevision.value = policy.value.active_revision;
-    invalidateBatch();
-    draft.value = (policy.value.active_rules || []).map(toEditor);
-    draftDirty.value = false;
-    simulation.value = null;
-    flash('');
+    updatePolicy(response.data.policy, { acknowledge: true });
+    if (initialize) {
+      selectedRevision.value = policy.value.active_revision;
+      savedRevision.value = policy.value.active_revision;
+      draft.value = (policy.value.active_rules || []).map(toEditor);
+      draftDirty.value = false;
+      draftVersion++;
+    }
+    flash(reviewRequired.value ? 'Сервер не подтвердил версию состояния. Изменение режима недоступно.' :
+      initialize ? '' : 'Состояние политики обновлено. Текущий черновик сохранён.', reviewRequired.value);
   } catch (exc) {
-    if (exc.response?.status === 403) allowed.value = false;
-    else flash('Не удалось загрузить словарь. Проверьте соединение и миграции.', true);
-  } finally { busy.value = false; }
+    if (!currentScope(generation) || accessLost(exc)) return;
+    reviewRequired.value = true;
+    flash('Не удалось загрузить актуальное состояние словаря. Черновик сохранён.', true);
+  } finally { if (currentScope(generation)) busy.value = false; }
+};
+const chooseRevision = () => {
+  if (draftDirty.value) {
+    flash('Есть несохранённые изменения. Чтобы заменить их, явно загрузите выбранную ревизию.', true);
+    return;
+  }
+  return loadRevision();
 };
 const loadRevision = async () => {
+  if (busy.value) return;
+  const generation = scopeGeneration, revision = selectedRevision.value, version = draftVersion;
   busy.value = true;
   try {
-    const res = await ModerationService.lexiconRevision(selectedRevision.value);
+    const res = await ModerationService.lexiconRevision(revision);
+    if (!currentScope(generation) || version !== draftVersion || revision !== selectedRevision.value) return;
     invalidateBatch();
     draft.value = (res.data.revision.rules || []).map(toEditor);
-    savedRevision.value = selectedRevision.value;
+    savedRevision.value = revision;
     draftDirty.value = false;
+    draftVersion++;
     simulation.value = null;
-  } catch { flash('Не удалось загрузить ревизию.', true); }
-  finally { busy.value = false; }
+    flash('');
+  } catch (exc) { if (currentScope(generation) && !accessLost(exc)) flash('Не удалось загрузить ревизию.', true); }
+  finally { if (currentScope(generation)) busy.value = false; }
 };
 const saveDraft = async () => {
+  if (busy.value) return;
+  const generation = scopeGeneration, version = draftVersion;
   busy.value = true;
   try {
     const res = await ModerationService.saveLexiconRevision({ rules: wireRules(), reason: reason.value });
+    if (!currentScope(generation)) return;
     savedRevision.value = res.data.revision.revision;
     selectedRevision.value = savedRevision.value;
-    draftDirty.value = false;
+    draftDirty.value = version !== draftVersion;
     flash('Черновик #' + savedRevision.value + ' сохранён. Пока никого не фильтрует.');
-    const p = await ModerationService.lexiconPolicy();
-    policy.value = p.data.policy;
-  } catch (exc) { flash('Не удалось сохранить: проверьте длину выражений, основы слов, варианты и причину.', true); }
-  finally { busy.value = false; }
+    try {
+      const p = await ModerationService.lexiconPolicy();
+      if (!currentScope(generation)) return;
+      updatePolicy(p.data.policy);
+      if (reviewRequired.value) flash('Черновик сохранён, но активная политика изменилась. Обновите состояние перед публикацией.', true);
+    } catch (exc) {
+      if (!currentScope(generation) || accessLost(exc)) return;
+      reviewRequired.value = true;
+      flash('Черновик сохранён. Не удалось подтвердить актуальное состояние политики; обновите его перед публикацией.', true);
+    }
+  } catch (exc) { if (currentScope(generation) && !accessLost(exc)) flash('Не удалось сохранить: проверьте длину выражений, основы слов, варианты и причину.', true); }
+  finally { if (currentScope(generation)) busy.value = false; }
 };
 const setMode = async (revision, mode) => {
+  if (busy.value || !canChangeMode.value) return;
+  const generation = scopeGeneration, expected_generation = acknowledgedGeneration.value;
+  let committed = false;
   busy.value = true;
   try {
-    await ModerationService.activateLexiconRevision({ revision, mode, reason: reason.value });
+    const response = await ModerationService.activateLexiconRevision({ revision, mode, reason: reason.value, expected_generation });
+    if (!currentScope(generation)) return;
+    committed = true;
+    const result = response.data.policy;
+    const confirmed = result?.activation_generation;
+    if (!validGeneration(confirmed)) throw new Error('Missing activation generation');
+    // A successful write acknowledges exactly its own committed generation,
+    // never a later competing change discovered by the following GET.
+    acknowledgedGeneration.value = confirmed;
     const p = await ModerationService.lexiconPolicy();
-    policy.value = p.data.policy;
-    flash(mode === 'shadow' ? 'Ревизия активна только в shadow. Автоматической цензуры сообщений пока нет.' : 'Политика выключена.');
-  } catch { flash('Не удалось изменить политику. Укажите причину не менее пяти символов.', true); }
-  finally { busy.value = false; }
+    if (!currentScope(generation)) return;
+    updatePolicy(p.data.policy);
+    flash(reviewRequired.value ? 'Режим успел измениться снова. Обновите состояние и проверьте политику.' :
+      mode === 'shadow' ? 'Ревизия активна только в shadow. Автоматической цензуры сообщений пока нет.' : 'Политика выключена.', reviewRequired.value);
+  } catch (exc) {
+    if (!currentScope(generation) || accessLost(exc)) return;
+    const type = exc.response?.data?.detail?.error_type;
+    if (exc.response?.status === 409 && type === 'lexicon_activation_conflict') {
+      reviewRequired.value = true;
+      // Show the new state if available, without acknowledging it, discarding
+      // the draft or silently retrying an administrator's mode change.
+      try {
+        const p = await ModerationService.lexiconPolicy();
+        if (!currentScope(generation)) return;
+        updatePolicy(p.data.policy);
+      } catch (readError) {
+        if (!currentScope(generation) || accessLost(readError)) return;
+      }
+      reviewRequired.value = true;
+      flash('Активная политика изменилась у другого администратора. Черновик сохранён. Обновите состояние и повторите решение осознанно.', true);
+    } else {
+      reviewRequired.value = committed || !exc.response || exc.response.status >= 500;
+      flash(reviewRequired.value ? 'Результат изменения не подтверждён. Обновите состояние перед повтором.' :
+        'Не удалось изменить политику. Укажите причину не менее пяти символов.', true);
+    }
+  } finally { if (currentScope(generation)) busy.value = false; }
 };
-const activateShadow = () => setMode(savedRevision.value, 'shadow');
+const activateShadow = () => { if (savedRevision.value && !draftDirty.value) return setMode(savedRevision.value, 'shadow'); };
 const disable = () => setMode(policy.value.active_revision, 'off');
 const simulate = async () => {
+  if (busy.value) return;
+  const generation = scopeGeneration, version = draftVersion;
   busy.value = true;
   try {
     const result = await ModerationService.simulateLexicon({ text: sample.value, surface: sampleSurface.value, rules: wireRules() });
+    if (!currentScope(generation) || version !== draftVersion) return;
     simulation.value = result.data.simulation;
     flash('Результат рассчитан. Тестовый текст не был опубликован.');
-  } catch { flash('Проверка не выполнена: проверьте корректность правил и соединение.', true); }
-  finally { busy.value = false; }
+  } catch (exc) { if (currentScope(generation) && !accessLost(exc)) flash('Проверка не выполнена: проверьте корректность правил и соединение.', true); }
+  finally { if (currentScope(generation)) busy.value = false; }
 };
 const compareBatch = async () => {
   if (busy.value || !batchValid.value) return;
@@ -352,13 +470,13 @@ const compareBatch = async () => {
     samples: batchRows.value.map(({ text, expected }) => ({ text, expected })),
     rules: wireRules(),
   };
-  const generation = ++batchGeneration;
+  const generation = ++batchGeneration, scope = scopeGeneration;
   batchComparison.value = null;
   batchError.value = '';
   busy.value = true;
   try {
     const response = await ModerationService.compareLexiconBatch(payload);
-    if (generation !== batchGeneration) return;
+    if (!currentScope(scope) || generation !== batchGeneration) return;
     const comparison = response.data?.comparison;
     if (!comparison || comparison.active_revision !== payload.expected_active_revision || comparison.enforced !== false) {
       batchError.value = 'Не удалось подтвердить результат сравнения.';
@@ -366,21 +484,32 @@ const compareBatch = async () => {
     }
     batchComparison.value = comparison;
   } catch (error) {
-    if (generation !== batchGeneration) return;
+    if (!currentScope(scope) || generation !== batchGeneration) return;
+    if (accessLost(error)) return;
     batchError.value = error.response?.status === 409
       ? 'Активная ревизия изменилась. Обновите словарь и повторите сравнение.'
       : error.response?.data?.detail?.error_type === 'lexicon_batch_work_budget_exceeded'
         ? 'Для большого словаря уменьшите число или длину тестовых примеров.'
         : 'Сравнение не выполнено. Проверьте правила, примеры и соединение.';
-  } finally { busy.value = false; }
+  } finally { if (currentScope(scope)) busy.value = false; }
 };
 const loadAudit = async () => {
+  if (busy.value) return;
+  const generation = scopeGeneration;
   busy.value = true;
-  try { audit.value = (await ModerationService.lexiconAudit({ limit: 50 })).data.events || []; }
-  catch { flash('Не удалось загрузить аудит.', true); }
-  finally { busy.value = false; }
+  try {
+    const result = await ModerationService.lexiconAudit({ limit: 50 });
+    if (currentScope(generation)) audit.value = result.data.events || [];
+  } catch (exc) { if (currentScope(generation) && !accessLost(exc)) flash('Не удалось загрузить аудит.', true); }
+  finally { if (currentScope(generation)) busy.value = false; }
 };
-onMounted(refresh);
+watch(identityScope, () => {
+  if (!mounted) return;
+  clearScope();
+  if (store.getters.getAccount?.uid || store.getters.getUser?.uid) refresh(true);
+}, { flush: 'sync' });
+onMounted(() => { mounted = true; refresh(true); });
+onBeforeUnmount(() => { mounted = false; clearScope(); });
 </script>
 
 <style scoped>

@@ -71,6 +71,9 @@ class LexiconRevisionCreate(BaseModel):
 class LexiconActivate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=0)
+    # Mandatory on every mode change, including off and rollback. Old/stale
+    # callers cannot silently overwrite a different administrator's decision.
+    expected_generation: int = Field(ge=0, le=2**31 - 1, strict=True)
     mode: Literal["off", "shadow"] = "shadow"
     reason: str = Field(min_length=5, max_length=500)
 

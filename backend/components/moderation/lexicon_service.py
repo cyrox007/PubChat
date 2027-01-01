@@ -25,7 +25,7 @@ def _missing_revision() -> HTTPException:
 async def _state(db: AsyncSession, *, lock: bool = False) -> ModerationLexiconState:
     statement = select(ModerationLexiconState).where(ModerationLexiconState.id == 1)
     if lock:
-        statement = statement.with_for_update()
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     state = (await db.execute(statement)).scalar_one_or_none()
     if state is None:
         raise HTTPException(status_code=503, detail={"error_type": "lexicon_migration_required"})
@@ -42,8 +42,25 @@ def _revision_projection(row: ModerationLexiconRevision) -> dict:
     }
 
 
+def _activation_generation():
+    # The append-only audit UID is monotonic for committed mode changes because
+    # all writers acquire the same singleton row lock. Draft creation is not
+    # a mode change; revision or mode alone cannot detect an ABA rollback.
+    latest = select(ModerationLexiconAudit.uid).where(
+        ModerationLexiconAudit.action.in_(("activated", "disabled"))
+    ).order_by(ModerationLexiconAudit.uid.desc()).limit(1).scalar_subquery()
+    return func.coalesce(latest, 0)
+
+
 async def list_policy(db: AsyncSession) -> dict:
-    state = await _state(db)
+    # Observe the state and its generation in the SAME PostgreSQL statement.
+    row = (await db.execute(
+        select(ModerationLexiconState, _activation_generation())
+        .where(ModerationLexiconState.id == 1).execution_options(populate_existing=True)
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=503, detail={"error_type": "lexicon_migration_required"})
+    state, generation = row
     rows = (await db.execute(
         select(ModerationLexiconRevision).order_by(ModerationLexiconRevision.revision.desc()).limit(25)
     )).scalars().all()
@@ -52,6 +69,7 @@ async def list_policy(db: AsyncSession) -> dict:
         active = await db.get(ModerationLexiconRevision, state.active_revision)
     return {
         "active_revision": state.active_revision,
+        "activation_generation": generation,
         "mode": state.mode,
         "enforced": False,
         "active_rules": active.rules if active else [],
@@ -95,6 +113,9 @@ async def create_revision(db: AsyncSession, actor_uid, payload: LexiconRevisionC
 
 async def activate_revision(db: AsyncSession, actor_uid, payload: LexiconActivate) -> dict:
     state = await _state(db, lock=True)
+    generation = (await db.execute(select(_activation_generation()))).scalar_one()
+    if payload.expected_generation != generation:
+        raise HTTPException(status_code=409, detail={"error_type": "lexicon_activation_conflict"})
     if payload.revision and await db.get(ModerationLexiconRevision, payload.revision) is None:
         raise _missing_revision()
     previous_revision, previous_mode = state.active_revision, state.mode
@@ -102,13 +123,17 @@ async def activate_revision(db: AsyncSession, actor_uid, payload: LexiconActivat
     state.mode = payload.mode
     state.updated_by_account_uid = actor_uid
     state.updated_at = datetime.utcnow()
-    db.add(ModerationLexiconAudit(
+    event = ModerationLexiconAudit(
         actor_account_uid=actor_uid, action="activated" if payload.mode == "shadow" else "disabled",
         previous_revision=previous_revision, next_revision=payload.revision,
         previous_mode=previous_mode, next_mode=payload.mode, reason=payload.reason,
-    ))
+    )
+    db.add(event)
+    await db.flush()
+    generation = event.uid
     await db.commit()
-    return {"revision": payload.revision, "mode": payload.mode, "enforced": False}
+    return {"revision": payload.revision, "mode": payload.mode,
+            "activation_generation": generation, "enforced": False}
 
 
 async def simulate_policy(db: AsyncSession, text: str, revision: int | None = None, rules: list | None = None, surface: str = "space_chat") -> dict:
