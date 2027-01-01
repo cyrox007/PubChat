@@ -4,6 +4,9 @@ set -Eeuo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PLAYWRIGHT=/tmp/pubchat-playwright/node_modules/.bin/playwright
+# The four P1 retry races create additional accounts in quick succession.
+# Give them their own synthetic fixture without relaxing the product's 30/min budget.
+SESSION_RETRY_PATTERN='Session mutation retry remains bound to originating login \((different-account|same-account-new-session|same-session|refresh-in-flight)\)$'
 
 require_browser_ci() {
   # The fixture SQL is never safe against a developer or production database.
@@ -32,7 +35,7 @@ import psycopg2
 from psycopg2 import sql
 
 profile = sys.argv[1]
-assert profile in {'chromium', 'firefox', 'webkit', 'mobile-chromium', 'chrome', 'edge', 'iphone-webkit'}
+assert profile.removesuffix('-session-retry') in {'chromium', 'firefox', 'webkit', 'mobile-chromium', 'chrome', 'edge', 'iphone-webkit'}
 assert os.environ['GITHUB_ACTIONS'] == 'true'
 assert os.environ['DB_HOST'] == '127.0.0.1'
 assert os.environ['DB_NAME'] == 'chat_browser_ci' and os.environ['DB_USER'] == 'pubchat'
@@ -120,9 +123,70 @@ try:
     counts = {kind: int(client.get(f'pubchat:identity:{kind}_preflight:3600:{peer}') or 0)
               for kind in ('registration', 'login', 'handle')}
     print('BROWSER_PROFILE_HOURLY_BUDGET:', sys.argv[1], counts)
+    minute = {kind: int(client.get(f'pubchat:identity:{kind}_preflight:60:{peer}') or 0)
+              for kind in ('registration', 'login', 'handle')}
+    print('BROWSER_PROFILE_CURRENT_MINUTE_BUDGET:', sys.argv[1], minute)
 finally:
     client.close()
 PY
+}
+
+verify_profile_selection() {
+  local config=$1 profile=$2 lists
+  lists=$(mktemp -d)
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --list --reporter=json) >"$lists/all.json"
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep-invert="$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/standard.json"
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep="$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/retry.json"
+  python - "$lists" "$profile" <<'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+root = Path(sys.argv[1])
+profile = sys.argv[2]
+
+def read(name):
+    report = json.loads((root / (name + '.json')).read_text())
+    assert not report['errors']
+    def walk(suites):
+        for suite in suites:
+            for spec in suite.get('specs', []):
+                for test in spec['tests']:
+                    assert test['projectName'] == profile
+                    yield (spec['id'], spec['file'], spec['title'], test['projectName'])
+            yield from walk(suite.get('suites', []))
+    return Counter(walk(report['suites']))
+
+full, standard, retry = (read(name) for name in ('all', 'standard', 'retry'))
+expected = {'Session mutation retry remains bound to originating login (' + mode + ')'
+            for mode in ('different-account', 'same-account-new-session', 'same-session', 'refresh-in-flight')}
+assert sum(retry.values()) == 4 and len(retry) == 4
+assert all(Path(item[1]).name == 'device-sessions-ux-01.spec.mjs' for item in retry)
+assert {item[2] for item in retry} == expected
+assert standard and not (standard & retry) and standard + retry == full
+print('BROWSER_PROFILE_SELECTION:', profile, {'all': sum(full.values()), 'standard': sum(standard.values()), 'session_retry': sum(retry.values())})
+PY
+  rm -f "$lists/all.json" "$lists/standard.json" "$lists/retry.json"
+  rmdir "$lists"
+}
+
+run_profile_batch() {
+  local config=$1 profile=$2 batch=$3 index=$4 selector=$5 status=0
+  start_profile "$batch" "$index"
+  # The same config, project, retries and assertions run exactly once across
+  # the disjoint selections verified above; a failure remains a job failure.
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" "$selector" --output="test-results/$batch") || status=$?
+  report_budget "$batch"
+  stop_backend
+  cat "/tmp/pubchat-browser-backend-$batch.log" >> /tmp/pubchat-browser-backend.log
+  if (( status != 0 )); then
+    # Do not place this function in an OR-list: setup and fixture rotation
+    # must keep errexit. Only Playwright's own nonzero result is accumulated.
+    failed=1
+    echo "Browser profile batch failed: $batch" >&2
+    tail -n 200 "/tmp/pubchat-browser-backend-$batch.log" >&2 || true
+  fi
 }
 
 main() {
@@ -142,29 +206,22 @@ main() {
   (cd "$ROOT/frontend" && exec nohup node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$frontend_port") >/tmp/pubchat-browser-frontend.log 2>&1 &
   frontend_pid=$!
   echo "$frontend_pid" >/tmp/pubchat-browser-frontend.pid
-  local failed=0 index profile status
+  local failed=0 index profile retry_batch
   for index in "${!profiles[@]}"; do
     profile=${profiles[$index]}
-    start_profile "$profile" "$index"
-    status=0
-    # The original config, project selection, retries and assertions are intact.
-    (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --output="test-results/$profile") || status=$?
-    report_budget "$profile"
-    stop_backend
-    cat "/tmp/pubchat-browser-backend-$profile.log" >> /tmp/pubchat-browser-backend.log
-    if (( status != 0 )); then
-      failed=1
-      echo "Browser profile failed: $profile" >&2
-      tail -n 200 "/tmp/pubchat-browser-backend-$profile.log" >&2 || true
-    fi
-    if (( index + 1 < ${#profiles[@]} )); then rotate_database "$profile"; fi
+    retry_batch="$profile-session-retry"
+    verify_profile_selection "$config" "$profile"
+    run_profile_batch "$config" "$profile" "$profile" "$index" "--grep-invert=$SESSION_RETRY_PATTERN"
+    rotate_database "$profile"
+    run_profile_batch "$config" "$profile" "$retry_batch" "$((index + ${#profiles[@]}))" "--grep=$SESSION_RETRY_PATTERN"
+    if (( index + 1 < ${#profiles[@]} )); then rotate_database "$retry_batch"; fi
   done
   (( failed == 0 )) || return 1
   # Only the existing temporary UX-before screenshot job needs another stack.
   # Give its extra fixture a clean DB as well; do not reuse another profile's rates.
   if [[ ${PUBCHAT_KEEP_BROWSER_STACK:-false} == true ]]; then
-    rotate_database "${profiles[${#profiles[@]}-1]}"
-    start_profile ux-before "${#profiles[@]}"
+    rotate_database "${profiles[${#profiles[@]}-1]}-session-retry"
+    start_profile ux-before "$((2 * ${#profiles[@]}))"
     keep_stack=true
   fi
 }

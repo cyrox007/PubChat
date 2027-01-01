@@ -1,7 +1,7 @@
 import CSRFService from "@/API/CSRFService";
 import UsersServices from "@/API/UsersService";
 import AuthService from "@/API/AuthService";
-import { clearAccessToken, setAccessToken } from "@/API/session";
+import { clearAccessToken, invalidateSessionMutationContext, setAccessToken } from "@/API/session";
 import {
 	detachWebPushDeviceBeforeLogout,
 	dropLocalWebPushSubscription,
@@ -94,6 +94,8 @@ export default {
 			await dropLocalWebPushSubscription().catch(() => null);
 		},
 		async applyIdentitySession({ commit, state }, responseData) {
+			// Every login/registration is a new authorization context, even for the same Account.
+			clearAccessToken();
 			const previousAccountUid = state.identity?.account?.uid || null;
 			const nextAccountUid = responseData.account?.uid || null;
 			if (previousAccountUid && nextAccountUid && previousAccountUid !== nextAccountUid) {
@@ -113,6 +115,8 @@ export default {
             commit('setIdentityValidated', true);
 		},
 		async logout({ dispatch }) {
+			// Prevent pending session-management refreshes/retries from racing logout.
+			invalidateSessionMutationContext();
 			try {
 				await detachWebPushDeviceBeforeLogout().catch(() => null);
 				await AuthService.logout();
