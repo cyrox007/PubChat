@@ -20,6 +20,7 @@ from components.device import directory_transparency_model as _device_directory_
 
 from components.identity import model as _identity_model  # noqa: F401
 from components.media import quota_model as _media_quota_model  # noqa: F401
+from components.media import asset_model as _media_asset_model  # noqa: F401
 from components.space import model as _space_model  # noqa: F401
 from components.social import availability_model as _social_availability_model  # noqa: F401
 from components.moderation import model as _moderation_model  # noqa: F401

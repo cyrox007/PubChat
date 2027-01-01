@@ -78,3 +78,7 @@ RBAC/audit для административных настроек, quotas по
 reconciliation/expiry worker и object orphan cleanup; quarantine/scan,
 обработка и раздача с ACL, staged legacy migration и фактическая приёмка.
 Не создаём активных upload routes и не расходуем деньги; #135 не закрывается.
+
+Следующий срез: [закрытый Local MediaAsset lifecycle](media-asset-local-lifecycle-v1.md)
+с явной привязкой durable intent к резерву и verified storage; не S3 и
+не пользовательский API.

@@ -64,6 +64,12 @@ class LocalMediaStorage:
         if os.name == "posix" and self._root.stat().st_mode & 0o077:
             raise ValueError("private storage root permissions must exclude group/other")
 
+    def ensure_disjoint(self, *forbidden: Path) -> None:
+        for directory in forbidden:
+            path = directory.resolve()
+            if path == self._root or path in self._root.parents or self._root in path.parents:
+                raise ValueError("private storage root overlaps another storage area")
+
     def _path(self, key: UUID) -> Path:
         if not isinstance(key, UUID):
             raise TypeError("storage key must be a UUID")
@@ -103,7 +109,7 @@ class LocalMediaStorage:
         try:
             # Stage on the same filesystem. The final object is absent until
             # all bytes and their metadata have been verified.
-            with NamedTemporaryFile(dir=self._root, prefix=".pending-", delete=False) as stage:
+            with NamedTemporaryFile(dir=self._root, prefix=f".pending-{key.hex}-", delete=False) as stage:
                 temporary = Path(stage.name)
                 count = 0
                 digest = sha256()
@@ -123,10 +129,33 @@ class LocalMediaStorage:
             except FileExistsError:
                 if self.head(key) != expected:
                     raise StorageConflictError("immutable object conflict")
+            self._sync_root()
             return expected
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+                self._sync_root()
+
+    def _sync_root(self) -> None:
+        if os.name == "posix":
+            fd = os.open(self._root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def discard_uncommitted(self, key: UUID) -> None:
+        """Caller holds the exclusive lifecycle lock for this never-reused key."""
+        self.delete(key)
+        self.discard_stages(key)
+
+    def discard_stages(self, key: UUID) -> None:
+        self._path(key)  # validate opaque UUID before constructing the glob
+        for stage in self._root.glob(f".pending-{key.hex}-*"):
+            if not stat.S_ISREG(stage.lstat().st_mode):
+                raise OSError("storage stage is not a regular file")
+            stage.unlink()
+        self._sync_root()
 
     def delete(self, key: UUID) -> bool:
         path = self._path(key)
@@ -134,6 +163,7 @@ class LocalMediaStorage:
             if not stat.S_ISREG(path.lstat().st_mode):
                 raise OSError("storage object is not a regular file")
             path.unlink()
+            self._sync_root()
         except FileNotFoundError:
             return False
         return True
