@@ -7,6 +7,9 @@ PLAYWRIGHT=/tmp/pubchat-playwright/node_modules/.bin/playwright
 # The four P1 retry races create additional accounts in quick succession.
 # Give them their own synthetic fixture without relaxing the product's 30/min budget.
 SESSION_RETRY_PATTERN='Session mutation retry remains bound to originating login \((different-account|same-account-new-session|same-session|refresh-in-flight)\)$'
+# The standard multi-account UI specs alone consume roughly half the full
+# profile's registration budget. Keep them separate from the other specs.
+MULTI_ACCOUNT_PATTERN='(?:activity-ux-01|call-overlay-ux-01|chat-photo-attachment|device-sessions-ux-01|people-ux-01)\.spec\.mjs'
 
 require_browser_ci() {
   # The fixture SQL is never safe against a developer or production database.
@@ -35,7 +38,7 @@ import psycopg2
 from psycopg2 import sql
 
 profile = sys.argv[1]
-assert profile.removesuffix('-session-retry') in {'chromium', 'firefox', 'webkit', 'mobile-chromium', 'chrome', 'edge', 'iphone-webkit'}
+assert profile.removesuffix('-session-retry').removesuffix('-multi-account') in {'chromium', 'firefox', 'webkit', 'mobile-chromium', 'chrome', 'edge', 'iphone-webkit'}
 assert os.environ['GITHUB_ACTIONS'] == 'true'
 assert os.environ['DB_HOST'] == '127.0.0.1'
 assert os.environ['DB_NAME'] == 'chat_browser_ci' and os.environ['DB_USER'] == 'pubchat'
@@ -135,7 +138,8 @@ verify_profile_selection() {
   local config=$1 profile=$2 lists
   lists=$(mktemp -d)
   (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --list --reporter=json) >"$lists/all.json"
-  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep-invert="$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/standard.json"
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep-invert="$MULTI_ACCOUNT_PATTERN|$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/standard.json"
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep="$MULTI_ACCOUNT_PATTERN" --grep-invert="$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/multi.json"
   (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" --grep="$SESSION_RETRY_PATTERN" --list --reporter=json) >"$lists/retry.json"
   python - "$lists" "$profile" <<'PY'
 import json
@@ -158,25 +162,33 @@ def read(name):
             yield from walk(suite.get('suites', []))
     return Counter(walk(report['suites']))
 
-full, standard, retry = (read(name) for name in ('all', 'standard', 'retry'))
+full, standard, multi, retry = (read(name) for name in ('all', 'standard', 'multi', 'retry'))
 expected = {'Session mutation retry remains bound to originating login (' + mode + ')'
             for mode in ('different-account', 'same-account-new-session', 'same-session', 'refresh-in-flight')}
 assert sum(retry.values()) == 4 and len(retry) == 4
 assert all(Path(item[1]).name == 'device-sessions-ux-01.spec.mjs' for item in retry)
 assert {item[2] for item in retry} == expected
-assert standard and not (standard & retry) and standard + retry == full
-print('BROWSER_PROFILE_SELECTION:', profile, {'all': sum(full.values()), 'standard': sum(standard.values()), 'session_retry': sum(retry.values())})
+multi_files = {'activity-ux-01.spec.mjs', 'call-overlay-ux-01.spec.mjs',
+               'chat-photo-attachment.spec.mjs', 'device-sessions-ux-01.spec.mjs',
+               'people-ux-01.spec.mjs'}
+assert standard and multi
+assert {Path(item[1]).name for item in multi} == multi_files
+assert not ({Path(item[1]).name for item in standard} & multi_files)
+assert not (standard & multi or standard & retry or multi & retry)
+assert standard + multi + retry == full
+print('BROWSER_PROFILE_SELECTION:', profile, {'all': sum(full.values()), 'standard': sum(standard.values()), 'multi_account': sum(multi.values()), 'session_retry': sum(retry.values())})
 PY
-  rm -f "$lists/all.json" "$lists/standard.json" "$lists/retry.json"
+  rm -f "$lists/all.json" "$lists/standard.json" "$lists/multi.json" "$lists/retry.json"
   rmdir "$lists"
 }
 
 run_profile_batch() {
-  local config=$1 profile=$2 batch=$3 index=$4 selector=$5 status=0
+  local config=$1 profile=$2 batch=$3 index=$4 status=0
+  shift 4
   start_profile "$batch" "$index"
   # The same config, project, retries and assertions run exactly once across
   # the disjoint selections verified above; a failure remains a job failure.
-  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" "$selector" --output="test-results/$batch") || status=$?
+  (cd "$ROOT/frontend" && "$PLAYWRIGHT" test --config="$config" --project="$profile" "$@" --output="test-results/$batch") || status=$?
   report_budget "$batch"
   stop_backend
   cat "/tmp/pubchat-browser-backend-$batch.log" >> /tmp/pubchat-browser-backend.log
@@ -206,14 +218,17 @@ main() {
   (cd "$ROOT/frontend" && exec nohup node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port "$frontend_port") >/tmp/pubchat-browser-frontend.log 2>&1 &
   frontend_pid=$!
   echo "$frontend_pid" >/tmp/pubchat-browser-frontend.pid
-  local failed=0 index profile retry_batch
+  local failed=0 index profile multi_batch retry_batch
   for index in "${!profiles[@]}"; do
     profile=${profiles[$index]}
+    multi_batch="$profile-multi-account"
     retry_batch="$profile-session-retry"
     verify_profile_selection "$config" "$profile"
-    run_profile_batch "$config" "$profile" "$profile" "$index" "--grep-invert=$SESSION_RETRY_PATTERN"
+    run_profile_batch "$config" "$profile" "$profile" "$index" "--grep-invert=$MULTI_ACCOUNT_PATTERN|$SESSION_RETRY_PATTERN"
     rotate_database "$profile"
-    run_profile_batch "$config" "$profile" "$retry_batch" "$((index + ${#profiles[@]}))" "--grep=$SESSION_RETRY_PATTERN"
+    run_profile_batch "$config" "$profile" "$multi_batch" "$((index + ${#profiles[@]}))" "--grep=$MULTI_ACCOUNT_PATTERN" "--grep-invert=$SESSION_RETRY_PATTERN"
+    rotate_database "$multi_batch"
+    run_profile_batch "$config" "$profile" "$retry_batch" "$((index + 2 * ${#profiles[@]}))" "--grep=$SESSION_RETRY_PATTERN"
     if (( index + 1 < ${#profiles[@]} )); then rotate_database "$retry_batch"; fi
   done
   (( failed == 0 )) || return 1
@@ -221,7 +236,7 @@ main() {
   # Give its extra fixture a clean DB as well; do not reuse another profile's rates.
   if [[ ${PUBCHAT_KEEP_BROWSER_STACK:-false} == true ]]; then
     rotate_database "${profiles[${#profiles[@]}-1]}-session-retry"
-    start_profile ux-before "$((2 * ${#profiles[@]}))"
+    start_profile ux-before "$((3 * ${#profiles[@]}))"
     keep_stack=true
   fi
 }
